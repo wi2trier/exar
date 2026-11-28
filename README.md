@@ -384,7 +384,7 @@ trace = run(app.workflows["pipeline"], 1, app.config)
 
 ### Ingestion
 
-`exar.ingest` turns external documents into the chunks an agent retrieves: parsers turn files into Markdown with their images, chunkers split it into passages with their spans and lines, and `index_document` stores them and stamps the digest of the text and the fingerprint of the chunker last, so a document whose text or chunker options changed is the one to index again.
+`exar.ingest` turns external documents into the chunks an agent retrieves: parsers turn files into Markdown with their images, chunkers split it into passages with their spans and lines, and `index_document` stores them together with the digest of the text and the fingerprint of the chunker, so a document whose text or chunker options changed is the one to index again.
 The `overlap` of every chunker appends the first tokens of the next chunk to a chunk, counted by its `tokenizer`, so a chunk keeps its own span.
 Parsers and chunkers are frozen, picklable dataclasses, which `ProcessPool` (`exar.ingest.executors`) runs in worker processes that keep their models warm.
 A host builds them with `configure` from the facts of its `Host` they have a field for, such as threads, OCR languages, or device, and then the options of its operator, refusing an option no field takes, and `offloaded` also runs them on the executor of the host as async components (`exar.ingest.host`).

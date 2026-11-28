@@ -9,7 +9,7 @@ The building blocks follow the path of a document:
 - `media`: Render PDF pages, sample video and animation frames, and sanitize images.
 - `chunkers`: Split Markdown and tables into chunks with their character spans and line ranges.
 - `coref`: Join chunks that depend on the chunk before them, as an injected `exar.typing.Judge` decides (`CorefMerge`).
-- `pipeline`: Chunk a document into a store and stamp its digest and the fingerprint of the chunker last (`index_document`).
+- `pipeline`: Chunk a document into a store with its digest and the fingerprint of the chunker (`index_document`).
 - `executors`: Run crash-prone native code in worker processes that survive crashes, hangs, and leaks.
 - `host`: Build components from the options of an operator, fingerprint them, and run them off the event loop
   (`configure`, `fingerprint`, `offloaded`), where every component can `prepare` the models it would download.

@@ -1,8 +1,6 @@
-from collections.abc import Sequence
-
 import pytest
 
-from exar.ingest import Chunk, Offloaded, Whole, index_document
+from exar.ingest import Ingested, Offloaded, Whole, index_document
 from exar.memory import digest
 
 whole = Offloaded(Whole())
@@ -10,34 +8,28 @@ whole = Offloaded(Whole())
 
 class Store:
     def __init__(self) -> None:
-        self.events: list[tuple[str, str, int | str, str]] = []
+        self.stored: dict[str, Ingested] = {}
 
-    async def replace(self, key: str, chunks: Sequence[Chunk], /) -> None:
-        self.events.append(("replace", key, len(chunks), ""))
+    async def replace(self, key: str, ingested: Ingested, /) -> bool:
+        self.stored[key] = ingested
 
-    async def stamp(self, key: str, digest: str, chunker: str, /) -> None:
-        self.events.append(("stamp", key, digest, chunker))
+        return True
 
 
-async def test_index_document_stamps_the_digest_last() -> None:
+async def test_index_document_stores_the_chunks_with_their_stamp() -> None:
     store = Store()
     result = await index_document("doc", "one two", whole, store, fingerprint="whole")
 
+    assert result is not None
     assert (result.digest, result.chunker) == (digest("one two"), "whole")
-    assert store.events == [
-        ("replace", "doc", 1, ""),
-        ("stamp", "doc", digest("one two"), "whole"),
-    ]
+    assert store.stored == {"doc": result}
+    assert len(result.chunks) == 1
 
 
-async def test_index_document_does_not_stamp_a_failed_store() -> None:
+async def test_a_failing_store_propagates() -> None:
     class Broken(Store):
-        async def replace(self, key: str, chunks: Sequence[Chunk], /) -> None:
+        async def replace(self, key: str, ingested: Ingested, /) -> bool:
             raise OSError("down")
 
-    store = Broken()
-
     with pytest.raises(OSError):
-        await index_document("doc", "text", whole, store, fingerprint="whole")
-
-    assert store.events == []
+        await index_document("doc", "text", whole, Broken(), fingerprint="whole")

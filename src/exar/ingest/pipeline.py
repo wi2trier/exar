@@ -1,11 +1,8 @@
-"""Ingesting a parsed document into an index of chunks, with its digest and the fingerprint of its chunker stamped last.
+"""Ingesting a parsed document into an index of chunks, together with its digest and the fingerprint of its chunker.
 
-Chunking and indexing are separate steps, often separate transactions,
-so the digest of the indexed text and the fingerprint of the chunker, see `exar.ingest.fingerprint`,
-are recorded only once the chunks are stored.
-A document without a stamp, or with the stamp of other text or of a chunker configured otherwise,
-is then the one mark of an index that needs work,
-whether the text or the chunker changed or an earlier ingestion was torn by a crash.
+The store records the digest of the indexed text and the fingerprint of the chunker, see `exar.ingest.fingerprint`,
+with the chunks in one write, so a document whose stamp names other text or a chunker configured otherwise,
+or that has none, is the one mark of an index that needs work.
 """
 
 from collections.abc import Sequence
@@ -19,18 +16,6 @@ from .model import Chunk
 __all__ = ["ChunkStore", "Ingested", "index_document"]
 
 
-class ChunkStore[K](Protocol):
-    """Where the chunks of documents are indexed, such as the chunk table of a database."""
-
-    async def replace(self, key: K, chunks: Sequence[Chunk], /) -> None:
-        """Replaces the chunks of a document and clears its stamp."""
-        ...
-
-    async def stamp(self, key: K, digest: str, chunker: str, /) -> None:
-        """Records the digest of the text the chunks of a document were made from and the fingerprint of the chunker that made them."""
-        ...
-
-
 @dataclass(frozen=True, slots=True, kw_only=True)
 class Ingested:
     """The chunks a document was indexed as, the digest of its text, and the fingerprint of its chunker."""
@@ -38,6 +23,17 @@ class Ingested:
     chunks: Sequence[Chunk]
     digest: str
     chunker: str
+
+
+class ChunkStore[K](Protocol):
+    """Where the chunks of documents are indexed, such as the chunk table of a database."""
+
+    async def replace(self, key: K, ingested: Ingested, /) -> bool:
+        """Replaces the chunks of a document with those of `ingested`, stamped with its digest and chunker fingerprint in the same write.
+
+        Returns whether they landed, false when the store declined them, such as for a document whose text changed meanwhile.
+        """
+        ...
 
 
 async def index_document[K](
@@ -48,8 +44,8 @@ async def index_document[K](
     /,
     *,
     fingerprint: str,
-) -> Ingested:
-    """Chunks a document, stores its chunks, and stamps its digest and the fingerprint of the chunker last.
+) -> Ingested | None:
+    """Chunks a document and stores its chunks with the digest of its text and the fingerprint of the chunker.
 
     Args:
         key: The document.
@@ -60,11 +56,10 @@ async def index_document[K](
         fingerprint: What `chunk` was configured as, such as `exar.ingest.fingerprint` of the chunker it runs.
 
     Returns:
-        The chunks, the digest of the text, and the fingerprint of the chunker.
+        The chunks, the digest of the text, and the fingerprint of the chunker, None if the store declined them.
     """
-    chunks = await chunk(text)
-    await store.replace(key, chunks)
-    result = Ingested(chunks=chunks, digest=digest(text), chunker=fingerprint)
-    await store.stamp(key, result.digest, result.chunker)
+    result = Ingested(
+        chunks=await chunk(text), digest=digest(text), chunker=fingerprint
+    )
 
-    return result
+    return result if await store.replace(key, result) else None
