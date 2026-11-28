@@ -20,7 +20,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, Protocol, TypeIs
+from typing import Annotated, ClassVar, Protocol, TypeIs
 
 import PIL.Image
 
@@ -759,7 +759,7 @@ class Docling(Parser):
     Args:
         ocr: Whether to run OCR on PDFs and images.
         ocr_languages: Tesseract language codes, resolved through `TESSDATA_PREFIX`.
-        skip_ocr_with_text: Whether a PDF with a text layer skips OCR.
+        skip_ocr_with_text: Whether a PDF with a text layer on every page skips OCR.
         remote_ocr: The model that reads the PDFs and images needing OCR page by page in place of Tesseract,
             which then runs only on the other formats Docling renders as pages.
         extract_assets: Whether to extract the assets, such as images, else they are dropped with their references.
@@ -770,6 +770,9 @@ class Docling(Parser):
         max_image_pixels: Pixels an image of an image, HTML, or Markdown file may have, the default of Docling if None.
             Images embedded in other formats, such as Office documents, keep the limit of Pillow, see `limit_worker`.
     """
+
+    # 1: a PDF with a scanned page among pages of text is read with OCR.
+    revision: ClassVar[int] = 1
 
     ocr: bool = True
     ocr_languages: tuple[str, ...] = ("eng",)

@@ -42,6 +42,7 @@ __all__ = [
     "WorkerCrashed",
     "limit_threads",
     "limit_worker",
+    "preload_workers",
 ]
 
 _THREAD_VARIABLES = (
@@ -102,6 +103,19 @@ def limit_worker(threads: int, max_image_pixels: int | None = None) -> None:
         import PIL.Image
 
         PIL.Image.MAX_IMAGE_PIXELS = max_image_pixels
+
+
+def preload_workers() -> None:
+    """Imports the media decoders once in the forkserver that starts every worker, so each worker starts with them imported.
+
+    Speeds up the fresh worker of every task of a pool with `max_tasks=1`, such as one decoding untrusted media.
+    Every pool of the process shares the forkserver, which reads the list only when it starts,
+    so call this before any pool starts a worker.
+    A decoder that is not installed is skipped.
+    A no-op where workers do not start from a forkserver, such as on macOS.
+    """
+    if _CONTEXT.get_start_method() == "forkserver":
+        _CONTEXT.set_forkserver_preload(["__main__", "exar.ingest.media", "pypdfium2"])
 
 
 def _resolve(future: Future[Any], outcome: _Outcome) -> None:

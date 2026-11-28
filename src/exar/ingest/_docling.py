@@ -25,6 +25,7 @@ from docling.datamodel.pipeline_options import (
     VlmConvertOptions,
     VlmPipelineOptions,
 )
+from docling.datamodel.settings import settings as docling_settings
 from docling.datamodel.vlm_engine_options import ApiVlmEngineOptions, VlmEngineType
 from docling.document_converter import DocumentConverter
 from docling.pipeline.vlm_pipeline import VlmPipeline
@@ -108,16 +109,17 @@ PIL.PngImagePlugin.MAX_TEXT_MEMORY = 64 * 1024 * 1024
 
 
 def _has_text_layer(source: Path) -> bool:
-    """Whether fewer than half of the pages of a PDF need OCR, false if it cannot be classified."""
+    """Whether no page of a PDF needs OCR, false if it cannot be classified.
+
+    A single scanned page sends the whole document to OCR, which keeps its text.
+    """
     try:
         classification = pdf_inspector.classify_pdf(str(source))
     except Exception:  # noqa: BLE001
         # The bindings document no errors, and a needless OCR pass beats a failed parse.
         return False
 
-    pages = classification.page_count
-
-    return pages > 0 and 2 * len(classification.pages_needing_ocr) < pages
+    return classification.page_count > 0 and not classification.pages_needing_ocr
 
 
 def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentConverter:
@@ -243,12 +245,20 @@ def parse(source: Path, config: Settings) -> Parsed:
         and _has_text_layer(source)
     )
     remote = config.remote_ocr
-    converter = (
-        _remote_converter(config, remote)
-        if ocr and remote is not None and source.suffix.lower() in _PAGE_EXTENSIONS
-        else _converter(config, ocr)
-    )
-    result = converter.convert(source)
+    perf = docling_settings.perf
+    batch = perf.page_batch_size
+
+    if ocr and remote is not None and source.suffix.lower() in _PAGE_EXTENSIONS:
+        converter = _remote_converter(config, remote)
+        # The pipeline sends the pages of one batch at a time, a process-wide setting.
+        perf.page_batch_size = max(batch, remote.concurrency)
+    else:
+        converter = _converter(config, ocr)
+
+    try:
+        result = converter.convert(source)
+    finally:
+        perf.page_batch_size = batch
     document = result.document
 
     if result.status == ConversionStatus.PARTIAL_SUCCESS:

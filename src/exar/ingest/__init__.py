@@ -56,6 +56,7 @@ if TYPE_CHECKING:
         WorkerCrashed,
         limit_threads,
         limit_worker,
+        preload_workers,
     )
     from .host import (
         RUNTIME,
@@ -202,6 +203,7 @@ __all__ = [
     "parse_pages",
     "perceptual_key",
     "png",
+    "preload_workers",
     "relink",
     "render_pages",
     "sample_animation",
