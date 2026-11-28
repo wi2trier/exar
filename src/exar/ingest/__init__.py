@@ -57,6 +57,7 @@ if TYPE_CHECKING:
         limit_threads,
         limit_worker,
         preload_workers,
+        release_device_memory,
     )
     from .host import (
         RUNTIME,
@@ -206,6 +207,7 @@ __all__ = [
     "perceptual_key",
     "png",
     "preload_workers",
+    "release_device_memory",
     "relink",
     "render_pages",
     "sample_animation",

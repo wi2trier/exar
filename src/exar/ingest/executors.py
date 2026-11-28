@@ -43,6 +43,7 @@ __all__ = [
     "limit_threads",
     "limit_worker",
     "preload_workers",
+    "release_device_memory",
 ]
 
 _THREAD_VARIABLES = (
@@ -118,6 +119,14 @@ def preload_workers() -> None:
         _CONTEXT.set_forkserver_preload(["__main__", "exar.ingest.media", "pypdfium2"])
 
 
+def release_device_memory() -> None:
+    """Returns the blocks the CUDA allocator of torch caches, so an idle worker holds only its models on the GPU, a finalizer of `ProcessPool`."""
+    torch = sys.modules.get("torch")
+
+    if torch is not None and torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+
+
 def _resolve(future: Future[Any], outcome: _Outcome) -> None:
     """Sets the outcome of a future unless it was cancelled meanwhile."""
     value, error = outcome
@@ -130,7 +139,10 @@ def _resolve(future: Future[Any], outcome: _Outcome) -> None:
 
 
 def _serve(
-    connection: Connection, initializer: Callable[[], object] | None, tmpdir: str
+    connection: Connection,
+    initializer: Callable[[], object] | None,
+    finalizer: Callable[[], object] | None,
+    tmpdir: str,
 ) -> None:
     """Runs the tasks the pool sends until it closes the connection, the main loop of a worker."""
     # A process group of its own, which the pool kills with the worker.
@@ -154,6 +166,9 @@ def _serve(
             outcome: _Outcome = (pickle.loads(data)(), None)
         except Exception as error:  # noqa: BLE001
             outcome = (None, error)
+
+        if finalizer is not None:
+            finalizer()
 
         try:
             connection.send(outcome)
@@ -247,6 +262,7 @@ class ProcessPool(Executor):
         timeout: Seconds a task may run before its worker is killed, unlimited if None.
         max_tasks: Tasks a worker runs before it is replaced, unlimited if None, 1 for a fresh process per task.
         initializer: Runs in every worker before its first task, such as `limit_worker`.
+        finalizer: Runs in every worker after each of its tasks, such as `release_device_memory`.
 
     Examples:
         >>> with ProcessPool(1) as pool:
@@ -258,6 +274,7 @@ class ProcessPool(Executor):
     timeout: float | None = None
     max_tasks: int | None = None
     initializer: Callable[[], object] | None = None
+    finalizer: Callable[[], object] | None = None
     _queue: SimpleQueue[_Task | None] = field(
         default_factory=SimpleQueue, init=False, repr=False
     )
@@ -324,7 +341,9 @@ class ProcessPool(Executor):
         tmpdir = tempfile.mkdtemp(prefix=f"{WORKER_TMP_PREFIX}{os.getpid()}-")
         connection, child = _CONTEXT.Pipe()
         process = _CONTEXT.Process(
-            target=_serve, args=(child, self.initializer, tmpdir), daemon=True
+            target=_serve,
+            args=(child, self.initializer, self.finalizer, tmpdir),
+            daemon=True,
         )
 
         try:
