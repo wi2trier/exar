@@ -227,13 +227,45 @@ def test_pdf_inspector(tmp_path: Path) -> None:
         PdfInspector()(_pdf(tmp_path / "scan.pdf", ""))
 
 
-def test_docling_skips_ocr_only_with_a_text_layer(tmp_path: Path) -> None:
+def test_docling_runs_ocr_only_where_it_changes_the_conversion(tmp_path: Path) -> None:
     pytest.importorskip("docling")
-    from exar.ingest._docling import _has_text_layer
+    from exar.ingest._docling import _ocr_locally
 
-    assert _has_text_layer(_pdf(tmp_path / "report.pdf", "Fixture Heading"))
-    assert not _has_text_layer(_pdf(tmp_path / "scan.pdf", ""))
-    assert not _has_text_layer(tmp_path / "missing.pdf")
+    config = Docling()
+
+    assert not _ocr_locally(_pdf(tmp_path / "report.pdf", "Fixture Heading"), config)
+    assert _ocr_locally(_pdf(tmp_path / "scan.pdf", ""), config)
+    # A PDF that cannot be classified is read with OCR.
+    assert _ocr_locally(tmp_path / "missing.pdf", config)
+    assert _ocr_locally(tmp_path / "photo.PNG", config)
+    assert not _ocr_locally(tmp_path / "letter.docx", config)
+    assert not _ocr_locally(tmp_path / "photo.png", Docling(ocr=False))
+
+
+def test_docling_prepares_the_converter_it_reads_pdfs_with(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("docling")
+    from exar.ingest import _docling
+
+    built: list[bool] = []
+
+    class Converter:
+        def initialize_pipeline(self, format: object) -> None:
+            pass
+
+    def converter(config: Docling, ocr: bool) -> Converter:
+        built.append(ocr)
+
+        return Converter()
+
+    monkeypatch.setattr(_docling, "_converter", converter)
+    remote = RemoteOcr(base_url="http://ocr.test/v1", preset="lightonocr3_4b")
+
+    Docling().prepare()
+    Docling(remote_ocr=remote).prepare()
+
+    assert built == [True, False]
 
 
 def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:

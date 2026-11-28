@@ -91,14 +91,16 @@ class Settings(Protocol):
     def __hash__(self) -> int: ...
 
 
+# The formats whose pipeline runs OCR, every other one converting alike without it.
 _PDF_FORMATS = frozenset({InputFormat.PDF, InputFormat.IMAGE, InputFormat.METS_GBS})
 # The formats a `RemoteOcr` reads, rendered page by page.
 _PAGE_FORMATS = frozenset({InputFormat.PDF, InputFormat.IMAGE})
-_PAGE_EXTENSIONS = frozenset(
-    f".{extension}"
-    for format in _PAGE_FORMATS
+# The format of each lowercase suffix of `_PDF_FORMATS`, by which `Route` dispatches too.
+_SUFFIX_FORMATS = {
+    f".{extension}": format
+    for format in _PDF_FORMATS
     for extension in FormatToExtensions[format]
-)
+}
 # Backends that bound the pixels of an image by an option of their own instead of the limit of Pillow.
 _PIXEL_BOUNDED = {
     InputFormat.IMAGE: PdfBackendOptions,
@@ -144,6 +146,29 @@ def _has_text_layer(source: Path) -> bool:
     A single scanned page sends the whole document to OCR, which keeps its text.
     """
     return _pages_needing_ocr(source) == []
+
+
+def _format(source: Path) -> InputFormat | None:
+    """The format of *source* among `_PDF_FORMATS`, None for any other one."""
+    return _SUFFIX_FORMATS.get(source.suffix.lower())
+
+
+def _ocr_locally(source: Path, config: Settings) -> bool:
+    """Whether Tesseract reads *source*, false for a format that converts alike without it.
+
+    Every such format thus shares the converter without OCR, the only local one a `RemoteOcr` needs.
+    """
+    format = _format(source)
+
+    return (
+        config.ocr
+        and format is not None
+        and not (
+            config.skip_ocr_with_text
+            and format == InputFormat.PDF
+            and _has_text_layer(source)
+        )
+    )
 
 
 def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentConverter:
@@ -368,8 +393,12 @@ def _bbox(item: PictureItem, document: DoclingDocument) -> BBox | None:
 
 
 def prepare(config: Settings) -> None:
-    """Builds the PDF pipeline of the converter, which loads every model it holds, downloading them on the first run."""
-    _ = _converter(config, config.ocr).initialize_pipeline(InputFormat.PDF)
+    """Builds the PDF pipeline of the converter reading PDFs locally, which loads every model it holds, downloading them on the first run.
+
+    With a `RemoteOcr`, that is the converter without OCR, which reads the pages not sent to the model.
+    """
+    ocr = config.ocr and config.remote_ocr is None
+    _ = _converter(config, ocr).initialize_pipeline(InputFormat.PDF)
 
 
 @dataclass(frozen=True, slots=True)
@@ -511,20 +540,18 @@ def parse(source: Path, config: Settings) -> Parsed:
     Raises:
         IncompleteConversion: When the `RemoteOcr` did not read every page it was sent.
     """
-    suffix = source.suffix.lower()
+    format = _format(source)
     remote = config.remote_ocr
 
-    if config.ocr and remote is not None and suffix in _PAGE_EXTENSIONS:
+    if config.ocr and remote is not None and format in _PAGE_FORMATS:
         parts = (
             _scanned(source, config, remote)
-            if suffix == ".pdf"
+            if format == InputFormat.PDF
             else [_Part(_read_remotely(source, config, remote, source.name))]
         )
     else:
-        ocr = config.ocr and not (
-            config.skip_ocr_with_text and suffix == ".pdf" and _has_text_layer(source)
-        )
-        parts = [_Part(_convert(_converter(config, ocr), source))]
+        converter = _converter(config, _ocr_locally(source, config))
+        parts = [_Part(_convert(converter, source))]
 
     # Compact tables, since padding would turn into chunks of whitespace.
     # The placeholders follow the document order of the pictures.
