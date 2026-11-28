@@ -1,7 +1,7 @@
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from email.message import EmailMessage
 from io import BytesIO
 from pathlib import Path
@@ -21,9 +21,11 @@ from exar.ingest import (
     PdfOxide,
     Pdftotext,
     PlainText,
+    RemoteOcr,
     Repaired,
     Route,
     WithFallback,
+    fingerprint,
     garbled,
     png,
 )
@@ -231,6 +233,48 @@ def test_docling_skips_ocr_only_with_a_text_layer(tmp_path: Path) -> None:
     assert _has_text_layer(_pdf(tmp_path / "report.pdf", "Fixture Heading"))
     assert not _has_text_layer(_pdf(tmp_path / "scan.pdf", ""))
     assert not _has_text_layer(tmp_path / "missing.pdf")
+
+
+def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
+    pytest.importorskip("docling")
+    from docling.datamodel.base_models import InputFormat
+    from docling.datamodel.pipeline_options import (
+        VlmConvertOptions,
+        VlmPipelineOptions,
+    )
+    from docling.datamodel.vlm_engine_options import ApiVlmEngineOptions
+    from docling.pipeline.vlm_pipeline import VlmPipeline
+
+    from exar.ingest._docling import _remote_converter
+
+    remote = RemoteOcr(
+        preset="lightonocr3_4b",
+        base_url="http://localhost:8000/v1",
+        model="lightonocr-3-4b",
+        api_key="secret",
+    )
+    config = Docling(remote_ocr=remote)
+    scanned = _remote_converter(config, remote).format_to_options
+
+    assert scanned[InputFormat.PDF].pipeline_cls is VlmPipeline
+    assert scanned[InputFormat.IMAGE].pipeline_cls is VlmPipeline
+
+    options = scanned[InputFormat.PDF].pipeline_options
+    assert isinstance(options, VlmPipelineOptions)
+    assert isinstance(options.vlm_options, VlmConvertOptions)
+    engine = options.vlm_options.engine_options
+    assert isinstance(engine, ApiVlmEngineOptions)
+    assert str(engine.url) == "http://localhost:8000/v1/chat/completions"
+    assert engine.headers == {"Authorization": "Bearer secret"}
+    assert engine.params == {"model": "lightonocr-3-4b"}
+
+    # The endpoint and its key name no output, unlike the preset and the model.
+    moved = replace(remote, base_url="http://other/v1", api_key=None)
+    assert fingerprint(config) == fingerprint(Docling(remote_ocr=moved))
+    assert fingerprint(config) != fingerprint(
+        Docling(remote_ocr=replace(remote, model="m"))
+    )
+    assert "secret" not in repr(config)
 
 
 def test_anydoc_converts_structure_to_markdown(tmp_path: Path) -> None:

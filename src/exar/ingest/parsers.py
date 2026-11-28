@@ -30,7 +30,7 @@ from ..subprocess import ProcessLimits, SubprocessError, run, sanitized_env
 from ..text import decode, fenced, markdown_cell, markdown_table
 from ..typing import JsonEntry
 from .assets import drop_assets
-from .host import RUNTIME, Device
+from .host import RUNTIME, Device, RemoteOcr
 from .media import png
 from .model import Asset, Parsed, collect_assets
 from .repair import dehyphenate, inline_footnotes
@@ -757,9 +757,11 @@ class Docling(Parser):
     The two most recent converters are kept per process, since every one holds its own models.
 
     Args:
-        ocr: Whether to run Tesseract OCR on PDFs and images.
+        ocr: Whether to run OCR on PDFs and images.
         ocr_languages: Tesseract language codes, resolved through `TESSDATA_PREFIX`.
         skip_ocr_with_text: Whether a PDF with a text layer skips OCR.
+        remote_ocr: The model that reads the PDFs and images needing OCR page by page in place of Tesseract,
+            which then runs only on the other formats Docling renders as pages.
         extract_assets: Whether to extract the assets, such as images, else they are dropped with their references.
         classify_assets: Whether to classify the assets for their `AssetRole`.
         threads: Threads of the models.
@@ -772,6 +774,7 @@ class Docling(Parser):
     ocr: bool = True
     ocr_languages: tuple[str, ...] = ("eng",)
     skip_ocr_with_text: bool = True
+    remote_ocr: RemoteOcr | None = None
     extract_assets: bool = True
     classify_assets: Annotated[bool, RUNTIME] = False
     threads: Annotated[int, RUNTIME] = 1

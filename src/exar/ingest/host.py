@@ -15,10 +15,10 @@ import asyncio
 import inspect
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import Executor
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from functools import cache
 from pathlib import Path
-from typing import ClassVar, Literal, Protocol, runtime_checkable
+from typing import Annotated, ClassVar, Literal, Protocol, runtime_checkable
 
 from pydantic import Field, PydanticSchemaGenerationError, TypeAdapter
 from pydantic_core import PydanticSerializationError
@@ -33,6 +33,7 @@ __all__ = [
     "Device",
     "Host",
     "Offloaded",
+    "RemoteOcr",
     "Revised",
     "SyncComponent",
     "configure",
@@ -109,6 +110,27 @@ class Offloaded[A, R]:
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RemoteOcr:
+    """A vision-language model that reads whole pages over an OpenAI-compatible API in place of a local OCR engine.
+
+    Args:
+        preset: Docling's VLM preset of the model, such as `lightonocr3_4b`, which sets its prompt and output format.
+        base_url: The base URL of the API, such as `http://localhost:8000/v1`.
+        model: The name the server serves the model under, the one of the preset if None.
+        api_key: The bearer key of the server, if it needs one.
+        concurrency: Pages in flight at once.
+        timeout: Seconds a page may take.
+    """
+
+    preset: str
+    base_url: Annotated[str, RUNTIME]
+    model: str | None = None
+    api_key: Annotated[str | None, RUNTIME] = field(default=None, repr=False)
+    concurrency: Annotated[int, RUNTIME] = 4
+    timeout: Annotated[float, RUNTIME] = 300
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class Host:
     """What a host tells every component, each one taking the facts it has a field for.
 
@@ -126,6 +148,7 @@ class Host:
     extract_assets: bool = True
     classify_assets: bool = False
     device: Device = "cpu"
+    remote_ocr: RemoteOcr | None = None
 
 
 _HOST = Host()

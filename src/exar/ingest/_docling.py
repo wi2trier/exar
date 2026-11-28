@@ -13,16 +13,25 @@ from docling.datamodel.backend_options import (
     MarkdownBackendOptions,
     PdfBackendOptions,
 )
-from docling.datamodel.base_models import ConversionStatus, InputFormat
+from docling.datamodel.base_models import (
+    ConversionStatus,
+    FormatToExtensions,
+    InputFormat,
+)
 from docling.datamodel.pipeline_options import (
     ConvertPipelineOptions,
     TesseractOcrOptions,
     ThreadedPdfPipelineOptions,
+    VlmConvertOptions,
+    VlmPipelineOptions,
 )
+from docling.datamodel.vlm_engine_options import ApiVlmEngineOptions, VlmEngineType
 from docling.document_converter import DocumentConverter
+from docling.pipeline.vlm_pipeline import VlmPipeline
 from docling_core.types.doc import DoclingDocument, PictureItem
+from pydantic import AnyUrl
 
-from .host import Device
+from .host import Device, RemoteOcr
 from .media import png
 from .model import Asset, AssetRole, BBox, Parsed, link_images
 
@@ -40,6 +49,9 @@ class Settings(Protocol):
 
     @property
     def skip_ocr_with_text(self) -> bool: ...
+
+    @property
+    def remote_ocr(self) -> RemoteOcr | None: ...
 
     @property
     def extract_assets(self) -> bool: ...
@@ -63,6 +75,13 @@ class Settings(Protocol):
 
 
 _PDF_FORMATS = frozenset({InputFormat.PDF, InputFormat.IMAGE, InputFormat.METS_GBS})
+# The formats a `RemoteOcr` reads, rendered page by page.
+_PAGE_FORMATS = frozenset({InputFormat.PDF, InputFormat.IMAGE})
+_PAGE_EXTENSIONS = frozenset(
+    f".{extension}"
+    for format in _PAGE_FORMATS
+    for extension in FormatToExtensions[format]
+)
 # Backends that bound the pixels of an image by an option of their own instead of the limit of Pillow.
 _PIXEL_BOUNDED = {
     InputFormat.IMAGE: PdfBackendOptions,
@@ -77,6 +96,7 @@ _UNKNOWN = frozenset({"other", "picture_group"})
 
 
 class _Update(TypedDict, total=False):
+    pipeline_cls: type[VlmPipeline]
     pipeline_options: ConvertPipelineOptions
     backend_options: PdfBackendOptions | HTMLBackendOptions | MarkdownBackendOptions
 
@@ -100,9 +120,7 @@ def _has_text_layer(source: Path) -> bool:
     return pages > 0 and 2 * len(classification.pages_needing_ocr) < pages
 
 
-# Every converter holds its own models, so only the configurations in use stay.
-@lru_cache(maxsize=2)
-def _converter(config: Settings, ocr: bool) -> DocumentConverter:
+def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentConverter:
     accelerator = AcceleratorOptions(
         num_threads=config.threads,
         device=AcceleratorDevice(config.device),
@@ -119,12 +137,17 @@ def _converter(config: Settings, ocr: bool) -> DocumentConverter:
         table_batch_size=batch_size,
     )
     convert = ConvertPipelineOptions(accelerator_options=accelerator)
+    vlm = None if remote is None else _vlm(remote, config)
     converter = DocumentConverter()
 
     for format, default in converter.format_to_options.items():
         update: _Update = {
             "pipeline_options": pdf if format in _PDF_FORMATS else convert
         }
+
+        if vlm is not None and format in _PAGE_FORMATS:
+            update = {"pipeline_cls": VlmPipeline, "pipeline_options": vlm}
+
         backend = _PIXEL_BOUNDED.get(format)
 
         if backend is not None and config.max_image_pixels is not None:
@@ -135,6 +158,39 @@ def _converter(config: Settings, ocr: bool) -> DocumentConverter:
         converter.format_to_options[format] = default.model_copy(update=update)
 
     return converter
+
+
+# Every local converter holds its own models, so only the configurations in use stay.
+@lru_cache(maxsize=2)
+def _converter(config: Settings, ocr: bool) -> DocumentConverter:
+    return _build(config, ocr, None)
+
+
+# A remote one holds no models, so it evicts no local one.
+@lru_cache(maxsize=2)
+def _remote_converter(config: Settings, remote: RemoteOcr) -> DocumentConverter:
+    return _build(config, True, remote)
+
+
+def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
+    """The pipeline that sends every page to *remote*, whose preset sets the prompt and the output format."""
+    key = remote.api_key
+    engine = ApiVlmEngineOptions(
+        engine_type=VlmEngineType.API,
+        url=AnyUrl(f"{remote.base_url.rstrip('/')}/chat/completions"),
+        headers={} if key is None else {"Authorization": f"Bearer {key}"},
+        # Any param replaces the API params of the preset,
+        # while its token limit and temperature are sent per request.
+        params={} if remote.model is None else {"model": remote.model},
+        timeout=remote.timeout,
+        concurrency=remote.concurrency,
+    )
+
+    return VlmPipelineOptions(
+        vlm_options=VlmConvertOptions.from_preset(remote.preset, engine_options=engine),
+        enable_remote_services=True,
+        generate_picture_images=config.extract_assets,
+    )
 
 
 def _role(item: PictureItem) -> AssetRole:
@@ -186,7 +242,13 @@ def parse(source: Path, config: Settings) -> Parsed:
         and source.suffix.lower() == ".pdf"
         and _has_text_layer(source)
     )
-    result = _converter(config, ocr).convert(source)
+    remote = config.remote_ocr
+    converter = (
+        _remote_converter(config, remote)
+        if ocr and remote is not None and source.suffix.lower() in _PAGE_EXTENSIONS
+        else _converter(config, ocr)
+    )
+    result = converter.convert(source)
     document = result.document
 
     if result.status == ConversionStatus.PARTIAL_SUCCESS:
