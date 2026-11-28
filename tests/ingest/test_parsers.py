@@ -180,9 +180,10 @@ def test_kreuzberg_links_images(tmp_path: Path) -> None:
     assert list(parsed.assets) == ["image_000000.png", "image_000001.png"]
 
 
-def _pdf(path: Path, text: str) -> Path:
-    """Writes a single page PDF drawing `text` in a standard font, with a real cross-reference table."""
-    stream = f"BT /F1 24 Tf 72 700 Td ({text}) Tj ET".encode()
+def _pdf(path: Path, *lines: str) -> Path:
+    """Writes a single page PDF drawing `lines` in a standard font, with a real cross-reference table."""
+    shown = " 0 -30 Td ".join(f"({line}) Tj" for line in lines)
+    stream = f"BT /F1 24 Tf 72 700 Td {shown} ET".encode()
     objects = [
         b"<</Type/Catalog/Pages 2 0 R>>",
         b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
@@ -242,39 +243,168 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
         VlmConvertOptions,
         VlmPipelineOptions,
     )
-    from docling.datamodel.vlm_engine_options import ApiVlmEngineOptions
-    from docling.pipeline.vlm_pipeline import VlmPipeline
 
-    from exar.ingest._docling import _remote_converter
+    from exar.ingest._docling import _EngineOptions, _remote_converter, _RemotePipeline
 
     remote = RemoteOcr(
         preset="lightonocr3_4b",
         base_url="http://localhost:8000/v1",
         model="lightonocr-3-4b",
         api_key="secret",
+        unix_socket="/run/ocr.sock",
     )
     config = Docling(remote_ocr=remote)
     scanned = _remote_converter(config, remote).format_to_options
 
-    assert scanned[InputFormat.PDF].pipeline_cls is VlmPipeline
-    assert scanned[InputFormat.IMAGE].pipeline_cls is VlmPipeline
+    assert scanned[InputFormat.PDF].pipeline_cls is _RemotePipeline
+    assert scanned[InputFormat.IMAGE].pipeline_cls is _RemotePipeline
 
     options = scanned[InputFormat.PDF].pipeline_options
     assert isinstance(options, VlmPipelineOptions)
     assert isinstance(options.vlm_options, VlmConvertOptions)
     engine = options.vlm_options.engine_options
-    assert isinstance(engine, ApiVlmEngineOptions)
+    assert isinstance(engine, _EngineOptions)
     assert str(engine.url) == "http://localhost:8000/v1/chat/completions"
     assert engine.headers == {"Authorization": "Bearer secret"}
     assert engine.params == {"model": "lightonocr-3-4b"}
+    assert engine.unix_socket == "/run/ocr.sock"
 
     # The endpoint and its key name no output, unlike the preset and the model.
-    moved = replace(remote, base_url="http://other/v1", api_key=None)
+    moved = replace(remote, base_url="http://other/v1", api_key=None, unix_socket=None)
     assert fingerprint(config) == fingerprint(Docling(remote_ocr=moved))
     assert fingerprint(config) != fingerprint(
         Docling(remote_ocr=replace(remote, model="m"))
     )
     assert "secret" not in repr(config)
+
+
+def _remote_ocr(
+    monkeypatch: pytest.MonkeyPatch, respond: Callable[[], object]
+) -> list[object]:
+    """Answers every page sent to the remote OCR model with *respond*, returning the requests."""
+    import httpx2
+
+    from exar.ingest import _docling
+
+    requests: list[object] = []
+
+    def handle(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        response = respond()
+        assert isinstance(response, httpx2.Response)
+
+        return response
+
+    monkeypatch.setattr(
+        _docling,
+        "_client",
+        lambda options, unix_socket: httpx2.Client(
+            transport=httpx2.MockTransport(handle), headers=options.headers
+        ),
+    )
+
+    return requests
+
+
+def test_docling_raises_when_the_remote_model_misses_a_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("docling")
+    import httpx2
+
+    from exar.ingest import IncompleteConversion
+
+    # A redirect fails the page rather than taking it elsewhere.
+    requests = _remote_ocr(
+        monkeypatch,
+        lambda: httpx2.Response(307, headers={"Location": "http://elsewhere/v1"}),
+    )
+    source = tmp_path / "scan.png"
+    PIL.Image.new("RGB", (200, 150), "green").save(source)
+    remote = RemoteOcr(preset="lightonocr3_4b", base_url="http://ocr/v1")
+
+    with pytest.raises(IncompleteConversion, match="HTTP 307"):
+        Docling(remote_ocr=remote)(source)
+
+    assert len(requests) == 1
+
+
+def test_docling_sends_only_the_pages_needing_ocr_to_the_remote_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("docling")
+    import httpx2
+    import pypdfium2
+    from docling.datamodel.base_models import ConversionStatus
+    from docling_core.types.doc import (
+        BoundingBox,
+        DocItemLabel,
+        DoclingDocument,
+        ProvenanceItem,
+        Size,
+    )
+
+    from exar.ingest import _docling
+
+    source = tmp_path / "mixed.pdf"
+
+    with pypdfium2.PdfDocument.new() as mixed:
+        # Enough lines that the text page counts as native beside the scanned one.
+        text = _pdf(
+            tmp_path / "text.pdf", *(f"Native line {line}" for line in range(5))
+        )
+
+        for part in (text, _scan_pdf(tmp_path / "scan")):
+            with pypdfium2.PdfDocument(part) as pdf:
+                mixed.import_pages(pdf)
+
+        mixed.save(source)
+
+    # The local conversion of the native page, which needs no layout model here.
+    native = DoclingDocument(name="mixed")
+    _ = native.add_page(page_no=1, size=Size(width=612, height=792))
+    _ = native.add_text(
+        label=DocItemLabel.TEXT,
+        text="Native text",
+        prov=ProvenanceItem(
+            page_no=1, bbox=BoundingBox(l=0, t=0, r=1, b=1), charspan=(0, 11)
+        ),
+    )
+
+    @dataclass(frozen=True, slots=True)
+    class Converted:
+        document: DoclingDocument
+        status: ConversionStatus = ConversionStatus.SUCCESS
+        errors: tuple[()] = ()
+
+    @dataclass(frozen=True, slots=True)
+    class Local:
+        def convert(self, source: Path) -> Converted:
+            return Converted(native)
+
+    monkeypatch.setattr(_docling, "_converter", lambda config, ocr: Local())
+    requests = _remote_ocr(
+        monkeypatch,
+        lambda: httpx2.Response(
+            200,
+            json={
+                "id": "page",
+                "created": 0,
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "Scanned text"},
+                        "finish_reason": "stop",
+                    }
+                ],
+            },
+        ),
+    )
+    remote = RemoteOcr(preset="lightonocr3_4b", base_url="http://ocr/v1")
+    parsed = Docling(remote_ocr=remote)(source)
+
+    assert len(requests) == 1
+    assert parsed.markdown == "Native text\n\nScanned text"
 
 
 def test_anydoc_converts_structure_to_markdown(tmp_path: Path) -> None:

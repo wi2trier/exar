@@ -1,12 +1,19 @@
 """The Docling backend of `exar.ingest.parsers.Docling`."""
 
+import base64
 import logging
-from functools import lru_cache
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from functools import lru_cache, partial
+from io import BytesIO
 from pathlib import Path
 from typing import Protocol, TypedDict
 
+import httpx2
 import pdf_inspector
 import PIL.PngImagePlugin
+import pypdfium2
 from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
 from docling.datamodel.backend_options import (
     HTMLBackendOptions,
@@ -15,9 +22,13 @@ from docling.datamodel.backend_options import (
 )
 from docling.datamodel.base_models import (
     ConversionStatus,
+    DocumentStream,
     FormatToExtensions,
     InputFormat,
+    OpenAiApiResponse,
+    VlmStopReason,
 )
+from docling.datamodel.document import ConversionResult
 from docling.datamodel.pipeline_options import (
     ConvertPipelineOptions,
     TesseractOcrOptions,
@@ -25,14 +36,19 @@ from docling.datamodel.pipeline_options import (
     VlmConvertOptions,
     VlmPipelineOptions,
 )
-from docling.datamodel.settings import settings as docling_settings
 from docling.datamodel.vlm_engine_options import ApiVlmEngineOptions, VlmEngineType
 from docling.document_converter import DocumentConverter
+from docling.models.inference_engines.vlm.api_openai_compatible_engine import (
+    ApiVlmEngine,
+)
+from docling.models.inference_engines.vlm.base import VlmEngineInput, VlmEngineOutput
+from docling.models.stages.vlm_convert.vlm_convert_model import VlmConvertModel
 from docling.pipeline.vlm_pipeline import VlmPipeline
+from docling.utils.stop_reason import normalize_stop_reason
 from docling_core.types.doc import DoclingDocument, PictureItem
-from pydantic import AnyUrl
+from pydantic import AnyUrl, ValidationError
 
-from .host import Device, RemoteOcr
+from .host import Device, IncompleteConversion, RemoteOcr
 from .media import png
 from .model import Asset, AssetRole, BBox, Parsed, link_images
 
@@ -108,18 +124,26 @@ PIL.PngImagePlugin.MAX_TEXT_CHUNK = 32 * 1024 * 1024  # ty: ignore[invalid-assig
 PIL.PngImagePlugin.MAX_TEXT_MEMORY = 64 * 1024 * 1024
 
 
+def _pages_needing_ocr(source: Path) -> list[int] | None:
+    """The 0-based pages of a PDF that need OCR, None if it cannot be classified."""
+    try:
+        classification = pdf_inspector.classify_pdf(str(source))
+    except Exception:  # noqa: BLE001
+        # The bindings document no errors, and a needless OCR pass beats a failed parse.
+        return None
+
+    if classification.page_count == 0:
+        return None
+
+    return sorted(classification.pages_needing_ocr)
+
+
 def _has_text_layer(source: Path) -> bool:
     """Whether no page of a PDF needs OCR, false if it cannot be classified.
 
     A single scanned page sends the whole document to OCR, which keeps its text.
     """
-    try:
-        classification = pdf_inspector.classify_pdf(str(source))
-    except Exception:  # noqa: BLE001
-        # The bindings document no errors, and a needless OCR pass beats a failed parse.
-        return False
-
-    return classification.page_count > 0 and not classification.pages_needing_ocr
+    return _pages_needing_ocr(source) == []
 
 
 def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentConverter:
@@ -148,7 +172,7 @@ def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentCon
         }
 
         if vlm is not None and format in _PAGE_FORMATS:
-            update = {"pipeline_cls": VlmPipeline, "pipeline_options": vlm}
+            update = {"pipeline_cls": _RemotePipeline, "pipeline_options": vlm}
 
         backend = _PIXEL_BOUNDED.get(format)
 
@@ -174,10 +198,16 @@ def _remote_converter(config: Settings, remote: RemoteOcr) -> DocumentConverter:
     return _build(config, True, remote)
 
 
+class _EngineOptions(ApiVlmEngineOptions):
+    """The options of the API engine of Docling, with the socket `_Engine` connects through."""
+
+    unix_socket: str | None = None
+
+
 def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
     """The pipeline that sends every page to *remote*, whose preset sets the prompt and the output format."""
     key = remote.api_key
-    engine = ApiVlmEngineOptions(
+    engine = _EngineOptions(
         engine_type=VlmEngineType.API,
         url=AnyUrl(f"{remote.base_url.rstrip('/')}/chat/completions"),
         headers={} if key is None else {"Authorization": f"Bearer {key}"},
@@ -185,7 +215,7 @@ def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
         # while its token limit and temperature are sent per request.
         params={} if remote.model is None else {"model": remote.model},
         timeout=remote.timeout,
-        concurrency=remote.concurrency,
+        unix_socket=remote.unix_socket,
     )
 
     return VlmPipelineOptions(
@@ -193,6 +223,111 @@ def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
         enable_remote_services=True,
         generate_picture_images=config.extract_assets,
     )
+
+
+def _client(options: ApiVlmEngineOptions, unix_socket: str | None) -> httpx2.Client:
+    """A client of the endpoint in *options* alone, following no redirect and taking no proxy from the environment."""
+    return httpx2.Client(
+        transport=None
+        if unix_socket is None
+        else httpx2.HTTPTransport(uds=unix_socket),
+        headers=options.headers,
+        timeout=options.timeout,
+        follow_redirects=False,
+        trust_env=False,
+    )
+
+
+def _failed(reason: str) -> VlmEngineOutput:
+    """The output of a page the model did not read, which Docling reports as a partial conversion."""
+    return VlmEngineOutput(
+        text="", stop_reason=VlmStopReason.INFERENCE_ERROR, metadata={"error": reason}
+    )
+
+
+class _Engine(ApiVlmEngine):
+    """The API engine of Docling, posting every page through `_client` rather than a session of its own."""
+
+    def predict_batch(self, input_batch: list[VlmEngineInput]) -> list[VlmEngineOutput]:
+        """Read the pages of a batch one after another, as every conversion sends one page."""
+        options = self.options
+        socket = options.unix_socket if isinstance(options, _EngineOptions) else None
+
+        with _client(options, socket) as client:
+            return [self._read(client, page) for page in input_batch]
+
+    def _read(self, client: httpx2.Client, page: VlmEngineInput) -> VlmEngineOutput:
+        image = base64.b64encode(png(page.image)).decode()
+        content = [
+            {
+                "type": "image_url",
+                "image_url": {"url": f"data:image/png;base64,{image}"},
+            },
+            {"type": "text", "text": page.prompt},
+        ]
+        payload = {
+            "messages": [{"role": "user", "content": content}],
+            **self._params(page),
+        }
+
+        try:
+            response = client.post(str(self.options.url), json=payload)
+
+            # A redirect counts as a failure too, since the page may go nowhere else.
+            if not response.is_success:
+                return _failed(f"HTTP {response.status_code}")
+
+            answer = OpenAiApiResponse.model_validate_json(response.content)
+        except (httpx2.HTTPError, ValidationError) as error:
+            return _failed(f"{type(error).__name__}: {error}")
+
+        if not answer.choices:
+            return _failed("The response holds no choice")
+
+        choice = answer.choices[0]
+
+        return VlmEngineOutput(
+            text=(choice.message.content or "").strip(),
+            stop_reason=normalize_stop_reason(choice.finish_reason),
+        )
+
+    def _params(self, page: VlmEngineInput) -> dict[str, object]:
+        """The API params of *page*, layered as the API engine of Docling does."""
+        params: dict[str, object] = (
+            {} if self.user_params else dict(self.model_api_params)
+        )
+        params["temperature"] = page.temperature
+
+        if page.max_new_tokens:
+            params["max_tokens"] = page.max_new_tokens
+
+        params.update(page.extra_generation_config.get("api_params", {}))
+        params.update(self.user_params)
+
+        if "max_completion_tokens" in params:
+            _ = params.pop("max_tokens", None)
+
+        if page.stop_strings and "stop" not in self.user_params:
+            params["stop"] = page.stop_strings
+
+        return params
+
+
+class _RemotePipeline(VlmPipeline):
+    """The VLM pipeline of Docling, reading its pages through `_Engine`."""
+
+    def __init__(self, pipeline_options: VlmPipelineOptions) -> None:
+        super().__init__(pipeline_options)
+
+        for stage in self.build_pipe:
+            if isinstance(stage, VlmConvertModel) and isinstance(
+                stage.engine, ApiVlmEngine
+            ):
+                stage.engine = _Engine(
+                    enable_remote_services=True,
+                    options=stage.engine.options,
+                    model_config=stage.engine.model_config,
+                )
 
 
 def _role(item: PictureItem) -> AssetRole:
@@ -237,64 +372,176 @@ def prepare(config: Settings) -> None:
     _ = _converter(config, config.ocr).initialize_pipeline(InputFormat.PDF)
 
 
-def parse(source: Path, config: Settings) -> Parsed:
-    """Parses a file, replacing every image placeholder of Docling with a reference to its asset."""
-    ocr = config.ocr and not (
-        config.skip_ocr_with_text
-        and source.suffix.lower() == ".pdf"
-        and _has_text_layer(source)
+@dataclass(frozen=True, slots=True)
+class _Part:
+    """The pages of a parsed file taken from one converted document.
+
+    Args:
+        document: The converted document.
+        page_no: Its one page taken, every page if None.
+        page: The page of the file it holds, if it differs from the pages of *document*.
+    """
+
+    document: DoclingDocument
+    page_no: int | None = None
+    page: int | None = None
+
+
+def _errors(result: ConversionResult) -> str:
+    return "; ".join(
+        f"page {error.page_no or '?'} {error.component_type}: {error.error_message}"
+        for error in result.errors
     )
-    remote = config.remote_ocr
-    perf = docling_settings.perf
-    batch = perf.page_batch_size
 
-    if ocr and remote is not None and source.suffix.lower() in _PAGE_EXTENSIONS:
-        converter = _remote_converter(config, remote)
-        # The pipeline sends the pages of one batch at a time, a process-wide setting.
-        perf.page_batch_size = max(batch, remote.concurrency)
-    else:
-        converter = _converter(config, ocr)
 
-    try:
-        result = converter.convert(source)
-    finally:
-        perf.page_batch_size = batch
-    document = result.document
+def _convert(converter: DocumentConverter, source: Path) -> DoclingDocument:
+    """Converts *source* locally, a partial conversion keeping what it read."""
+    result = converter.convert(source)
 
     if result.status == ConversionStatus.PARTIAL_SUCCESS:
         logger.warning(
             "Docling converted %s only in part: %s",
             source.name,
-            "; ".join(
-                f"page {error.page_no or '?'} {error.component_type}: {error.error_message}"
-                for error in result.errors
-            )
-            or "no errors reported",
+            _errors(result) or "no errors reported",
         )
 
-    # One entry per placeholder, so a picture without an image keeps the later ones aligned.
-    assets: list[Asset | None] = []
+    return result.document
 
-    for item, _ in document.iterate_items():
+
+def _read_remotely(
+    source: Path | DocumentStream, config: Settings, remote: RemoteOcr, shown: str
+) -> DoclingDocument:
+    """Reads every page of *source*, *shown* in errors, with *remote*.
+
+    Raises:
+        IncompleteConversion: When a page was not read in full.
+    """
+    result = _remote_converter(config, remote).convert(source, raises_on_error=False)
+
+    if result.status != ConversionStatus.SUCCESS:
+        raise IncompleteConversion(
+            f"{remote.preset} did not read {shown}: "
+            f"{_errors(result) or result.status.value}"
+        )
+
+    return result.document
+
+
+def _read_page(
+    source: Path, config: Settings, remote: RemoteOcr, page: int
+) -> DoclingDocument:
+    """Reads the 0-based *page* of the PDF *source* with *remote*, sending it alone."""
+    output = BytesIO()
+
+    with pypdfium2.PdfDocument(source) as pdf, pypdfium2.PdfDocument.new() as single:
+        single.import_pages(pdf, [page])
+        single.save(output)
+
+    output.seek(0)
+
+    return _read_remotely(
+        DocumentStream(name=source.name, stream=output),
+        config,
+        remote,
+        f"page {page + 1} of {source.name}",
+    )
+
+
+def _scanned(source: Path, config: Settings, remote: RemoteOcr) -> list[_Part]:
+    """Reads the pages of a PDF that need OCR with *remote*, each on its own, and the others locally without OCR."""
+    with pypdfium2.PdfDocument(source) as pdf:
+        count = len(pdf)
+
+    # A PDF that cannot be classified is read wholly with OCR.
+    needing = _pages_needing_ocr(source) if config.skip_ocr_with_text else None
+    scanned = list(range(count)) if needing is None else needing
+
+    if not scanned:
+        return [_Part(_convert(_converter(config, False), source))]
+
+    with ThreadPoolExecutor(remote.concurrency) as pool:
+        read = dict(
+            zip(
+                scanned,
+                pool.map(partial(_read_page, source, config, remote), scanned),
+                strict=True,
+            )
+        )
+
+    if len(read) == count:
+        return [_Part(read[page], page=page + 1) for page in range(count)]
+
+    native = _convert(_converter(config, False), source)
+
+    return [
+        _Part(read[page], page=page + 1) if page in read else _Part(native, page + 1)
+        for page in range(count)
+    ]
+
+
+def _assets(part: _Part, extract: bool) -> Iterator[Asset | None]:
+    """One asset per image placeholder of *part*, None for a picture without an image."""
+    document = part.document
+
+    for item, _ in document.iterate_items(page_no=part.page_no):
         if not isinstance(item, PictureItem):
             continue
 
         # Without images, every placeholder is dropped.
-        image = item.get_image(document) if config.extract_assets else None
-        assets.append(
+        image = item.get_image(document) if extract else None
+        page = part.page or (int(item.prov[0].page_no) if item.prov else None)
+        yield (
             None
             if image is None
             else Asset(
                 data=png(image),
                 role=_role(item),
                 bbox=_bbox(item, document),
-                page=int(item.prov[0].page_no) if item.prov else None,
+                page=page,
                 caption=item.caption_text(document).strip() or None,
             )
         )
 
+
+def parse(source: Path, config: Settings) -> Parsed:
+    """Parses a file, replacing every image placeholder of Docling with a reference to its asset.
+
+    With a `RemoteOcr`, a PDF sends only its pages needing OCR to the model and an image is sent whole.
+
+    Raises:
+        IncompleteConversion: When the `RemoteOcr` did not read every page it was sent.
+    """
+    suffix = source.suffix.lower()
+    remote = config.remote_ocr
+
+    if config.ocr and remote is not None and suffix in _PAGE_EXTENSIONS:
+        parts = (
+            _scanned(source, config, remote)
+            if suffix == ".pdf"
+            else [_Part(_read_remotely(source, config, remote, source.name))]
+        )
+    else:
+        ocr = config.ocr and not (
+            config.skip_ocr_with_text and suffix == ".pdf" and _has_text_layer(source)
+        )
+        parts = [_Part(_convert(_converter(config, ocr), source))]
+
     # Compact tables, since padding would turn into chunks of whitespace.
     # The placeholders follow the document order of the pictures.
+    markdown = "\n\n".join(
+        filter(
+            None,
+            (
+                part.document.export_to_markdown(
+                    compact_tables=True, page_no=part.page_no
+                )
+                for part in parts
+            ),
+        )
+    )
+
     return link_images(
-        str(document.export_to_markdown(compact_tables=True)), "<!-- image -->", assets
+        markdown,
+        "<!-- image -->",
+        [asset for part in parts for asset in _assets(part, config.extract_assets)],
     )

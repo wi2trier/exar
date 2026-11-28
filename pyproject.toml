@@ -53,7 +53,7 @@ bpmn = ["exar[cbrkit]", "cbrkit[bpmn]>=2,<3", "pydantic-graph>=2,<3", "simpleeva
 cbrkit = ["cbrkit>=2,<3"]
 chonkie = ["exar[ingest]", "chonkie>=1,<2"]
 claude-agent-sdk = ["exar[pydantic-ai]", "claude-agent-sdk>=0.2,<1"]
-docling = ["exar[ingest]", "docling>=2,<3", "pdf-inspector>=1,<2", "tesserocr>=2,<3"]
+docling = ["exar[ingest]", "docling>=2,<3", "httpx2>=2,<3", "pdf-inspector>=1,<2", "pypdfium2>=5,<6", "tesserocr>=2,<3"]
 email = ["exar[ingest]", "markdownify>=1,<2"]
 eval = ["pydantic-evals>=2,<3"]
 http = ["exar[pydantic-ai]", "httpx2>=2,<3"]

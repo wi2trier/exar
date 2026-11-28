@@ -32,6 +32,7 @@ __all__ = [
     "AsyncParser",
     "Device",
     "Host",
+    "IncompleteConversion",
     "Offloaded",
     "RemoteOcr",
     "Revised",
@@ -113,6 +114,9 @@ class Offloaded[A, R]:
 class RemoteOcr:
     """A vision-language model that reads whole pages over an OpenAI-compatible API in place of a local OCR engine.
 
+    It receives only the pages that need OCR, each rendered as an image,
+    over a connection to `base_url` alone, which follows no redirect and takes no proxy from the environment.
+
     Args:
         preset: Docling's VLM preset of the model, such as `lightonocr3_4b`, which sets its prompt and output format.
         base_url: The base URL of the API, such as `http://localhost:8000/v1`.
@@ -120,6 +124,7 @@ class RemoteOcr:
         api_key: The bearer key of the server, if it needs one.
         concurrency: Pages in flight at once.
         timeout: Seconds a page may take.
+        unix_socket: The socket the server listens on, which replaces the host of `base_url` as the destination.
     """
 
     preset: str
@@ -128,6 +133,14 @@ class RemoteOcr:
     api_key: Annotated[str | None, RUNTIME] = field(default=None, repr=False)
     concurrency: Annotated[int, RUNTIME] = 4
     timeout: Annotated[float, RUNTIME] = 300
+    unix_socket: Annotated[str | None, RUNTIME] = None
+
+
+class IncompleteConversion(Exception):
+    """A `RemoteOcr` did not read every page it was sent, such as for an error, a timeout, or a truncated or filtered answer.
+
+    A host takes it for a transient failure, keeping what the document converted to before.
+    """
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

@@ -760,8 +760,11 @@ class Docling(Parser):
         ocr: Whether to run OCR on PDFs and images.
         ocr_languages: Tesseract language codes, resolved through `TESSDATA_PREFIX`.
         skip_ocr_with_text: Whether a PDF with a text layer on every page skips OCR.
-        remote_ocr: The model that reads the PDFs and images needing OCR page by page in place of Tesseract,
+        remote_ocr: The model that reads the pages needing OCR in place of Tesseract,
             which then runs only on the other formats Docling renders as pages.
+            A PDF sends it only those pages, rendered as images, and keeps the local conversion of the others,
+            while an image is sent whole.
+            A page it does not read in full raises `IncompleteConversion`.
         extract_assets: Whether to extract the assets, such as images, else they are dropped with their references.
         classify_assets: Whether to classify the assets for their `AssetRole`.
         threads: Threads of the models.
@@ -772,7 +775,8 @@ class Docling(Parser):
     """
 
     # 1: a PDF with a scanned page among pages of text is read with OCR.
-    revision: ClassVar[int] = 1
+    # 2: a remote OCR model reads only the pages needing OCR.
+    revision: ClassVar[int] = 2
 
     ocr: bool = True
     ocr_languages: tuple[str, ...] = ("eng",)
