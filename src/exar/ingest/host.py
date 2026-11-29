@@ -137,9 +137,12 @@ class RemoteOcr:
 
 
 class IncompleteConversion(Exception):
-    """A `RemoteOcr` did not read every page it was sent, such as for an error, a timeout, or a truncated or filtered answer.
+    """A parser did not read every page of a document, such as for a failed OCR, a timeout, or a truncated or filtered answer of a `RemoteOcr`.
 
-    A host takes it for a transient failure, keeping what the document converted to before.
+    A host takes it for a failed conversion, see `exar.ingest.cut_short`, which it retries later,
+    and drops what the document converted to before, since that no longer matches the source.
+    So a document that a parser always reads only in part, such as one with a page its OCR always fails on,
+    fails every retry and stays without a conversion.
     """
 
 

@@ -1,10 +1,11 @@
 import shutil
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from email.message import EmailMessage
 from io import BytesIO
 from pathlib import Path
+from typing import Self
 
 import PIL.Image
 import pytest
@@ -12,6 +13,7 @@ import pytest
 from exar.ingest import (
     Docling,
     Email,
+    IncompleteConversion,
     Json,
     Kreuzberg,
     Offloaded,
@@ -41,8 +43,10 @@ class Fixed(Parser):
 
 @dataclass(frozen=True, slots=True)
 class Failing(Parser):
+    error: Exception = field(default_factory=lambda: ValueError("unreadable"))
+
     def __call__(self, source: Path, /) -> Parsed:
-        raise ValueError("unreadable")
+        raise self.error
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,6 +99,12 @@ def test_route_and_fallback(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="unreadable"):
         WithFallback(primary=Failing(), fallback=Fixed(" \n"))(source)
+
+    # A conversion cut short is raised rather than replaced by a fallback reading less.
+    with pytest.raises(IncompleteConversion):
+        WithFallback(
+            primary=Failing(IncompleteConversion("page 2")), fallback=Fixed("Native")
+        )(source)
 
 
 async def test_wrappers_prepare_every_parser_they_run_where_it_runs() -> None:
@@ -359,6 +369,55 @@ def test_docling_raises_when_the_remote_model_misses_a_page(
         Docling(remote_ocr=remote)(source)
 
     assert len(requests) == 1
+
+
+def test_docling_raises_instead_of_dropping_pages_it_did_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("docling")
+    from docling.datamodel.base_models import (
+        ConversionStatus,
+        DoclingComponentType,
+        ErrorItem,
+    )
+    from docling_core.types.doc import DocItemLabel, DoclingDocument
+
+    from exar.ingest import IncompleteConversion, _docling
+
+    document = DoclingDocument(name="native")
+    _ = document.add_text(label=DocItemLabel.TEXT, text="Native text")
+
+    @dataclass(frozen=True, slots=True)
+    class Local:
+        document: DoclingDocument
+        status: ConversionStatus = ConversionStatus.SUCCESS
+        errors: tuple[ErrorItem, ...] = ()
+
+        def convert(self, source: Path) -> Self:
+            return self
+
+    source = _pdf(tmp_path / "native.pdf", "Native text")
+    monkeypatch.setattr(_docling, "_converter", lambda config, ocr: Local(document))
+
+    assert Docling()(source).markdown == "Native text"
+
+    # Docling reports a page its OCR failed on as a partial conversion without it.
+    failed = ErrorItem(
+        component_type=DoclingComponentType.MODEL,
+        module_name="TesseractOcrModel",
+        error_message="OCR failed",
+        page_no=2,
+    )
+    monkeypatch.setattr(
+        _docling,
+        "_converter",
+        lambda config, ocr: Local(
+            document, ConversionStatus.PARTIAL_SUCCESS, (failed,)
+        ),
+    )
+
+    with pytest.raises(IncompleteConversion, match="page 2"):
+        Docling()(source)
 
 
 def test_docling_sends_only_the_pages_needing_ocr_to_the_remote_model(

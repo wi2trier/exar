@@ -78,6 +78,10 @@ def parse(source: Path, config: Settings) -> Parsed:
         }
 
         if engine is not None and scanned:
+            # Known gap: pdf_oxide falls back to the native text layer when OCR fails,
+            # which its binding hardcodes and only reports as a log warning,
+            # so a scanned page can end up empty instead of raising `IncompleteConversion`.
+            # Treating empty text as a failure would also fail blank scanned pages.
             markdown = "\n\n".join(
                 document.extract_text_ocr(page, engine)
                 if page in scanned

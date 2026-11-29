@@ -30,7 +30,8 @@ from ..subprocess import ProcessLimits, SubprocessError, run, sanitized_env
 from ..text import decode, fenced, markdown_cell, markdown_table
 from ..typing import JsonEntry
 from .assets import drop_assets
-from .host import RUNTIME, Device, RemoteOcr
+from .executors import WorkerCrashed
+from .host import RUNTIME, Device, IncompleteConversion, RemoteOcr
 from .media import png
 from .model import Asset, Parsed, collect_assets
 from .repair import dehyphenate, inline_footnotes
@@ -51,6 +52,7 @@ __all__ = [
     "Repaired",
     "Route",
     "WithFallback",
+    "cut_short",
     "failed",
     "garbled",
 ]
@@ -312,9 +314,27 @@ class Route(Parser):
             self.default.prepare()
 
 
+def cut_short(outcome: Parsed | Exception, /) -> bool:
+    """Whether a parser stopped before reading the whole document, by an `IncompleteConversion`, a crash of its worker, or a timeout.
+
+    Its document may be fine, so a host fails the conversion and retries it later,
+    rather than falling back to a parser that reads less, such as only the native text of a scanned PDF.
+
+    Examples:
+        >>> cut_short(IncompleteConversion("page 2")), cut_short(ValueError("malformed"))
+        (True, False)
+    """
+    return isinstance(outcome, IncompleteConversion | WorkerCrashed | TimeoutError)
+
+
 def failed(outcome: Parsed | Exception, /) -> bool:
-    """Whether a parser raised."""
-    return isinstance(outcome, Exception)
+    """Whether a parser raised for its document, such as a malformed file, not because the conversion was `cut_short`.
+
+    Examples:
+        >>> failed(ValueError("malformed")), failed(TimeoutError())
+        (True, False)
+    """
+    return isinstance(outcome, Exception) and not cut_short(outcome)
 
 
 # Three or more glyph name tokens in a row, the signature of a PDF font without a ToUnicode map.
@@ -354,7 +374,8 @@ class WithFallback(Parser):
     Args:
         primary: The parser tried first.
         fallback: The parser tried when the trigger fires.
-        trigger: Whether the outcome of the primary parser, its result or its error, needs the fallback.
+        trigger: Whether the outcome of the primary parser, its result or its error, needs the fallback,
+            by default when it `failed`, so a conversion `cut_short` is raised rather than replaced.
 
     Examples:
         >>> parser = WithFallback(primary=Route(parsers={}), fallback=PlainText(fence=False))
@@ -764,7 +785,6 @@ class Docling(Parser):
             which then runs only on the other formats Docling renders as pages.
             A PDF sends it only those pages, rendered as images, and keeps the local conversion of the others,
             while an image is sent whole.
-            A page it does not read in full raises `IncompleteConversion`.
         extract_assets: Whether to extract the assets, such as images, else they are dropped with their references.
         classify_assets: Whether to classify the assets for their `AssetRole`.
         threads: Threads of the models.
@@ -772,6 +792,9 @@ class Docling(Parser):
         device: Device of the models.
         max_image_pixels: Pixels an image of an image, HTML, or Markdown file may have, the default of Docling if None.
             Images embedded in other formats, such as Office documents, keep the limit of Pillow, see `limit_worker`.
+
+    Raises:
+        IncompleteConversion: When a page was not read in full, locally or by the `RemoteOcr`.
     """
 
     # 1: a PDF with a scanned page among pages of text is read with OCR.

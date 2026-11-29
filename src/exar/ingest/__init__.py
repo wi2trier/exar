@@ -120,6 +120,7 @@ if TYPE_CHECKING:
         Repaired,
         Route,
         WithFallback,
+        cut_short,
         failed,
         garbled,
     )
@@ -190,6 +191,7 @@ __all__ = [
     "collect_assets",
     "configure",
     "contexts",
+    "cut_short",
     "dehyphenate",
     "downscale",
     "drop_assets",
