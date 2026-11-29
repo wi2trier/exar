@@ -1,16 +1,15 @@
-"""The chonkie backends of `exar.ingest.chunkers`, one cached chonkie chunker per configuration and process."""
+"""The chonkie backends of `exar.ingest.chunkers`, whose chunkers, tokenizers, and embedding models the process shares."""
 
 from collections.abc import Callable, Sequence
 from dataclasses import replace
-from functools import cache
 
 import chonkie
 from chonkie.tokenizer import AutoTokenizer
 from chonkie.types import Chunk as ChonkieChunk
 
-from ..helpers import frozendict
 from ._markdown import pieces
 from .model import Chunk
+from .resources import load
 
 
 def _convert(text: str, chunks: list[ChonkieChunk]) -> list[Chunk]:
@@ -27,12 +26,17 @@ def _convert(text: str, chunks: list[ChonkieChunk]) -> list[Chunk]:
     ]
 
 
-@cache
 def _chunker(
-    cls: Callable[..., chonkie.BaseChunker],
-    args: tuple[object, ...],
-    options: frozendict[str, object],
+    cls: Callable[..., chonkie.BaseChunker], /, *args: object, **options: object
 ) -> chonkie.BaseChunker:
+    """A chonkie chunker with the tokenizer and the embedding model the options name loaded by the process."""
+    # A table chunker tells counting rows from counting tokens by the name of its tokenizer.
+    if isinstance(name := options.get("tokenizer"), str) and name != "row":
+        options["tokenizer"] = load_tokenizer(name)
+
+    if isinstance(model := options.get("embedding_model"), str):
+        options["embedding_model"] = load_embeddings(model)
+
     return cls(*args, **options)
 
 
@@ -44,13 +48,15 @@ def chunk[**P](
     **options: P.kwargs,
 ) -> list[Chunk]:
     """Splits a document with the chonkie chunker of a class and its options."""
-    return _convert(text, _chunker(cls, args, frozendict(options)).chunk(text))
+    return _convert(text, load(_chunker, cls, *args, **options).chunk(text))
 
 
-@cache
 def _refinery(tokenizer: str, size: int) -> chonkie.OverlapRefinery:
+    # Chonkie keeps a tokenizer of its own as it is, which its annotations leave out.
     return chonkie.OverlapRefinery(
-        tokenizer=tokenizer, context_size=size, method="suffix"
+        tokenizer=load_tokenizer(tokenizer),  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]
+        context_size=size,
+        method="suffix",
     )
 
 
@@ -74,7 +80,7 @@ def overlap(
         )
         for item in chunks
     ]
-    refined = _refinery(tokenizer, size).refine(spans)
+    refined = load(_refinery, tokenizer, size).refine(spans)
 
     return [
         replace(
@@ -87,15 +93,14 @@ def overlap(
     ]
 
 
-@cache
 def load_tokenizer(name: str) -> AutoTokenizer:
-    """The tokenizer of chonkie *name* names, cached per process, which loads one of a model hub on the first call."""
-    return AutoTokenizer(name)
+    """The tokenizer of chonkie *name* names, shared by the process, which loads one of a model hub on the first call."""
+    return load(AutoTokenizer, name)
 
 
-def load_embeddings(model: str) -> None:
-    """Loads the embedding model of chonkie *model* names, as its semantic chunker does."""
-    _ = chonkie.AutoEmbeddings.get_embeddings(model)
+def load_embeddings(model: str) -> chonkie.BaseEmbeddings:
+    """The embedding model of chonkie *model* names, shared by the process and its semantic chunkers."""
+    return load(chonkie.AutoEmbeddings.get_embeddings, model)
 
 
 def _context(

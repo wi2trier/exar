@@ -11,6 +11,7 @@ The building blocks follow the path of a document:
 - `coref`: Join chunks that depend on the chunk before them, as an injected `exar.typing.Judge` decides (`CorefMerge`).
 - `pipeline`: Chunk a document into a store with its digest and the fingerprint of the chunker (`index_document`).
 - `executors`: Run crash-prone native code in worker processes that survive crashes, hangs, and leaks.
+- `resources`: Share the models, tokenizers, and converters a process loads, and drop them all with `release`.
 - `host`: Build components from the options of an operator, fingerprint them, and run them off the event loop
   (`configure`, `fingerprint`, `offloaded`), where every component can `prepare` the models it would download.
 

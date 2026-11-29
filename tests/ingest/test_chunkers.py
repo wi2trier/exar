@@ -154,3 +154,37 @@ def test_text_is_prefix_span_and_suffix(chunker: Chunker) -> None:
 
     for chunk in chunker(text):
         assert chunk.text == chunk.prefix + text[chunk.start : chunk.end] + chunk.suffix
+
+
+def test_chonkie_shares_one_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("chonkie")
+    import chonkie
+    from chonkie.tokenizer import AutoTokenizer
+
+    from exar.ingest import _chonkie, resources
+
+    monkeypatch.setattr(resources, "_LOADER", resources.Loader())
+    loaded: list[str] = []
+
+    def tokenizer(name: str) -> AutoTokenizer:
+        loaded.append(name)
+        return AutoTokenizer("word")
+
+    monkeypatch.setattr(_chonkie, "AutoTokenizer", tokenizer)
+    chunks = _chonkie.chunk(
+        TEXT, chonkie.RecursiveChunker, tokenizer="hub", chunk_size=8
+    )
+    _ = _chonkie.overlap(TEXT, chunks, size=2, tokenizer="hub")
+    _ = _chonkie.markdown(
+        TEXT, tokenizer="hub", size=64, rows=None, min_characters=1, context=True
+    )
+    shared = _chonkie.load_tokenizer("hub")
+
+    assert loaded == ["hub"]
+    assert resources.load(_chonkie._refinery, "hub", 2).tokenizer is shared
+    assert (
+        resources.load(
+            _chonkie._chunker, chonkie.RecursiveChunker, tokenizer="hub", chunk_size=8
+        ).tokenizer
+        is shared
+    )

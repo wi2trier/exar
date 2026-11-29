@@ -1,7 +1,6 @@
 """The pdf_oxide backend of `exar.ingest.parsers.PdfOxide`."""
 
 import tempfile
-from functools import cache
 from pathlib import Path
 from typing import Protocol, TypedDict
 
@@ -9,6 +8,7 @@ from pdf_oxide import OcrConfig, OcrEngine, PdfDocument
 from pydantic import TypeAdapter
 
 from .model import Parsed, collect_assets
+from .resources import load
 
 
 class Settings(Protocol):
@@ -45,7 +45,6 @@ class _Classification(TypedDict, total=False):
 _CLASSIFICATION = TypeAdapter(_Classification)
 
 
-@cache
 def _engine(models: tuple[Path, Path, Path], threads: int) -> OcrEngine:
     return OcrEngine(*map(str, models), OcrConfig(num_threads=threads))
 
@@ -56,7 +55,7 @@ def parse(source: Path, config: Settings) -> Parsed:
     engine = (
         None
         if config.ocr_models is None
-        else _engine(config.ocr_models, config.threads)
+        else load(_engine, config.ocr_models, config.threads)
     )
     scanned: set[int] = (
         set()

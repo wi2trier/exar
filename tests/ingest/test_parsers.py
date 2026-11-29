@@ -276,7 +276,7 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
         VlmPipelineOptions,
     )
 
-    from exar.ingest._docling import _EngineOptions, _remote_converter, _RemotePipeline
+    from exar.ingest._docling import _build, _EngineOptions, _RemotePipeline
 
     remote = RemoteOcr(
         preset="lightonocr3_4b",
@@ -286,7 +286,7 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
         unix_socket="/run/ocr.sock",
     )
     config = Docling(remote_ocr=remote)
-    scanned = _remote_converter(config, remote).format_to_options
+    scanned = _build(config, True, remote).format_to_options
 
     assert scanned[InputFormat.PDF].pipeline_cls is _RemotePipeline
     assert scanned[InputFormat.IMAGE].pipeline_cls is _RemotePipeline

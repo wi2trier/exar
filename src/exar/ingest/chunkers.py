@@ -268,7 +268,7 @@ class SemanticChunker(_Sized):
             from ._chonkie import load_embeddings, load_tokenizer
 
         _ = load_tokenizer(self.tokenizer)
-        load_embeddings(self.model)
+        _ = load_embeddings(self.model)
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

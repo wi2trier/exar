@@ -5,7 +5,7 @@ import logging
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from functools import lru_cache, partial
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Protocol, TypedDict
@@ -51,6 +51,7 @@ from pydantic import AnyUrl, ValidationError
 from .host import Device, IncompleteConversion, RemoteOcr
 from .media import png
 from .model import Asset, AssetRole, BBox, Parsed, link_images
+from .resources import load
 
 logger = logging.getLogger(__name__)
 
@@ -211,16 +212,9 @@ def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentCon
     return converter
 
 
-# Every local converter holds its own models, so only the configurations in use stay.
-@lru_cache(maxsize=2)
 def _converter(config: Settings, ocr: bool) -> DocumentConverter:
-    return _build(config, ocr, None)
-
-
-# A remote one holds no models, so it evicts no local one.
-@lru_cache(maxsize=2)
-def _remote_converter(config: Settings, remote: RemoteOcr) -> DocumentConverter:
-    return _build(config, True, remote)
+    """The local converter of the process, which holds its own models."""
+    return load(_build, config, ocr, None)
 
 
 class _EngineOptions(ApiVlmEngineOptions):
@@ -445,7 +439,7 @@ def _read_remotely(
     Raises:
         IncompleteConversion: When a page was not read in full.
     """
-    result = _remote_converter(config, remote).convert(source, raises_on_error=False)
+    result = load(_build, config, True, remote).convert(source, raises_on_error=False)
 
     if result.status != ConversionStatus.SUCCESS:
         raise IncompleteConversion(
