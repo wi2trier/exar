@@ -1,6 +1,6 @@
 """Text helpers for language models: decoding bytes, framing data in tags, and fitting text into a budget.
 
-`decode` turns bytes into text, `as_text` renders any value as text, `TEXT` validates an output as text,
+`decode` turns bytes into text, `replace_controls` masks the characters it refuses, `as_text` renders any value as text, `TEXT` validates an output as text,
 multimodal content such as a prompt with images as text with placeholders for its media (`genai_parts`),
 `tagged` frames untrusted data in a tag it cannot break out of, and `fenced` in a Markdown code fence.
 `render_example` frames a run as a few-shot example, and `replace_once` edits a text unambiguously.
@@ -56,6 +56,7 @@ __all__ = [
     "os_reason",
     "plural",
     "render_example",
+    "replace_controls",
     "replace_once",
     "tagged",
     "truncate_around",
@@ -126,6 +127,19 @@ def decode(content: bytes, /) -> Decoded | None:
         return None
 
     return Decoded(text=text, encoding=encoding)
+
+
+def replace_controls(text: str, /) -> str:
+    r"""Replaces the binary control characters that make `decode` refuse a text with U+FFFD.
+
+    A PDF extractor emits them for the glyphs of a font without Unicode mapping,
+    such as `\x91` for `Ø`, so the replacement marks the unknown glyph and keeps the words around it apart.
+
+    Examples:
+        >>> replace_controls("Bolzen \x9116\tmit\n")
+        'Bolzen \ufffd16\tmit\n'
+    """
+    return _BINARY_CONTROL.sub("\ufffd", text)
 
 
 def fenced(text: str, language: str = "", /) -> str:
