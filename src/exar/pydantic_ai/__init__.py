@@ -13,18 +13,20 @@
   whose effects `DeclaredEffects` declares for tools built elsewhere.
 - `RetrieveExperience`: Gives an agent the hints of past runs of similar tasks (`exar.experience`),
   reported as a read of the tool `retrieve_experience` or by calling it, for the task its `task` projects a prompt onto, such as its text (`prompt_text`).
-- `compaction`: `CompactOnOverflow` summarizes a history the context window refused, keeping the prompt cache,
-  with `summarize`, `is_compaction`, and `compaction_cut` for hosts that compact on their own.
+- `compaction`: `SummaryCompaction`, a `compact_history` hook, summarizes a history the context window refused or on request,
+  keeping the prompt cache, `CompactionWindow` sends later runs only the window from the summary on,
+  and `place_compactions` puts each summary of a stored conversation after what it summarized.
 - `RecordWorkspace`: Records the files each run changed in its workspace as `exar.experience.FileChanges`,
   compared by `snapshot` and `changes`, for the hints `exar.experience.Files`.
 - `ToolNote`, `RunNote`: Report the state of a run as tool results or instructions rendered once per run, keeping the prompt cache.
 - `guards`: Guards against slips of models and limits of providers, such as `LenientArguments`, `LimitNotes`, and `PromptImageLimit`,
   and `ToolOutputFence`, which frames every tool result as data without authority.
 
-Two shapes in the histories that hosts store are a stable contract, since exar reads them back,
-and a change of either comes with a way to read the old one:
+Two shapes in the histories that hosts store are a contract, since exar reads them back,
+and a change of either is a breaking change that hosts migrate their stored histories for:
 
-- A compaction is a response whose first part is a `CompactionPart` without a provider (`is_compaction`, `compaction_window`).
+- A summary is a request holding a `CompactionPart` without a provider,
+  as pydantic-ai's compaction hook stores it (`is_compaction`, `compaction_window`).
 - A note of `ToolNote` is a response of tool calls followed by a request of their returns,
   found by the name and the arguments of the tool (`latest_read`).
 

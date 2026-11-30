@@ -456,7 +456,7 @@ cycle = CbrCycle(experience=cases, reuse=PydanticAiAgent(run=lead.run, name="lea
 trace = run(cycle, "Draft a reply", RunConfig(policy=allow_all))
 ```
 
-Guards (`exar.pydantic_ai.guards`) cover slips of models and limits of providers, such as `LenientArguments`, `LimitNotes`, and `PromptImageLimit`, beside the `ToolOutputLimits` of pydantic-ai-harness, `ToolOutputFence` frames every tool result as data without authority, and `CompactOnOverflow` (`exar.pydantic_ai.compaction`) summarizes a history the context window refused while keeping the prompt cache.
+Guards (`exar.pydantic_ai.guards`) cover slips of models and limits of providers, such as `LenientArguments`, `LimitNotes`, and `PromptImageLimit`, beside the `ToolOutputLimits` of pydantic-ai-harness, `ToolOutputFence` frames every tool result as data without authority, and `SummaryCompaction` (`exar.pydantic_ai.compaction`), a `compact_history` hook of pydantic-ai, summarizes a history the context window refused, or on request, while keeping the prompt cache.
 
 ### Claude Agent SDK
 

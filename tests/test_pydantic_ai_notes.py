@@ -6,7 +6,6 @@ from pydantic_ai.messages import (
     CompactionPart,
     ModelMessage,
     ModelMessagesTypeAdapter,
-    ModelRequest,
     ModelResponse,
     TextPart,
     ToolReturnPart,
@@ -85,7 +84,7 @@ def test_stored_histories_keep_their_markers() -> None:
     """The shapes exar reads back from stored histories, see `exar.pydantic_ai`."""
     stored = ModelMessagesTypeAdapter.validate_json("""[
         {"kind": "request", "parts": [{"part_kind": "user-prompt", "content": "old"}]},
-        {"kind": "response", "parts": [{"part_kind": "compaction", "content": "sum"}]},
+        {"kind": "request", "parts": [{"part_kind": "compaction", "content": "sum"}]},
         {"kind": "response", "parts": [
             {"part_kind": "tool-call", "tool_name": "read_memory", "args": {}, "tool_call_id": "1"}
         ]},
@@ -96,7 +95,7 @@ def test_stored_histories_keep_their_markers() -> None:
     window = compaction_window(stored)
 
     assert is_compaction(stored[1])
-    assert isinstance(window[0], ModelRequest) and window[0].parts == stored[1].parts
+    assert window[0] is stored[1]
     assert latest_read(window, "read_memory") == "- likes tea"
 
 

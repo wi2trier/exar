@@ -1,16 +1,20 @@
 """Overflow-triggered, prefix-cache-preserving compaction of pydantic-ai histories.
 
+`SummaryCompaction` is a `compact_history` hook of pydantic-ai, which compacts a request
+the context window refused before sending it to the same model once more, and compacts on request,
+such as for `Agent.compact_history`.
 The summary is asked for as one more turn of the conversation it summarizes,
-under the same instructions, tools, and model, so everything ahead of the prompt is the block
-the provider just cached and only the prompt is prefilled.
-The tools stay declared and calls are refused by a usage limit,
-since withdrawing them would change the cached block,
-and a model that calls one anyway is asked again with them withheld, see `run_summary`.
+with the instructions, tools, settings, and model of the conversation's own request,
+so everything ahead of the prompt is the block the provider just cached and only the prompt is prefilled.
+The tools stay declared, since withdrawing them would change the cached block,
+and a model that calls one anyway is asked again with them withheld.
 A transcript under other instructions, as `SummarizingCompaction` of pydantic-ai-harness renders,
 shares nothing with the cache and pays a full prefill of a nearly full window.
 
-Compaction runs only after the provider refused a request, never on a forecast,
+Compaction runs only after the provider refused a request or on request, never on a forecast,
 since the window and its reserve are not reliably known for self-hosted endpoints.
+The overflows of llama.cpp and SGLang, which pydantic-ai does not recognize, are raised as
+`ModelContextWindowExceededError` for it to compact.
 The continuation is the larger request, so room is made by dropping messages from the tail,
 which keeps the cached head.
 Where to cut comes from `ModelResponse.usage`, the largest request the endpoint accepted being a floor
@@ -18,35 +22,45 @@ on its window, so no tokenizer or configured window is needed.
 A cut lands only where every tool call is answered, since providers reject a history ending on an open one.
 A refused summary sheds its output cap plus a prompt reserve and asks again.
 
-The summary is stored as a response holding one provider-less `CompactionPart`, keeping every message,
-and announced as a `Compacted` event in the event stream of the run, so a user interface shows it live.
+The summary is a request holding one provider-less `CompactionPart` ahead of the messages kept as they were,
+and pydantic-ai announces it with its `CompactionStartEvent` and `CompactionEndEvent`.
+A run replaces its history with the compacted one, while its `conversation` keeps every message,
+in which `place_compactions` moves each summary right after the messages it summarized.
 Adapters that ignore compaction boundaries, such as `OpenAIChatModel` for vLLM, llama.cpp, and SGLang,
-replay the whole history, so `CompactionWindow` sends only the window from the latest compaction on.
+replay the whole history of a later run, so `CompactionWindow` sends only the window from the latest summary on.
 It is a workaround until pydantic-ai issue #7289 is resolved.
 """
 
-from collections.abc import Awaitable, Callable, Sequence
-from contextlib import AbstractAsyncContextManager
+import asyncio
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Sequence,
+)
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import NamedTuple
+from typing import Any, NamedTuple, override
 
-from pydantic_ai import AgentRun, AgentRunResult, ModelRequestNode, RunContext
+from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
+    TRANSIENT_MODEL_ERRORS,
     AbstractCapability,
-    AgentNode,
-    NodeResult,
-    PrepareTools,
+    CompactionModelRequest,
+    CompactionRequest,
+    CompactionResult,
 )
 from pydantic_ai.exceptions import (
+    ModelAPIError,
     ModelContextWindowExceededError,
     ModelHTTPError,
     OutputTokenLimitExceeded,
+    UnexpectedModelBehavior,
 )
 from pydantic_ai.messages import (
-    CapabilityEvent,
     CompactionPart,
-    InstructionBaselinePart,
-    InstructionDeltaPart,
+    CompactionRecord,
     ModelMessage,
     ModelRequest,
     ModelRequestPart,
@@ -59,30 +73,25 @@ from pydantic_ai.messages import (
     UserPromptPart,
     post_compaction_window,
 )
-from pydantic_ai.models import Model, ModelRequestContext
-from pydantic_ai.settings import ModelSettings
-from pydantic_ai.tools import ToolDefinition
-from pydantic_ai.usage import UsageLimits
+from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models.wrapper import WrapperModel
+from pydantic_ai.settings import ModelSettings, merge_model_settings
+from pydantic_ai.usage import RequestUsage
 
-from .notes import Render
+from .notes import Render, ToolNote
 
 __all__ = [
     "COMPACTION",
     "COMPACT_PROMPT",
-    "CompactOnOverflow",
-    "Compacted",
     "CompactionWindow",
     "Overflow",
-    "Summarizer",
-    "SummaryFailed",
-    "SummaryTurn",
+    "SummaryCompaction",
+    "SummaryRetries",
     "compaction_cut",
     "compaction_window",
     "is_compaction",
     "is_context_overflow",
-    "is_server_overflow",
-    "run_summary",
-    "summarize",
+    "place_compactions",
 ]
 
 # Section structure adapted from pi-mono (MIT), https://github.com/badlogic/pi-mono/blob/main/packages/coding-agent/src/core/compaction/compaction.ts
@@ -127,18 +136,10 @@ PROMPT_RESERVE_TOKENS = 1024
 MAX_ATTEMPTS = 3
 """Prefixes to offer before giving up, more would mean the reported counts bear no relation to the provider's."""
 COMPACTION = "compaction"
-"""Metadata key marking a summary run, which is never compacted itself."""
-
-type Summarizer[D] = Callable[[RunContext[D], Sequence[ModelMessage]], Awaitable[str]]
-"""Asks for the summary of a prefix of a running agent's history, raising `SummaryFailed` where its run failed."""
+"""The handler a summary is recorded under, on `CompactionRecord.handler`."""
 
 type Overflow = Callable[[Exception, Sequence[ModelMessage]], bool]
-"""Whether an error of a run, with the messages the run ended on, means the request did not fit."""
-
-type OpenRun[D] = Callable[
-    [Sequence[AbstractCapability[D]]], AbstractAsyncContextManager[AgentRun[D, str]]
-]
-"""Opens a summary run with extra capabilities, such as by `Agent.iter`."""
+"""Whether an error of a request, with the messages it ended on, means the request did not fit."""
 
 # llama.cpp rejects an oversized prompt with this error type.
 LLAMACPP_OVERFLOW_TYPE = "exceed_context_size_error"
@@ -150,9 +151,21 @@ SGLANG_OVERFLOW_PHRASES = (
 )
 
 
+def _is_server_overflow(error: Exception, /) -> bool:
+    """Whether an error is an overflow of llama.cpp or SGLang, which pydantic-ai does not recognize."""
+    match error:
+        case ModelHTTPError(status_code=400, provider_error_type=kind, body=body):
+            return kind == LLAMACPP_OVERFLOW_TYPE or any(
+                phrase in str(body) for phrase in SGLANG_OVERFLOW_PHRASES
+            )
+        case _:
+            return False
+
+
 def is_context_overflow(error: Exception, messages: Sequence[ModelMessage], /) -> bool:
     """Whether an error of pydantic-ai, with the messages its run ended on, means the request did not fit the context window.
 
+    The overflows of llama.cpp and SGLang count, which pydantic-ai does not recognize.
     An exceeded output limit counts only where the window left no room for output,
     which an endpoint answers with a response cut for length before it generated anything,
     while a response that thought, wrote, or called a tool spent its cap instead.
@@ -161,6 +174,8 @@ def is_context_overflow(error: Exception, messages: Sequence[ModelMessage], /) -
         >>> from pydantic_ai.messages import ThinkingPart
         >>> is_context_overflow(ModelContextWindowExceededError("m", "too long"), []), is_context_overflow(ValueError(), [])
         (True, False)
+        >>> is_context_overflow(ModelHTTPError(400, "m", provider_error_type=LLAMACPP_OVERFLOW_TYPE), [])
+        True
         >>> cut = OutputTokenLimitExceeded("cut")
         >>> is_context_overflow(cut, [ModelResponse(parts=[], finish_reason="length")])
         True
@@ -180,25 +195,25 @@ def is_context_overflow(error: Exception, messages: Sequence[ModelMessage], /) -
                 )
             )
         case _:
-            return False
+            return _is_server_overflow(error)
 
 
-def is_server_overflow(error: Exception, /) -> bool:
-    """Whether an error is an overflow that pydantic-ai does not recognize, from llama.cpp or SGLang.
+def _as_context_overflow(error: ModelHTTPError, /) -> ModelHTTPError:
+    """A server's overflow as the `ModelContextWindowExceededError` pydantic-ai compacts on, the error itself otherwise."""
+    if isinstance(error, ModelContextWindowExceededError) or not _is_server_overflow(
+        error
+    ):
+        return error
 
-    Combine it with `is_context_overflow` for self-hosted endpoints.
-
-    Examples:
-        >>> is_server_overflow(ModelHTTPError(400, "m", provider_error_type=LLAMACPP_OVERFLOW_TYPE))
-        True
-    """
-    match error:
-        case ModelHTTPError(status_code=400, provider_error_type=kind, body=body):
-            return kind == LLAMACPP_OVERFLOW_TYPE or any(
-                phrase in str(body) for phrase in SGLANG_OVERFLOW_PHRASES
-            )
-        case _:
-            return False
+    return ModelHTTPError.for_category(
+        ModelContextWindowExceededError,
+        status_code=error.status_code,
+        model_name=error.model_name,
+        body=error.body,
+        headers=error.headers,
+        provider_error_code=error.provider_error_code,
+        provider_error_type=error.provider_error_type,
+    )
 
 
 class _Cut(NamedTuple):
@@ -213,22 +228,6 @@ def _is_retry(part: ModelRequestPart | ModelResponsePart) -> bool:
     and it is told by its kind, since its class is deprecated.
     """
     return isinstance(part, RetryFeedbackPart) or part.part_kind == "retry-prompt"
-
-
-def _called_tool(messages: Sequence[ModelMessage]) -> bool:
-    """Whether the last response calls a tool."""
-    response = next(
-        (
-            message
-            for message in reversed(messages)
-            if isinstance(message, ModelResponse)
-        ),
-        None,
-    )
-
-    return response is not None and any(
-        isinstance(part, ToolCallPart) for part in response.parts
-    )
 
 
 def _answered_call(part: ModelRequestPart | ModelResponsePart) -> str | None:
@@ -301,49 +300,14 @@ def _plan(messages: Sequence[ModelMessage], max_tokens: int) -> list[int]:
 
 
 @dataclass
-class SummaryFailed(Exception):
-    """A summary run that failed, with the messages it ended on, which tell whether it overflowed."""
+class _SummaryFailed(Exception):
+    """A summary that failed, with the messages it ended on, which tell whether it overflowed."""
 
     error: Exception
     messages: Sequence[ModelMessage]
 
 
-def _withhold_tools[D](
-    ctx: RunContext[D], tool_defs: list[ToolDefinition]
-) -> list[ToolDefinition]:
-    return []
-
-
-async def run_summary[D](open_run: OpenRun[D], /) -> AgentRunResult[str]:
-    """Runs a summary turn, and once more with the tools withheld where it called one.
-
-    The tools stay declared for the cached prefix, so a run that calls one anyway
-    is refused by its `tool_calls_limit` of zero and pays a full prefill once.
-
-    Raises:
-        SummaryFailed: The error of the run, with the messages it ended on.
-    """
-    for capabilities in ((), (PrepareTools[D](_withhold_tools),)):
-        failed: SummaryFailed | None = None
-
-        # Raised outside the run, whose exit would replace the error with the one it caught.
-        async with open_run(capabilities) as run:
-            try:
-                async for _ in run:
-                    pass
-            except Exception as error:  # noqa: BLE001, judged below with the messages of the run
-                failed = SummaryFailed(error, run.all_messages())
-
-        if failed is not None and (capabilities or not _called_tool(failed.messages)):
-            raise failed from failed.error
-
-        if run.result is not None:
-            return run.result
-
-    raise RuntimeError("The summary run ended without a result")
-
-
-async def summarize(
+async def _summarize(
     messages: Sequence[ModelMessage],
     ask: Callable[[Sequence[ModelMessage]], Awaitable[str]],
     /,
@@ -351,24 +315,50 @@ async def summarize(
     max_tokens: int = SUMMARY_MAX_TOKENS,
     is_overflow: Overflow = is_context_overflow,
 ) -> str:
-    """Summarizes a conversation, shedding messages from its tail while the summary overflows.
+    """Summarizes a conversation, summarizing what an overflowing summary shed after it until it covers everything.
+
+    So the summary stands in for every message ahead of where it goes, whatever it had to shed.
 
     Args:
         messages: The conversation.
         ask: Asks for the summary as the next turn of a prefix of the conversation,
-            raising `SummaryFailed` where its run failed, as `run_summary` does.
+            raising `_SummaryFailed` with the response it ended on where it was cut for length.
         max_tokens: Output cap of the summary.
         is_overflow: Whether an error of `ask`, with the messages its run ended on, means the request did not fit.
 
     Raises:
         Exception: The error of the last attempt, or of any attempt that did not overflow.
     """
+    summary, covered = await _summarize_prefix(
+        messages, ask, max_tokens=max_tokens, is_overflow=is_overflow
+    )
+
+    while covered < len(messages):
+        rest = [ModelRequest(parts=[CompactionPart(content=summary)]), *messages[covered:]]
+        summary, more = await _summarize_prefix(
+            rest, ask, max_tokens=max_tokens, is_overflow=is_overflow
+        )
+        # The summary heading the rest is no message of the conversation.
+        covered += more - 1
+
+    return summary
+
+
+async def _summarize_prefix(
+    messages: Sequence[ModelMessage],
+    ask: Callable[[Sequence[ModelMessage]], Awaitable[str]],
+    /,
+    *,
+    max_tokens: int,
+    is_overflow: Overflow,
+) -> tuple[str, int]:
+    """The summary of the longest prefix of *messages* that fits, shedding from their tail while it overflows, and its length."""
     *retries, final = _plan(messages, max_tokens)
 
     for cut in retries:
         try:
-            return await ask(messages[:cut])
-        except SummaryFailed as failed:
+            return await ask(messages[:cut]), cut
+        except _SummaryFailed as failed:
             if not is_overflow(failed.error, failed.messages):
                 raise failed.error from None
         # Any error can mean an overflow, which `is_overflow` decides.
@@ -377,16 +367,51 @@ async def summarize(
                 raise
 
     try:
-        return await ask(messages[:final])
-    except SummaryFailed as failed:
+        return await ask(messages[:final]), final
+    except _SummaryFailed as failed:
         raise failed.error from None
 
 
 def is_compaction(message: ModelMessage, /) -> bool:
-    """Whether a message is a compaction, a response holding a `CompactionPart`."""
-    return isinstance(message, ModelResponse) and any(
-        isinstance(part, CompactionPart) for part in message.parts
-    )
+    """Whether a message is a summary, a request holding a `CompactionPart`, which never names a provider.
+
+    Examples:
+        >>> is_compaction(ModelRequest(parts=[CompactionPart(content="sum")]))
+        True
+        >>> is_compaction(ModelResponse(parts=[CompactionPart(content="sum", provider_name="openai")]))
+        False
+    """
+    return isinstance(message, ModelRequest) and _holds_compaction(message)
+
+
+def _holds_compaction(message: ModelMessage) -> bool:
+    return any(isinstance(part, CompactionPart) for part in message.parts)
+
+
+def compaction_window(messages: Sequence[ModelMessage], /) -> list[ModelMessage]:
+    """The messages from the latest summary on, which stands in for everything before it.
+
+    A provider's own compaction in a response is left to its adapter, from its part on.
+    Unlike `post_compaction_window`, the window starts at the summary itself
+    rather than at the requests ahead of it, whose tool returns answer calls it summarized.
+
+    Examples:
+        >>> old = ModelRequest(parts=[UserPromptPart("old")])
+        >>> summary = ModelRequest(parts=[CompactionPart(content="sum")])
+        >>> new = ModelRequest(parts=[UserPromptPart("new")])
+        >>> compaction_window([old, summary, new]) == [summary, new]
+        True
+    """
+    for index in reversed(range(len(messages))):
+        message = messages[index]
+
+        if is_compaction(message):
+            return list(messages[index:])
+
+        if _holds_compaction(message):
+            break
+
+    return post_compaction_window(messages)
 
 
 def _is_prompt(message: ModelMessage) -> bool:
@@ -398,12 +423,20 @@ def _is_prompt(message: ModelMessage) -> bool:
 
 
 def _boundaries(messages: Sequence[ModelMessage]) -> list[int]:
-    """Where a compaction can go, ascending.
+    """Where a summary can go, ascending.
 
-    Not right after the latest compaction, which leaves nothing new to summarize,
-    and not past the latest prompt before a model answered it.
+    Only past a response a model made after the latest summary, since the notes reported
+    after a summary are nothing new to summarize, and not past the latest prompt before a model answered it.
     """
-    start = len(messages) - len(post_compaction_window(messages))
+    start = len(messages) - len(compaction_window(messages))
+    made = next(
+        (
+            i
+            for i, message in enumerate(messages)
+            if i >= start and isinstance(message, ModelResponse) and message.model_name
+        ),
+        len(messages),
+    )
     prompt = max(
         (i for i, message in enumerate(messages) if _is_prompt(message)), default=-1
     )
@@ -419,18 +452,17 @@ def _boundaries(messages: Sequence[ModelMessage]) -> list[int]:
     return [
         cut.keep
         for cut in _cuts(messages)
-        if cut.keep > start + 1 and (cut.keep <= prompt or cut.keep > answered)
+        if cut.keep > made and (cut.keep <= prompt or cut.keep > answered)
     ]
 
 
 def compaction_cut(messages: Sequence[ModelMessage], /) -> int | None:
-    """Where a compaction of a history goes, `None` where none can.
+    """Where the summary of a history goes, `None` where none can.
 
-    It goes after the history where that closes it, or ahead of a trailing prompt,
-    which is never summarized and follows the summary.
+    It goes after the history where that closes it, or ahead of a trailing request,
+    such as a prompt, which is never summarized and follows the summary.
 
     Examples:
-        >>> from pydantic_ai.messages import TextPart
         >>> ask = ModelRequest(parts=[UserPromptPart("hi")])
         >>> answer = ModelResponse(parts=[TextPart("hello")], model_name="m")
         >>> compaction_cut([ask, answer]), compaction_cut([ask, answer, ask]), compaction_cut([ask])
@@ -451,21 +483,122 @@ def compaction_cut(messages: Sequence[ModelMessage], /) -> int | None:
     return None
 
 
+def place_compactions(
+    messages: Sequence[ModelMessage], records: Iterable[CompactionRecord], /
+) -> list[ModelMessage]:
+    """A run's full conversation with what each compaction of *records* wrote right after the messages it summarized.
+
+    pydantic-ai keeps what a compaction wrote, its summary and the notes after it, ahead of the messages
+    the run appended after it, but behind the messages of the given history it kept, such as a prompt sent again,
+    which a window from the summary on would leave out.
+    They move as one, so the conversation holds them in the order the compacted request sent them,
+    which a later run sends again from the cache.
+    It drops what the last compaction wrote when the request it was made for failed,
+    of which the summary is kept, so a later run continues from it rather than summarizing again.
+
+    Examples:
+        >>> prompt = ModelRequest(parts=[UserPromptPart("hi")])
+        >>> answer = ModelResponse(parts=[TextPart("hello")], model_name="m")
+        >>> part = CompactionPart(content="sum")
+        >>> summary = ModelRequest(parts=[part])
+        >>> record = CompactionRecord(part=part, handler="h", reason="manual", model_name="m",
+        ...     provider_name="p", messages_before=3, messages_after=2, kept_from=1,
+        ...     part_message_index=0, part_index=0, replaced=[prompt, answer, prompt])
+        >>> place_compactions([prompt, answer, prompt, summary], [record]) == [prompt, answer, summary, prompt]
+        True
+        >>> place_compactions([prompt, answer, prompt], [record]) == [prompt, answer, summary, prompt]
+        True
+        >>> note = ModelRequest(parts=[UserPromptPart("note")])
+        >>> noted = replace(record, kept_from=2, messages_after=3)
+        >>> place_compactions([prompt, answer, prompt, summary, note], [noted]) == [prompt, answer, summary, note, prompt]
+        True
+    """
+    placed = list(messages)
+    records = list(records)
+
+    for position, record in enumerate(records):
+        summarized = record.summarized or []
+        holder = next(
+            (
+                index
+                for index, message in enumerate(placed)
+                if any(part is record.part for part in message.parts)
+            ),
+            None,
+        )
+
+        # An earlier compaction missing from the conversation was discarded for a later one.
+        if not summarized or (holder is None and position < len(records) - 1):
+            continue
+
+        after = next(
+            (
+                index
+                for index in reversed(range(len(placed) if holder is None else holder))
+                if placed[index] == summarized[-1]
+            ),
+            None,
+        )
+
+        if after is not None:
+            if holder is None:
+                written = [ModelRequest(parts=[record.part])]
+            else:
+                start = holder - record.part_message_index
+                written = placed[start : start + record.kept_from]
+                del placed[start : start + record.kept_from]
+
+            placed[after + 1 : after + 1] = written
+
+    return placed
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class SummaryRetries:
+    """How a summary request retries an error, like the `RetryOnModelErrors` of pydantic-ai does for a run.
+
+    It waits as long as the error asks, or one second doubling for each retry, and gives up on a longer wait than `max_delay`.
+
+    Args:
+        retry_on: The errors to retry.
+        max_attempts: How often a request is attempted, the first attempt included.
+        max_delay: The longest wait before a retry, in seconds.
+    """
+
+    retry_on: tuple[type[ModelAPIError], ...] = TRANSIENT_MODEL_ERRORS
+    max_attempts: int = 3
+    max_delay: float = 30.0
+
+
 def _compact_prompt[D](ctx: RunContext[D], /) -> str:
     return COMPACT_PROMPT
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class SummaryTurn[D]:
-    """Asks the running agent for the summary as the next turn of its own conversation.
+@dataclass(kw_only=True)
+class SummaryCompaction[D](AbstractCapability[D]):
+    """Compacts a history into a summary, after the context window refused it or on request.
 
-    It reuses the agent, dependencies, and model of the run, not instructions, toolsets,
-    or capabilities passed to the run alone, which a custom `Summarizer` reproduces.
-    The summary's usage is added to the run's.
+    The summary goes at `compaction_cut`, in a request ahead of the messages after the cut,
+    and covers everything when the cut closes the history, such as after refused tool returns.
+    It is asked of the model serving the conversation with the messages, instructions, and tools
+    of the conversation's own request, the prompt one more user turn after them,
+    so the provider answers everything ahead of the prompt from its cache.
+    The tools stay declared, and a summary that calls one anyway is asked again with them withheld,
+    which pays a full prefill once.
+    A summary that overflows itself sheds messages from its tail, which are summarized again after it,
+    so the summary covers everything up to the cut.
+    Every `ToolNote` of the run reports its reads again after the summary,
+    since pydantic-ai sends the compacted request without asking the notes again.
+    pydantic-ai fails a refused request whose compaction failed with the refusal,
+    which no retry of the run takes for transient, so a summary request retries an error itself (`SummaryRetries`).
+    The overflows of llama.cpp and SGLang are raised as `ModelContextWindowExceededError`,
+    which pydantic-ai compacts on.
 
     Args:
         prompt: Renders the request for the summary from the run, in the language of its conversation.
-        model_settings: Settings of the summary request, which leave the cached prefix intact.
+        model_settings: Settings of the summary on top of the conversation's, which leave the cached prefix intact.
+        is_overflow: Whether an error of a summary, with the messages it ended on, means its request did not fit.
+        retries: How a summary request retries an error.
     """
 
     prompt: Render[D] = _compact_prompt
@@ -474,149 +607,156 @@ class SummaryTurn[D]:
             max_tokens=SUMMARY_MAX_TOKENS, thinking=False
         )
     )
-
-    async def __call__(
-        self, ctx: RunContext[D], messages: Sequence[ModelMessage], /
-    ) -> str:
-        agent = ctx.agent
-
-        if agent is None:
-            raise RuntimeError("The summary turn needs the agent of the run")
-
-        prompt = self.prompt(ctx)
-        result = await run_summary(
-            lambda capabilities: agent.iter(
-                prompt,
-                output_type=str,
-                message_history=messages,
-                deps=ctx.deps,
-                model=ctx.model if isinstance(ctx.model, Model) else None,
-                model_settings=self.model_settings,
-                usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
-                metadata={COMPACTION: True},
-                capabilities=capabilities,
-            )
-        )
-        ctx.usage.incr(result.usage)
-
-        return result.output.strip()
-
-
-@dataclass(kw_only=True)
-class Compacted(CapabilityEvent, namespace="exar"):
-    """A run compacted its history into the summary of `part`."""
-
-    part: CompactionPart
-
-
-def _retry(request: ModelRequest) -> ModelRequest:
-    """A refused request without its instruction state, which the retry after a compaction records afresh."""
-    return replace(
-        request,
-        parts=[
-            part
-            for part in request.parts
-            if not isinstance(part, InstructionDeltaPart | InstructionBaselinePart)
-        ],
-    )
-
-
-@dataclass(kw_only=True)
-class CompactOnOverflow[D](AbstractCapability[D]):
-    """Compacts a history the context window refused, then retries the request.
-
-    The compaction goes at `compaction_cut`.
-    After refused tool returns, the retry is an empty request continuing from the summary,
-    ahead of a refused prompt, the retry sends the prompt again.
-    A summary run, marked by the metadata key `"compaction"`, is never compacted itself.
-    Each compaction is announced as a `Compacted` event.
-
-    Args:
-        summarizer: Asks for the summary of a prefix of the history.
-        max_tokens: Output cap of the summary, which a refused summary sheds.
-        is_overflow: Whether an error, with the messages of the run, means the request did not fit,
-            such as `lambda e, m: is_context_overflow(e, m) or is_server_overflow(e)` for self-hosted endpoints.
-    """
-
-    summarizer: Summarizer[D] = field(default_factory=SummaryTurn[D])
-    max_tokens: int = SUMMARY_MAX_TOKENS
     is_overflow: Overflow = is_context_overflow
+    retries: SummaryRetries = field(default_factory=SummaryRetries)
 
-    async def on_node_run_error(
-        self, ctx: RunContext[D], *, node: AgentNode[D], error: Exception
-    ) -> NodeResult[D]:
-        """Compacts and retries an overflowing model request, re-raises anything else."""
-        if (
-            not isinstance(node, ModelRequestNode)
-            or not self.is_overflow(error, ctx.messages)
-            or (ctx.metadata or {}).get(COMPACTION)
-        ):
-            raise error
+    @override
+    async def compact_history(
+        self, ctx: RunContext[D], request: CompactionRequest
+    ) -> CompactionResult | None:
+        """The history summarized up to its cut, `None` for a history without one."""
+        messages = request.messages
 
-        history = list(ctx.messages)
+        if (cut := compaction_cut(messages)) is None:
+            return None
 
-        # A stream refused on opening leaves an empty response behind.
-        if history and isinstance(history[-1], ModelResponse) and not history[-1].parts:
-            history.pop()
+        conversation = request.conversation_request
+        settings = merge_model_settings(conversation.settings, self.model_settings)
+        prompt = ModelRequest(parts=[UserPromptPart(self.prompt(ctx))])
+        usage = RequestUsage()
 
-        cut = compaction_cut(history)
+        async def ask(prefix: Sequence[ModelMessage]) -> str:
+            return await _summary(
+                conversation, settings, [*prefix, prompt], usage, self.retries
+            )
 
-        if cut is None or not isinstance(refused := history[-1], ModelRequest):
-            raise error
-
-        async def ask(messages: Sequence[ModelMessage]) -> str:
-            return await self.summarizer(ctx, messages)
-
-        summary = await summarize(
-            history[:cut], ask, max_tokens=self.max_tokens, is_overflow=self.is_overflow
+        summary = await _summarize(
+            messages[:cut],
+            ask,
+            max_tokens=(settings or {}).get("max_tokens", SUMMARY_MAX_TOKENS),
+            is_overflow=self.is_overflow,
         )
         part = CompactionPart(content=summary)
-        compaction = ModelResponse(parts=[part])
+        head = ModelRequest(parts=[part])
+        notes = [
+            message
+            for note in ctx.capabilities.values()
+            if isinstance(note, ToolNote)
+            for message in await note.messages(ctx, [head])
+        ]
+        compacted = [head, *notes]
 
-        if cut < len(history):
-            # The retry appends the refused request again.
-            history[-1] = compaction
-            retry = _retry(refused)
-        else:
-            history.append(compaction)
-            retry = ModelRequest(parts=[])
+        return CompactionResult(
+            messages=[*compacted, *messages[cut:]],
+            part=part,
+            handler=COMPACTION,
+            usage=usage,
+            kept_from=len(compacted),
+        )
 
-        ctx.messages[:] = history
-        await ctx.emit(Compacted(part=part))
+    @override
+    def get_wrapper_model(self, model: Model) -> Model:
+        """The model raising the overflows of llama.cpp and SGLang as pydantic-ai recognizes them."""
+        return _OverflowModel(model)
 
-        return replace(node, request=retry)
 
+async def _summary(
+    conversation: CompactionModelRequest,
+    settings: ModelSettings | None,
+    messages: list[ModelMessage],
+    usage: RequestUsage,
+    retries: SummaryRetries,
+) -> str:
+    """The summary *messages* end asking for, sent as the request of *conversation*, its usage added to *usage*.
 
-def compaction_window(messages: Sequence[ModelMessage], /) -> list[ModelMessage]:
-    """The messages from the latest compaction on, its summary sent as a request.
-
-    A provider's own compaction is left to its adapter.
-
-    Examples:
-        >>> from pydantic_ai.messages import TextPart
-        >>> old = ModelRequest(parts=[UserPromptPart("old")])
-        >>> summary = ModelResponse(parts=[CompactionPart(content="sum")])
-        >>> new = ModelRequest(parts=[UserPromptPart("new")])
-        >>> [type(m).__name__ for m in compaction_window([old, summary, new])]
-        ['ModelRequest', 'ModelRequest']
+    Raises:
+        _SummaryFailed: The summary was cut for length, with the response it ended on.
     """
-    match window := post_compaction_window(messages):
-        case [
-            ModelResponse(
-                parts=[CompactionPart(provider_name=None) as summary, *rest]
-            ) as head,
-            *tail,
-        ]:
-            kept = [replace(head, parts=rest)] if rest else []
+    model = conversation.model
+    parameters = conversation.parameters
 
-            return [ModelRequest(parts=[summary]), *kept, *tail]
-        case _:
-            return window
+    for tools in (parameters, replace(parameters, function_tools=[], output_tools=[])):
+        response = await _request(
+            model, model.prepare_messages(messages, tools), settings, tools, retries
+        )
+        usage.incr(response.usage)
+
+        if response.finish_reason == "length":
+            raise _SummaryFailed(
+                OutputTokenLimitExceeded("The summary hit the token limit"), [response]
+            )
+
+        if not response.tool_calls:
+            return (response.text or "").strip()
+
+    raise UnexpectedModelBehavior("The summary called a tool that was withheld")
+
+
+async def _request(
+    model: Model,
+    messages: list[ModelMessage],
+    settings: ModelSettings | None,
+    parameters: ModelRequestParameters,
+    retries: SummaryRetries,
+) -> ModelResponse:
+    """The response of *model*, asked again after an error as *retries* allow."""
+    for attempt in range(1, retries.max_attempts):
+        try:
+            return await model.request(messages, settings, parameters)
+        except retries.retry_on as error:
+            delay = (
+                min(2 ** (attempt - 1), retries.max_delay)
+                if error.retry_after is None
+                else error.retry_after
+            )
+
+            # A provider asking for a longer wait would hold the conversation that long.
+            if delay > retries.max_delay:
+                raise
+
+            await asyncio.sleep(delay)
+
+    return await model.request(messages, settings, parameters)
+
+
+class _OverflowModel(WrapperModel):
+    """Raises the overflows of llama.cpp and SGLang as `ModelContextWindowExceededError`, see `SummaryCompaction`."""
+
+    @override
+    async def request(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+    ) -> ModelResponse:
+        try:
+            return await super().request(
+                messages, model_settings, model_request_parameters
+            )
+        except ModelHTTPError as error:
+            raise _as_context_overflow(error) from error
+
+    @override
+    @asynccontextmanager
+    async def request_stream(
+        self,
+        messages: list[ModelMessage],
+        model_settings: ModelSettings | None,
+        model_request_parameters: ModelRequestParameters,
+        run_context: RunContext[Any] | None = None,
+    ) -> AsyncGenerator[Any]:
+        try:
+            async with super().request_stream(
+                messages, model_settings, model_request_parameters, run_context
+            ) as stream:
+                yield stream
+        except ModelHTTPError as error:
+            raise _as_context_overflow(error) from error
 
 
 @dataclass(kw_only=True)
 class CompactionWindow[D](AbstractCapability[D]):
-    """Sends each request the window from the latest compaction on, keeping the stored history whole.
+    """Sends each request the window from the latest summary on, keeping the stored history whole.
 
     A workaround until pydantic-ai honors compaction boundaries for every adapter (issue #7289).
     """

@@ -41,6 +41,7 @@ __all__ = [
     "ToolNote",
     "enqueue_reads",
     "latest_read",
+    "read_messages",
 ]
 
 
@@ -100,13 +101,12 @@ def latest_read(
     return latest
 
 
-def enqueue_reads[D](
-    ctx: RunContext[D],
+def read_messages(
     window: Sequence[ModelMessage],
     reads: Iterable[Read],
     metadata: Mapping[str, JsonValue] | None = None,
-) -> None:
-    """Enqueues the *reads* whose result the compaction *window* does not show, as one response of tool calls and one request of their results."""
+) -> list[ModelMessage]:
+    """The *reads* whose result the compaction *window* does not show, as one response of tool calls and one request of their results, none without such reads."""
     unseen = [
         read
         for read in reads
@@ -114,7 +114,7 @@ def enqueue_reads[D](
     ]
 
     if not unseen:
-        return
+        return []
 
     calls = [ToolCallPart(read.tool, dict(read.args)) for read in unseen]
     results = [
@@ -122,10 +122,22 @@ def enqueue_reads[D](
         for read, call in zip(unseen, calls, strict=True)
     ]
     stamp = None if metadata is None else dict(metadata)
-    ctx.enqueue(
+
+    return [
         ModelResponse(parts=calls, metadata=stamp),
         ModelRequest(parts=results, metadata=stamp),
-    )
+    ]
+
+
+def enqueue_reads[D](
+    ctx: RunContext[D],
+    window: Sequence[ModelMessage],
+    reads: Iterable[Read],
+    metadata: Mapping[str, JsonValue] | None = None,
+) -> None:
+    """Enqueues the *reads* whose result the compaction *window* does not show (`read_messages`)."""
+    if messages := read_messages(window, reads, metadata):
+        ctx.enqueue(*messages)
 
 
 @dataclass(kw_only=True)
@@ -160,10 +172,16 @@ class ToolNote[D](AbstractCapability[D]):
         self, ctx: RunContext[D], request_context: ModelRequestContext
     ) -> ModelRequestContext:
         """Enqueues the reads the window does not show."""
-        window = post_compaction_window(ctx.messages)
-        enqueue_reads(ctx, window, await self.reads(ctx, window), self.metadata)
+        if messages := await self.messages(ctx, post_compaction_window(ctx.messages)):
+            ctx.enqueue(*messages)
 
         return request_context
+
+    async def messages(
+        self, ctx: RunContext[D], window: Sequence[ModelMessage]
+    ) -> list[ModelMessage]:
+        """The reads *window* does not show, as `read_messages` reports them, such as for a window a compaction opens."""
+        return read_messages(window, await self.reads(ctx, window), self.metadata)
 
 
 @dataclass(kw_only=True)

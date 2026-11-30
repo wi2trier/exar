@@ -24,15 +24,18 @@ from pydantic_ai import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import LocalWorkspace
+from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
 from pydantic_ai.exceptions import (
     ModelContextWindowExceededError,
+    ModelHTTPError,
+    ModelServerError,
     OutputTokenLimitExceeded,
 )
 from pydantic_ai.messages import CompactionPart, ModelResponsePart, ToolReturnPart
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
-from pydantic_ai.usage import RequestUsage, RunUsage, UsageLimits
+from pydantic_ai.settings import ModelSettings
+from pydantic_ai.usage import RequestUsage, RunUsage
 
 from exar import otel
 from exar.agents import FunctionAgent, RunConfig, call, decide, run_async, usage
@@ -44,8 +47,10 @@ from exar.pydantic_ai import (
     DeclaredEffects,
     EffectGate,
     PydanticAiAgent,
+    Read,
     RecordWorkspace,
     RetrieveExperience,
+    ToolNote,
     instrumentation,
     latest_read,
     prompt_text,
@@ -54,10 +59,10 @@ from exar.pydantic_ai import (
 )
 from exar.pydantic_ai.compaction import (
     COMPACT_PROMPT,
+    LLAMACPP_OVERFLOW_TYPE,
     CompactionWindow,
-    CompactOnOverflow,
-    run_summary,
-    summarize,
+    SummaryCompaction,
+    is_compaction,
 )
 from exar.text import as_text
 from exar.tools import Retry, effect
@@ -430,31 +435,105 @@ async def test_compacts_on_overflow() -> None:
             return ModelResponse(parts=[TextPart("compacted")])
 
         if len(asked) > 1:
-            raise ModelContextWindowExceededError("function", "too long")
+            # llama.cpp's overflow, which pydantic-ai compacts on once it is recognized.
+            raise ModelHTTPError(
+                400, "function", provider_error_type=LLAMACPP_OVERFLOW_TYPE
+            )
 
         return ModelResponse(parts=[TextPart("answer")])
 
     agent = Agent(
-        FunctionModel(model), capabilities=[CompactOnOverflow(), CompactionWindow()]
+        FunctionModel(model), capabilities=[SummaryCompaction(), CompactionWindow()]
     )
     first = await agent.run("first")
     second = await agent.run("second", message_history=first.all_messages())
-    compaction = second.all_messages()[2]
+    stored = second.conversation.messages
 
     assert second.output == "compacted"
-    assert isinstance(compaction, ModelResponse)
-    assert compaction.parts == [CompactionPart(content="summary")]
-    assert second.usage.requests == 2
+    assert [is_compaction(message) for message in stored] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+    ]
+    assert stored[2].parts == [CompactionPart(content="summary")]
+    # The summary is billed with the run, which counts only its own requests.
+    assert second.usage.requests == 1
+    assert second.usage.input_tokens > first.usage.input_tokens * 2
+
+
+async def test_compaction_retries_its_summary_and_reports_the_notes_again() -> None:
+    """The refused request is sent after a summary that failed once, with the memory it summarized."""
+    failures = [
+        ModelHTTPError.for_category(
+            ModelServerError, status_code=503, model_name="function", retry_after=0
+        )
+    ]
+    sent: list[list[ModelMessage]] = []
+
+    async def memory(
+        ctx: RunContext[None], window: Sequence[ModelMessage]
+    ) -> list[Read]:
+        if latest_read(window, "read_memory") is not None:
+            return []
+
+        return [Read(tool="read_memory", content="- likes tea")]
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        asked = prompts(messages)
+
+        if asked[-1] == COMPACT_PROMPT:
+            if failures:
+                raise failures.pop()
+
+            return ModelResponse(parts=[TextPart("summary")])
+
+        compacted = any(
+            isinstance(part, CompactionPart) for m in messages for part in m.parts
+        )
+
+        if len(asked) > 1 and not compacted:
+            raise ModelContextWindowExceededError("function", "too long")
+
+        sent.append(messages)
+
+        return ModelResponse(parts=[TextPart("answer")])
+
+    capabilities: list[AbstractCapability[None]] = [
+        ToolNote(reads=memory),
+        SummaryCompaction(),
+        CompactionWindow(),
+    ]
+    agent = Agent(FunctionModel(model), deps_type=type(None), capabilities=capabilities)
+    first = await agent.run("first")
+    second = await agent.run("second", message_history=first.all_messages())
+
+    assert second.output == "answer"
+    assert not failures
+    assert latest_read(sent[-1], "read_memory") == "- likes tea"
 
 
 async def test_overflow_without_cut_raises() -> None:
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         raise ModelContextWindowExceededError("function", "too long")
 
-    agent = Agent(FunctionModel(model), capabilities=[CompactOnOverflow()])
+    agent = Agent(FunctionModel(model), capabilities=[SummaryCompaction()])
 
     with pytest.raises(ModelContextWindowExceededError):
         await agent.run("first")
+
+
+_HISTORY: list[ModelMessage] = [
+    ModelRequest(parts=[UserPromptPart("a")]),
+    ModelResponse(
+        parts=[TextPart("x")], usage=RequestUsage(input_tokens=5000), model_name="m"
+    ),
+    ModelRequest(parts=[UserPromptPart("b")]),
+    ModelResponse(
+        parts=[TextPart("y")], usage=RequestUsage(input_tokens=20000), model_name="m"
+    ),
+]
 
 
 @pytest.mark.parametrize(
@@ -473,52 +552,75 @@ async def test_summary_sheds_messages_only_when_no_room_was_left(
             parts=parts, finish_reason="length", usage=RequestUsage(input_tokens=1)
         )
 
-    agent = Agent(FunctionModel(model))
-    history: list[ModelMessage] = [
-        ModelRequest(parts=[UserPromptPart("a")]),
-        ModelResponse(parts=[TextPart("x")], usage=RequestUsage(input_tokens=5000)),
-        ModelRequest(parts=[UserPromptPart("b")]),
-        ModelResponse(parts=[TextPart("y")], usage=RequestUsage(input_tokens=20000)),
-    ]
-
-    async def ask(messages: Sequence[ModelMessage]) -> str:
-        result = await run_summary(
-            lambda capabilities: agent.iter(
-                COMPACT_PROMPT, message_history=messages, capabilities=capabilities
-            )
-        )
-
-        return result.output
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[SummaryCompaction(model_settings=ModelSettings(max_tokens=100))],
+    )
 
     # A reply that spent its cap thinking is no overflow, so nothing is shed for a retry.
     with pytest.raises(OutputTokenLimitExceeded):
-        await summarize(history, ask, max_tokens=100)
+        await agent.compact_history(_HISTORY)
 
     assert asked == [5, 3][:attempts]
 
 
-async def test_summary_called_a_tool_is_asked_again_without_tools() -> None:
+async def test_a_shed_summary_is_summarized_again_with_what_it_shed() -> None:
+    """The summary stands in for every message ahead of its cut, whatever it had to shed."""
+    asked: list[int] = []
+
     def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        asked.append(len(messages))
+
+        if len(asked) == 1:
+            raise ModelContextWindowExceededError("function", "too long")
+
+        return ModelResponse(parts=[TextPart(f"summary {len(asked)}")])
+
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[SummaryCompaction(model_settings=ModelSettings(max_tokens=100))],
+    )
+    result = await agent.compact_history(_HISTORY)
+
+    # The whole history, the first turn after its refusal, then that summary with the turn it shed.
+    assert asked == [5, 3, 4]
+    assert [record.part.content for record in result.compactions] == ["summary 3"]
+
+
+async def test_a_summary_does_not_wait_longer_than_its_retries_allow() -> None:
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        raise ModelHTTPError.for_category(
+            ModelServerError, status_code=503, model_name="function", retry_after=3600
+        )
+
+    agent = Agent(FunctionModel(model), capabilities=[SummaryCompaction()])
+
+    with pytest.raises(ModelServerError):
+        await agent.compact_history(_HISTORY)
+
+
+async def test_summary_called_a_tool_is_asked_again_without_tools() -> None:
+    noted: list[str] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        assert prompts(messages)[-1] == COMPACT_PROMPT
+
         if info.function_tools:
             return ModelResponse(parts=[ToolCallPart("note", {}, tool_call_id="n")])
 
-        return ModelResponse(parts=[TextPart("summary")])
+        return ModelResponse(parts=[TextPart(" summary ")])
 
-    agent = Agent(FunctionModel(model))
+    agent = Agent(FunctionModel(model), capabilities=[SummaryCompaction()])
 
     @agent.tool_plain
     def note() -> str:
+        noted.append("noted")
         return "noted"
 
-    result = await run_summary(
-        lambda capabilities: agent.iter(
-            COMPACT_PROMPT,
-            usage_limits=UsageLimits(request_limit=1, tool_calls_limit=0),
-            capabilities=capabilities,
-        )
-    )
+    result = await agent.compact_history(_HISTORY)
 
-    assert result.output == "summary"
+    assert [record.part.content for record in result.compactions] == ["summary"]
+    assert noted == []
 
 
 @pytest.mark.parametrize(("text", "hinted"), [(["Add 2 and 3"], True), ([], False)])
