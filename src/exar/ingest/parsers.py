@@ -20,7 +20,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, ClassVar, Protocol, TypeIs
+from typing import Annotated, Protocol, TypeIs
 
 import PIL.Image
 
@@ -797,11 +797,6 @@ class Docling(Parser):
     Raises:
         IncompleteConversion: When a page was not read in full, locally or by the `RemoteOcr` and Tesseract.
     """
-
-    # 1: a PDF with a scanned page among pages of text is read with OCR.
-    # 2: a remote OCR model reads only the pages needing OCR.
-    # 3: Tesseract reads a page the remote OCR model loops or fails on.
-    revision: ClassVar[int] = 3
 
     ocr: bool = True
     ocr_languages: tuple[str, ...] = ("eng",)

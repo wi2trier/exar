@@ -18,7 +18,7 @@ from concurrent.futures import Executor
 from dataclasses import dataclass, field, fields
 from functools import cache
 from pathlib import Path
-from typing import Annotated, ClassVar, Literal, Protocol, runtime_checkable
+from typing import Annotated, Literal, Protocol
 
 from pydantic import Field, PydanticSchemaGenerationError, TypeAdapter
 from pydantic_core import PydanticSerializationError
@@ -35,7 +35,6 @@ __all__ = [
     "IncompleteConversion",
     "Offloaded",
     "RemoteOcr",
-    "Revised",
     "SyncComponent",
     "configure",
     "fingerprint",
@@ -47,13 +46,6 @@ type Device = Literal["cpu", "cuda", "mps"]
 
 RUNTIME = Field(exclude=True)
 """Marks an option that tunes how a component runs, not what it outputs, such as `threads: Annotated[int, RUNTIME] = 1`, which `fingerprint` leaves out."""
-
-
-@runtime_checkable
-class Revised(Protocol):
-    """A component that raises its revision whenever it outputs otherwise for the same options, see `fingerprint`."""
-
-    revision: ClassVar[int]
 
 
 class SyncComponent[A, R](Protocol):
@@ -232,7 +224,7 @@ def _adapter[C](cls: type[C], /) -> TypeAdapter[C]:
 
 
 def fingerprint(component: object, /) -> str:
-    """The digest of a configured component, such as a chunker, by its class, its `Revised` revision, and its options without the `RUNTIME` ones.
+    """The digest of a configured component, such as a chunker, by its class and its options without the `RUNTIME` ones.
 
     The versions of the libraries it runs on never count.
     An `Offloaded` component is the component it runs.
@@ -264,10 +256,4 @@ def fingerprint(component: object, /) -> str:
             f"{cls.__qualname__} has options pydantic cannot dump"
         ) from error
 
-    name = f"{cls.__module__}.{cls.__qualname__}"
-
-    # Revision 0 adds nothing, so the fingerprints of the components that never raised it stay.
-    if isinstance(component, Revised) and component.revision:
-        name += f"@{component.revision}"
-
-    return digest(f"{name} {options}")
+    return digest(f"{cls.__module__}.{cls.__qualname__} {options}")
