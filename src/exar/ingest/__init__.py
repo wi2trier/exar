@@ -61,6 +61,7 @@ if TYPE_CHECKING:
         release_device_memory,
     )
     from .host import (
+        COMPONENT,
         RUNTIME,
         AsyncChunker,
         AsyncParser,
@@ -129,6 +130,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ANIMATED_MEDIA_TYPES",
     "ANIMATION_INSTRUCTIONS",
+    "COMPONENT",
     "COREF_INSTRUCTIONS",
     "IMAGE_INSTRUCTIONS",
     "MAX_DIMENSION",

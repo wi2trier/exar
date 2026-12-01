@@ -18,15 +18,21 @@ from concurrent.futures import Executor
 from dataclasses import dataclass, field, fields
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
-from pydantic import Field, PydanticSchemaGenerationError, TypeAdapter
-from pydantic_core import PydanticSerializationError
+from pydantic import (
+    Field,
+    GetCoreSchemaHandler,
+    PydanticSchemaGenerationError,
+    TypeAdapter,
+)
+from pydantic_core import CoreSchema, PydanticSerializationError, core_schema
 
 from ..memory import digest
 from .model import Chunk, Parsed
 
 __all__ = [
+    "COMPONENT",
     "RUNTIME",
     "AsyncChunker",
     "AsyncParser",
@@ -46,6 +52,21 @@ type Device = Literal["cpu", "cuda", "mps"]
 
 RUNTIME = Field(exclude=True)
 """Marks an option that tunes how a component runs, not what it outputs, such as `threads: Annotated[int, RUNTIME] = 1`, which `fingerprint` leaves out."""
+
+
+class _Component:
+    """The pydantic schema of a field holding a component, which takes any value and dumps it as its `fingerprint`."""
+
+    def __get_pydantic_core_schema__(
+        self, source: Any, handler: GetCoreSchemaHandler, /
+    ) -> CoreSchema:
+        return core_schema.any_schema(
+            serialization=core_schema.plain_serializer_function_ser_schema(fingerprint)
+        )
+
+
+COMPONENT = _Component()
+"""Marks a field holding a component, such as the parser a wrapper runs, `parser: Annotated[Parser, COMPONENT]`, which `fingerprint` counts by its own fingerprint."""
 
 
 class SyncComponent[A, R](Protocol):
@@ -239,6 +260,9 @@ def fingerprint(component: object, /) -> str:
         >>> fingerprint(TokenChunker(size=512)) == fingerprint(TokenChunker(size=256))
         False
         >>> fingerprint(Docling(threads=4)) == fingerprint(Docling())
+        True
+        >>> from exar.ingest import Repaired
+        >>> fingerprint(Repaired(parser=Docling(threads=4))) == fingerprint(Repaired(parser=Docling()))
         True
         >>> fingerprint(lambda text: [])
         Traceback (most recent call last):

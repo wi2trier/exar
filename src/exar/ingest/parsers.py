@@ -31,7 +31,7 @@ from ..text import decode, fenced, markdown_cell, markdown_table
 from ..typing import JsonEntry
 from .assets import drop_assets
 from .executors import WorkerCrashed
-from .host import RUNTIME, Device, IncompleteConversion, RemoteOcr
+from .host import COMPONENT, RUNTIME, Device, IncompleteConversion, RemoteOcr
 from .media import png
 from .model import Asset, Parsed, collect_assets
 from .repair import dehyphenate, inline_footnotes
@@ -294,8 +294,8 @@ class Route(Parser):
         ValueError: No parser for '.docx'
     """
 
-    parsers: Mapping[str, Parser]
-    default: Parser | None = None
+    parsers: Mapping[str, Annotated[Parser, COMPONENT]]
+    default: Annotated[Parser, COMPONENT] | None = None
 
     def __call__(self, source: Path, /) -> Parsed:
         suffix = source.suffix.lower()
@@ -387,8 +387,8 @@ class WithFallback(Parser):
         'hello'
     """
 
-    primary: Parser
-    fallback: Parser
+    primary: Annotated[Parser, COMPONENT]
+    fallback: Annotated[Parser, COMPONENT]
     trigger: Callable[[Parsed | Exception], bool] = failed
 
     def __call__(self, source: Path, /) -> Parsed:
@@ -450,7 +450,7 @@ class Repaired(Parser):
         'A Verbindung (A note).\n\n'
     """
 
-    parser: Parser
+    parser: Annotated[Parser, COMPONENT]
     dehyphenate: bool = True
     footnotes: bool = True
 
