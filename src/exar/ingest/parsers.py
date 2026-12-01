@@ -785,6 +785,7 @@ class Docling(Parser):
             which then runs only on the other formats Docling renders as pages.
             A PDF sends it only those pages, rendered as images, and keeps the local conversion of the others,
             while an image is sent whole.
+            Tesseract reads a page it fails on, such as one it loops on, if `ocr_languages` holds a language.
         extract_assets: Whether to extract the assets, such as images, else they are dropped with their references.
         classify_assets: Whether to classify the assets for their `AssetRole`.
         threads: Threads of the models.
@@ -794,12 +795,13 @@ class Docling(Parser):
             Images embedded in other formats, such as Office documents, keep the limit of Pillow, see `limit_worker`.
 
     Raises:
-        IncompleteConversion: When a page was not read in full, locally or by the `RemoteOcr`.
+        IncompleteConversion: When a page was not read in full, locally or by the `RemoteOcr` and Tesseract.
     """
 
     # 1: a PDF with a scanned page among pages of text is read with OCR.
     # 2: a remote OCR model reads only the pages needing OCR.
-    revision: ClassVar[int] = 2
+    # 3: Tesseract reads a page the remote OCR model loops or fails on.
+    revision: ClassVar[int] = 3
 
     ocr: bool = True
     ocr_languages: tuple[str, ...] = ("eng",)

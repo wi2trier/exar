@@ -1,7 +1,8 @@
 """The Docling backend of `exar.ingest.parsers.Docling`."""
 
 import base64
-from collections.abc import Iterator
+import logging
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
@@ -51,6 +52,8 @@ from .host import Device, IncompleteConversion, RemoteOcr
 from .media import png
 from .model import Asset, AssetRole, BBox, Parsed, link_images
 from .resources import load
+
+logger = logging.getLogger(__name__)
 
 
 class Settings(Protocol):
@@ -241,6 +244,11 @@ def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
     )
 
 
+# A field of vLLM, which ends a generation that repeats a span of 4 to 64 tokens 32 times in a row,
+# as a looping model does long before its token limit.
+_REPETITION_DETECTION = {"min_pattern_size": 4, "max_pattern_size": 64, "min_count": 32}
+
+
 def _client(options: ApiVlmEngineOptions, unix_socket: str | None) -> httpx2.Client:
     """A client of the endpoint in *options* alone, following no redirect and taking no proxy from the environment."""
     return httpx2.Client(
@@ -283,6 +291,7 @@ class _Engine(ApiVlmEngine):
         ]
         payload = {
             "messages": [{"role": "user", "content": content}],
+            "repetition_detection": _REPETITION_DETECTION,
             **self._params(page),
         }
 
@@ -304,7 +313,12 @@ class _Engine(ApiVlmEngine):
 
         return VlmEngineOutput(
             text=(choice.message.content or "").strip(),
-            stop_reason=normalize_stop_reason(choice.finish_reason),
+            # A loop vLLM ended early, which Docling does not know, would have run into the token limit.
+            stop_reason=normalize_stop_reason(
+                "length"
+                if choice.finish_reason == "repetition"
+                else choice.finish_reason
+            ),
         )
 
     def _params(self, page: VlmEngineInput) -> dict[str, object]:
@@ -426,7 +440,9 @@ def _document(result: ConversionResult, shown: str) -> DoclingDocument:
     return result.document
 
 
-def _convert(converter: DocumentConverter, source: Path) -> DoclingDocument:
+def _convert(
+    converter: DocumentConverter, source: Path | DocumentStream
+) -> DoclingDocument:
     """Converts *source* locally, a corrupt one raising the `ConversionError` of Docling.
 
     Raises:
@@ -437,22 +453,45 @@ def _convert(converter: DocumentConverter, source: Path) -> DoclingDocument:
 
 def _read_remotely(
     source: Path | DocumentStream, config: Settings, remote: RemoteOcr, shown: str
+) -> DoclingDocument | IncompleteConversion:
+    """Reads every page of *source*, *shown* in errors, with *remote*, the failure if a page was not read in full."""
+    try:
+        return _document(
+            load(_build, config, True, remote).convert(source, raises_on_error=False),
+            shown,
+        )
+    except IncompleteConversion as failure:
+        return failure
+
+
+def _recovered(
+    outcome: DoclingDocument | IncompleteConversion,
+    source: Callable[[], Path | DocumentStream],
+    config: Settings,
 ) -> DoclingDocument:
-    """Reads every page of *source*, *shown* in errors, with *remote*.
+    """The *outcome* of the remote model, or Tesseract reading *source* where the model failed.
 
     Raises:
-        IncompleteConversion: When a page was not read in full.
+        IncompleteConversion: The failure, when Tesseract has no language or fails too.
     """
-    return _document(
-        load(_build, config, True, remote).convert(source, raises_on_error=False),
-        shown,
-    )
+    if isinstance(outcome, DoclingDocument):
+        return outcome
+
+    if not config.ocr_languages:
+        raise outcome
+
+    try:
+        document = _convert(_converter(config, True), source())
+    except Exception as error:
+        raise outcome from error
+
+    logger.warning("Tesseract read what the remote OCR did not: %s", outcome)
+
+    return document
 
 
-def _read_page(
-    source: Path, config: Settings, remote: RemoteOcr, page: int
-) -> DoclingDocument:
-    """Reads the 0-based *page* of the PDF *source* with *remote*, sending it alone."""
+def _page(source: Path, page: int) -> DocumentStream:
+    """The 0-based *page* of the PDF *source* as a document of its own."""
     output = BytesIO()
 
     with pypdfium2.PdfDocument(source) as pdf, pypdfium2.PdfDocument.new() as single:
@@ -461,16 +500,30 @@ def _read_page(
 
     output.seek(0)
 
+    return DocumentStream(name=source.name, stream=output)
+
+
+def _read_page(
+    source: Path, config: Settings, remote: RemoteOcr, page: int
+) -> DoclingDocument | IncompleteConversion:
+    """Reads the 0-based *page* of the PDF *source* with *remote*, sending it alone."""
     return _read_remotely(
-        DocumentStream(name=source.name, stream=output),
-        config,
-        remote,
-        f"page {page + 1} of {source.name}",
+        _page(source, page), config, remote, f"page {page + 1} of {source.name}"
     )
 
 
+def _native(source: Path, config: Settings) -> DoclingDocument:
+    """Converts the PDF *source* locally without OCR."""
+    return _convert(_converter(config, False), source)
+
+
 def _scanned(source: Path, config: Settings, remote: RemoteOcr) -> list[_Part]:
-    """Reads the pages of a PDF that need OCR with *remote*, each on its own, and the others locally without OCR."""
+    """Reads the pages of a PDF that need OCR with *remote*, each on its own, and the others locally without OCR.
+
+    The local conversion runs in a worker of its own while the remote pages are in flight.
+    Tesseract reads the pages the remote model failed on in this thread, since a local converter is not thread-safe,
+    and a page it fails on too stops the pages not yet sent.
+    """
     with pypdfium2.PdfDocument(source) as pdf:
         count = len(pdf)
 
@@ -479,24 +532,27 @@ def _scanned(source: Path, config: Settings, remote: RemoteOcr) -> list[_Part]:
     scanned = list(range(count)) if needing is None else needing
 
     if not scanned:
-        return [_Part(_convert(_converter(config, False), source))]
+        return [_Part(_native(source, config))]
 
-    with ThreadPoolExecutor(remote.concurrency) as pool:
-        read = dict(
-            zip(
-                scanned,
-                pool.map(partial(_read_page, source, config, remote), scanned),
-                strict=True,
-            )
+    with ThreadPoolExecutor(remote.concurrency + 1) as pool:
+        native = pool.submit(_native, source, config) if len(scanned) < count else None
+        outcomes = pool.map(
+            partial(_read_page, source, config, remote),
+            scanned,
+            buffersize=remote.concurrency,
         )
+        read = {
+            page: _recovered(outcome, partial(_page, source, page), config)
+            for page, outcome in zip(scanned, outcomes, strict=True)
+        }
 
-    if len(read) == count:
+    if native is None:
         return [_Part(read[page], page=page + 1) for page in range(count)]
 
-    native = _convert(_converter(config, False), source)
+    document = native.result()
 
     return [
-        _Part(read[page], page=page + 1) if page in read else _Part(native, page + 1)
+        _Part(read[page], page=page + 1) if page in read else _Part(document, page + 1)
         for page in range(count)
     ]
 
@@ -528,10 +584,11 @@ def _assets(part: _Part, extract: bool) -> Iterator[Asset | None]:
 def parse(source: Path, config: Settings) -> Parsed:
     """Parses a file, replacing every image placeholder of Docling with a reference to its asset.
 
-    With a `RemoteOcr`, a PDF sends only its pages needing OCR to the model and an image is sent whole.
+    With a `RemoteOcr`, a PDF sends only its pages needing OCR to the model and an image is sent whole,
+    while Tesseract reads a page the model failed on if it has a language.
 
     Raises:
-        IncompleteConversion: When a page was not read in full, locally or by the `RemoteOcr`.
+        IncompleteConversion: When a page was not read in full, locally or by the `RemoteOcr` and Tesseract.
     """
     format = _format(source)
     remote = config.remote_ocr
@@ -540,7 +597,15 @@ def parse(source: Path, config: Settings) -> Parsed:
         parts = (
             _scanned(source, config, remote)
             if format == InputFormat.PDF
-            else [_Part(_read_remotely(source, config, remote, source.name))]
+            else [
+                _Part(
+                    _recovered(
+                        _read_remotely(source, config, remote, source.name),
+                        lambda: source,
+                        config,
+                    )
+                )
+            ]
         )
     else:
         converter = _converter(config, _ocr_locally(source, config))

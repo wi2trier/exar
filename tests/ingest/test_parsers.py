@@ -1,8 +1,10 @@
+import json
 import shutil
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from email.message import EmailMessage
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 from typing import Self
@@ -322,16 +324,20 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
 
 def _remote_ocr(
     monkeypatch: pytest.MonkeyPatch, respond: Callable[[], object]
-) -> list[object]:
-    """Answers every page sent to the remote OCR model with *respond*, returning the requests."""
+) -> list[dict[str, object]]:
+    """Answers every page sent to the remote OCR model with *respond*, returning the payloads of the requests.
+
+    The converters it builds stay with the test, rather than with the process until it exits.
+    """
     import httpx2
 
-    from exar.ingest import _docling
+    from exar.ingest import _docling, resources
 
-    requests: list[object] = []
+    monkeypatch.setattr(resources, "_LOADER", resources.Loader())
+    requests: list[dict[str, object]] = []
 
     def handle(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
+        requests.append(json.loads(request.content))
         response = respond()
         assert isinstance(response, httpx2.Response)
 
@@ -348,27 +354,68 @@ def _remote_ocr(
     return requests
 
 
-def test_docling_raises_when_the_remote_model_misses_a_page(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("docling")
+def _answer(content: str, finish_reason: str) -> object:
+    """A chat completion of the remote OCR model."""
     import httpx2
 
-    from exar.ingest import IncompleteConversion
-
-    # A redirect fails the page rather than taking it elsewhere.
-    requests = _remote_ocr(
-        monkeypatch,
-        lambda: httpx2.Response(307, headers={"Location": "http://elsewhere/v1"}),
+    return httpx2.Response(
+        200,
+        json={
+            "id": "page",
+            "created": 0,
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {"role": "assistant", "content": content},
+                    "finish_reason": finish_reason,
+                }
+            ],
+        },
     )
+
+
+def _redirect() -> object:
+    """A redirect, which fails the page rather than taking it elsewhere."""
+    import httpx2
+
+    return httpx2.Response(307, headers={"Location": "http://elsewhere/v1"})
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [_redirect, partial(_answer, "Looping", "repetition")],
+    ids=["redirect", "loop"],
+)
+def test_docling_reads_a_page_the_remote_model_failed_on_with_tesseract(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: Callable[[], object]
+) -> None:
+    pytest.importorskip("docling")
+    from docling.datamodel.base_models import ConversionStatus
+    from docling_core.types.doc import DocItemLabel, DoclingDocument
+
+    from exar.ingest import _docling
+
+    document = DoclingDocument(name="local")
+    _ = document.add_text(label=DocItemLabel.TEXT, text="Tesseract text")
+
+    @dataclass(frozen=True, slots=True)
+    class Local:
+        document: DoclingDocument
+        status: ConversionStatus = ConversionStatus.SUCCESS
+        errors: tuple[()] = ()
+
+        def convert(self, source: object) -> Self:
+            return self
+
+    monkeypatch.setattr(_docling, "_converter", lambda config, ocr: Local(document))
+    requests = _remote_ocr(monkeypatch, failure)
     source = tmp_path / "scan.png"
     PIL.Image.new("RGB", (200, 150), "green").save(source)
     remote = RemoteOcr(preset="lightonocr3_4b", base_url="http://ocr/v1")
 
-    with pytest.raises(IncompleteConversion, match="HTTP 307"):
-        Docling(remote_ocr=remote)(source)
-
+    assert Docling(remote_ocr=remote)(source).markdown == "Tesseract text"
     assert len(requests) == 1
+    assert "repetition_detection" in requests[0]
 
 
 def test_docling_raises_instead_of_dropping_pages_it_did_not_read(
@@ -424,7 +471,6 @@ def test_docling_sends_only_the_pages_needing_ocr_to_the_remote_model(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("docling")
-    import httpx2
     import pypdfium2
     from docling.datamodel.base_models import ConversionStatus
     from docling_core.types.doc import (
@@ -474,23 +520,7 @@ def test_docling_sends_only_the_pages_needing_ocr_to_the_remote_model(
             return Converted(native)
 
     monkeypatch.setattr(_docling, "_converter", lambda config, ocr: Local())
-    requests = _remote_ocr(
-        monkeypatch,
-        lambda: httpx2.Response(
-            200,
-            json={
-                "id": "page",
-                "created": 0,
-                "choices": [
-                    {
-                        "index": 0,
-                        "message": {"role": "assistant", "content": "Scanned text"},
-                        "finish_reason": "stop",
-                    }
-                ],
-            },
-        ),
-    )
+    requests = _remote_ocr(monkeypatch, lambda: _answer("Scanned text", "stop"))
     remote = RemoteOcr(preset="lightonocr3_4b", base_url="http://ocr/v1")
     parsed = Docling(remote_ocr=remote)(source)
 
