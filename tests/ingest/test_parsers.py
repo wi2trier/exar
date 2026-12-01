@@ -1,6 +1,7 @@
 import json
 import shutil
 import subprocess
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from email.message import EmailMessage
@@ -29,6 +30,7 @@ from exar.ingest import (
     Repaired,
     Route,
     WithFallback,
+    WithMacros,
     fingerprint,
     garbled,
     png,
@@ -107,6 +109,23 @@ def test_route_and_fallback(tmp_path: Path) -> None:
         WithFallback(
             primary=Failing(IncompleteConversion("page 2")), fallback=Fixed("Native")
         )(source)
+
+
+def test_with_macros_appends_the_macros_of_a_document(tmp_path: Path) -> None:
+    sheet, note = tmp_path / "sheet.ods", tmp_path / "note.txt"
+
+    with zipfile.ZipFile(sheet, "w") as package:
+        package.writestr("Scripts/python/tools.py", "def main():\n    pass\n")
+
+    note.write_text("Plain")
+    parser = WithMacros(parser=Fixed("# Sheet\n"))
+
+    markdown = parser(sheet).markdown
+
+    assert markdown.startswith("# Sheet")
+    assert "## Macros" in markdown
+    assert "def main():" in markdown
+    assert parser(note).markdown == "# Sheet\n"
 
 
 async def test_wrappers_prepare_every_parser_they_run_where_it_runs() -> None:

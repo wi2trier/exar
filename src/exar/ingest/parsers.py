@@ -32,6 +32,7 @@ from ..typing import JsonEntry
 from .assets import drop_assets
 from .executors import WorkerCrashed
 from .host import COMPONENT, RUNTIME, Device, IncompleteConversion, RemoteOcr
+from .macros import extract_macros, render
 from .media import png
 from .model import Asset, Parsed, collect_assets
 from .repair import dehyphenate, inline_footnotes
@@ -52,6 +53,7 @@ __all__ = [
     "Repaired",
     "Route",
     "WithFallback",
+    "WithMacros",
     "cut_short",
     "failed",
     "garbled",
@@ -465,6 +467,41 @@ class Repaired(Parser):
             markdown = inline_footnotes(markdown)
 
         return replace(parsed, markdown=markdown)
+
+    def prepare(self) -> None:
+        self.parser.prepare()
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class WithMacros(Parser):
+    """Parses with a parser, then appends the macros and scripts the file embeds, such as VBA modules, see `exar.ingest.macros`.
+
+    They follow the document under a `## Macros` heading, a code block per module,
+    so the logic of a workbook or a form is searchable with its content.
+    Macros that cannot be read are logged and left out, since the document itself was read.
+
+    Args:
+        parser: The parser of the document.
+    """
+
+    parser: Annotated[Parser, COMPONENT]
+
+    def __call__(self, source: Path, /) -> Parsed:
+        parsed = self.parser(source)
+
+        try:
+            macros = extract_macros(source)
+        except ValueError:
+            logger.warning("Skipping the macros of %s", source.name, exc_info=True)
+            macros = ()
+
+        if not macros:
+            return parsed
+
+        return replace(
+            parsed,
+            markdown=f"{parsed.markdown.rstrip()}\n\n## Macros\n\n{render(macros)}",
+        )
 
     def prepare(self) -> None:
         self.parser.prepare()

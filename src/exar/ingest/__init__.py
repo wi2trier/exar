@@ -6,6 +6,7 @@ The building blocks follow the path of a document:
 - `parsers`: Turn source files into Markdown with their images, routed by suffix and with fallbacks.
 - `repair`: Repair the prose of parsed Markdown, such as words hyphenated at line ends and footnotes.
 - `assets`: Decide which images to describe and caption them with an injected vision model.
+- `macros`: Read the VBA, Basic, and Python macros Office and OpenDocument files embed, without running them.
 - `media`: Render PDF pages, sample video and animation frames, and sanitize images.
 - `chunkers`: Split Markdown and tables into chunks with their character spans and line ranges.
 - `coref`: Join chunks that depend on the chunk before them, as an injected `exar.typing.Judge` decides (`CorefMerge`).
@@ -75,6 +76,7 @@ if TYPE_CHECKING:
         fingerprint,
         offloaded,
     )
+    from .macros import Macro, extract_macros
     from .media import (
         downscale,
         extract_pages,
@@ -120,6 +122,7 @@ if TYPE_CHECKING:
         Repaired,
         Route,
         WithFallback,
+        WithMacros,
         cut_short,
         failed,
         garbled,
@@ -159,6 +162,7 @@ __all__ = [
     "Ingested",
     "Json",
     "Kreuzberg",
+    "Macro",
     "MarkItDown",
     "MarkdownChunker",
     "Media",
@@ -184,6 +188,7 @@ __all__ = [
     "TokenChunker",
     "Whole",
     "WithFallback",
+    "WithMacros",
     "WorkerCrashed",
     "annotate",
     "caption",
@@ -195,6 +200,7 @@ __all__ = [
     "dehyphenate",
     "downscale",
     "drop_assets",
+    "extract_macros",
     "extract_pages",
     "failed",
     "fingerprint",

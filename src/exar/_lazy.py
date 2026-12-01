@@ -47,6 +47,7 @@ EXTRAS: Mapping[str, str] = {
     "kreuzberg": "kreuzberg",
     "markdownify": "web",
     "markitdown": "markitdown",
+    "olefile": "macros",
     "pdf_inspector": "pdf-inspector",
     "pdf_oxide": "pdf-oxide",
     "PIL": "ingest",
