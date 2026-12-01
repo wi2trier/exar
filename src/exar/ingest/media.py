@@ -1,42 +1,51 @@
-"""Decoding images, PDFs, and videos into the still images a vision model reads.
+"""Decoding images, PDFs, SVGs, and videos into the still images a vision model reads.
 
-The PDF and video functions run native code that crashes or hangs on some malformed input,
+Every image is decoded and encoded anew, so whatever its source, a model sees it upright, opaque,
+within the size bound, and without metadata.
+The decoders run native code that crashes or hangs on some malformed input,
 so run them on untrusted input in an `exar.ingest.executors.ProcessPool` with `max_tasks=1` and a timeout,
 which contains their crashes and hangs but is no security boundary, see `exar.ingest.executors`.
 They are plain module level functions of picklable arguments for that reason.
-`pypdfium2` and `opencv-python-headless` are imported on the first call.
+`pypdfium2`, `opencv-python-headless`, `resvg-py`, and `pi-heif` are imported on the first call,
+the latter two of the `svg` and `heif` extras.
 """
 
 import io
-import logging
+import zlib
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from functools import cache, partial
 from pathlib import Path
+from xml.etree import ElementTree
 
 import PIL.Image
 from PIL import ImageOps, ImageSequence
 
+from .._lazy import extra_hint, require
 from .model import (
     ANIMATED_MEDIA_TYPES,
     MAX_DIMENSION,
     MAX_FRAMES,
     MAX_PAGES,
+    PAGED_MEDIA_TYPES,
     Frame,
+    Media,
     PageImage,
     Sample,
+    Visual,
 )
 
 __all__ = [
-    "downscale",
     "extract_pages",
+    "normalize",
     "parse_pages",
     "png",
     "render_pages",
     "sample_animation",
     "sample_video",
-    "sanitize_image",
     "still",
+    "visual",
 ]
-
-logger = logging.getLogger(__name__)
 
 
 def png(image: PIL.Image.Image) -> bytes:
@@ -58,80 +67,191 @@ def png(image: PIL.Image.Image) -> bytes:
     return buffer.getvalue()
 
 
-def still(image: PIL.Image.Image, max_dimension: int) -> bytes:
-    """Encodes an image as an opaque PNG whose longer side is at most `max_dimension`.
+def _flatten(image: PIL.Image.Image, max_dimension: int) -> PIL.Image.Image:
+    """An opaque RGB copy of an image, upright and with its longer side at most `max_dimension`, without metadata.
 
+    The image is turned upright in place by its EXIF orientation,
+    and shrunk before any conversion, so a large one is never copied at full size.
     Transparent pixels are composited onto white,
     since vision models read no alpha channel and light content on black is unreadable.
+    """
+    ImageOps.exif_transpose(image, in_place=True)
+
+    # Pillow resizes these modes with NEAREST, which aliases screenshots and diagrams.
+    if image.mode in {"1", "P"}:
+        image = image.convert("RGBA")
+
+    if (scale := max_dimension / max(image.size)) < 1:
+        size = (max(1, round(image.width * scale)), max(1, round(image.height * scale)))
+        image = image.resize(size, reducing_gap=2.0)
+
+    if image.mode.startswith("I"):
+        # Pillow clips samples of more than 8 bits rather than scaling them.
+        image = image.convert("I").point(lambda value: value / 256)
+
+    rgba = image.convert("RGBA")
+    flat = PIL.Image.new("RGB", rgba.size, "white")
+    flat.paste(rgba, mask=rgba)
+
+    return flat
+
+
+def still(image: PIL.Image.Image, max_dimension: int) -> bytes:
+    """Encodes an image as an upright, opaque PNG whose longer side is at most `max_dimension`.
 
     Examples:
         >>> data = still(PIL.Image.new("RGBA", (400, 100)), 200)
         >>> PIL.Image.open(io.BytesIO(data)).size
         (200, 50)
     """
-    rgba = image.convert("RGBA")
-    background = PIL.Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-    flat = PIL.Image.alpha_composite(background, rgba).convert("RGB")
-    flat.thumbnail((max_dimension, max_dimension))
-
-    return png(flat)
+    return png(_flatten(image, max_dimension))
 
 
-_LOSSY = {"JPEG": "image/jpeg", "WEBP": "image/webp"}
-"""The formats a downscaled image keeps, by their media type, while any other becomes a PNG."""
+_HEIF_MEDIA_TYPES = frozenset({"image/heic", "image/heif"})
 
 
-def downscale(
-    data: bytes, max_dimension: int = MAX_DIMENSION
-) -> tuple[bytes, str] | None:
-    """Shrinks a still image whose longer side exceeds `max_dimension`, returning it with its media type.
+@cache
+def _heif_registered() -> bool:
+    """Registers the HEIF decoder of the `heif` extra with Pillow once, whether it is installed."""
+    try:
+        from pi_heif import register_heif_opener
+    except ModuleNotFoundError:
+        return False
 
-    A JPEG, an MPO photo as a JPEG of its primary frame, or WebP stays one, any other format becomes a PNG, and the orientation its EXIF data records is applied,
-    since the metadata is dropped.
-    None for an image within the bound, an animated one, or one Pillow cannot read, which stay as they are.
+    register_heif_opener()
+
+    return True
+
+
+@contextmanager
+def _decoded(data: bytes, media_type: str) -> Generator[PIL.Image.Image]:
+    """Opens an image of any format Pillow reads, raising its decoding errors in the block as `ValueError`.
 
     Raises:
-        ValueError: For an image of more pixels than Pillow decodes.
-
-    Examples:
-        >>> buffer = io.BytesIO()
-        >>> PIL.Image.new("RGB", (4000, 1000)).save(buffer, format="JPEG")
-        >>> data, media_type = downscale(buffer.getvalue(), 1000)
-        >>> media_type, PIL.Image.open(io.BytesIO(data)).size
-        ('image/jpeg', (1000, 250))
-        >>> downscale(data, 1000) is None
-        True
+        exar.errors.MissingExtra: For a HEIF image without the `heif` extra.
     """
+    if media_type in _HEIF_MEDIA_TYPES and not _heif_registered():
+        require("HEIF decoding", "heif")
+
     try:
         with PIL.Image.open(io.BytesIO(data)) as image:
-            # An MPO photo is a JPEG whose extra frames are views, of which the primary one is kept.
-            kind = "JPEG" if image.format == "MPO" else image.format
-
-            if max(image.size) <= max_dimension or _frame_count(image) > 1:
-                return None
-
-            # Pillow resizes these modes with NEAREST, which aliases screenshots and diagrams.
-            if image.mode in {"P", "1"}:
-                image = image.convert("RGBA" if image.has_transparency_data else "RGB")
-
-            image.thumbnail((max_dimension, max_dimension))
-            shrunk = ImageOps.exif_transpose(image)
+            yield image
 
     except PIL.Image.DecompressionBombError as error:
         raise ValueError(str(error)) from error
 
-    except OSError:
-        return None
+    except OSError as error:
+        raise ValueError(f"Image could not be decoded: {error}") from error
 
-    if kind not in _LOSSY:
-        return png(shrunk), "image/png"
 
+_SVG_REFERENCES = ("href", "{http://www.w3.org/1999/xlink}href")
+_MAX_SVG_BYTES = 64 * 1024 * 1024
+"""Most bytes an SVGZ inflates to."""
+
+
+def _svg_markup(data: bytes) -> str:
+    """The markup of an SVG, inflated for an SVGZ, without its references to other files.
+
+    The renderer reads a referenced file off the disk of the host, which a document must not reach,
+    so only references within the document and data URLs are kept.
+
+    Examples:
+        >>> _svg_markup(b'<svg xmlns="http://www.w3.org/2000/svg"><image href="/etc/a.png"/><use href="#b"/></svg>')
+        '<ns0:svg xmlns:ns0="http://www.w3.org/2000/svg"><ns0:image /><ns0:use href="#b" /></ns0:svg>'
+    """
+    try:
+        if data.startswith(b"\x1f\x8b"):
+            inflate = zlib.decompressobj(wbits=31)
+            data = inflate.decompress(data, _MAX_SVG_BYTES)
+
+            if inflate.unconsumed_tail:
+                raise ValueError(f"SVG exceeds {_MAX_SVG_BYTES} bytes inflated")
+
+        root = ElementTree.fromstring(data)
+    except (zlib.error, ElementTree.ParseError) as error:
+        raise ValueError(f"SVG could not be parsed: {error}") from error
+
+    for element in root.iter():
+        for name in _SVG_REFERENCES:
+            if not element.get(name, "#").startswith(("#", "data:")):
+                del element.attrib[name]
+
+    return ElementTree.tostring(root, encoding="unicode")
+
+
+def _render_svg(data: bytes, max_dimension: int) -> PIL.Image.Image:
+    """Renders an SVG to fit a square of `max_dimension`, scaling a small one up, since it has no resolution of its own."""
+    with extra_hint("SVG rendering"):
+        import resvg_py
+
+    try:
+        rendered = resvg_py.svg_to_bytes(
+            svg_string=_svg_markup(data), width=max_dimension, height=max_dimension
+        )
+    except ValueError as error:
+        raise ValueError(f"SVG could not be rendered: {error}") from error
+
+    return PIL.Image.open(io.BytesIO(rendered))
+
+
+_JPEG = ("JPEG", "image/jpeg")
+_LOSSY = {
+    "JPEG": _JPEG,
+    "MPO": _JPEG,
+    "HEIF": _JPEG,
+    "AVIF": _JPEG,
+    "WEBP": ("WEBP", "image/webp"),
+}
+"""The format and media type a lossy source is encoded in by its Pillow format, while any other becomes a PNG."""
+
+
+def normalize(
+    data: bytes, media_type: str, max_dimension: int = MAX_DIMENSION
+) -> tuple[bytes, str]:
+    """Encodes a still image anew as a vision model reads it, returning it with its media type.
+
+    The image is turned upright by its EXIF orientation, composited onto white,
+    shrunk to fit `max_dimension`, and encoded without metadata,
+    as a JPEG or WebP if its source is lossy, since a photo as a PNG is several times larger, and as a PNG otherwise.
+    An SVG is rendered to fit `max_dimension`, of an animation or a multi-page TIFF the first frame is taken.
+
+    Args:
+        data: The encoded image.
+        media_type: Its declared media type, which tells an SVG and a HEIF apart,
+            since Pillow identifies any other format by its content.
+        max_dimension: Pixels of the longer side at most.
+
+    Raises:
+        ValueError: For an image that cannot be decoded or has more pixels than Pillow decodes.
+        exar.errors.MissingExtra: For an SVG without the `svg` extra or a HEIF without the `heif` extra.
+
+    Examples:
+        >>> buffer = io.BytesIO()
+        >>> PIL.Image.new("RGB", (4000, 1000)).save(buffer, format="JPEG")
+        >>> data, media_type = normalize(buffer.getvalue(), "image/jpeg", 1000)
+        >>> media_type, PIL.Image.open(io.BytesIO(data)).size
+        ('image/jpeg', (1000, 250))
+        >>> normalize(b"no image", "image/png")
+        Traceback (most recent call last):
+        ValueError: Image could not be decoded: cannot identify image file <_io.BytesIO object at ...>
+    """
+    if media_type == "image/svg+xml":
+        return still(_render_svg(data, max_dimension), max_dimension), "image/png"
+
+    with _decoded(data, media_type) as image:
+        lossy = _LOSSY.get(image.format or "")
+        # A JPEG decodes at a fraction of its size, which spares memory on a large photo.
+        image.draft(None, (max_dimension, max_dimension))
+        flat = _flatten(image, max_dimension)
+
+    if lossy is None:
+        return png(flat), "image/png"
+
+    kind, encoded = lossy
     buffer = io.BytesIO()
-    shrunk.convert("RGB" if kind == "JPEG" else "RGBA").save(
-        buffer, format=kind, quality=85
-    )
+    flat.save(buffer, format=kind, quality=85)
 
-    return buffer.getvalue(), _LOSSY[kind]
+    return buffer.getvalue(), encoded
 
 
 def parse_pages(spec: str, total: int) -> tuple[int, ...]:
@@ -170,50 +290,100 @@ def parse_pages(spec: str, total: int) -> tuple[int, ...]:
     return tuple(pages)
 
 
+def _selected(
+    spec: str | None, max_pages: int, truncate: bool, total: int
+) -> tuple[int, ...]:
+    """The pages of a selection, refusing more than `max_pages`.
+
+    Without a selection all pages, or with `truncate` the first `max_pages` of them.
+
+    Examples:
+        >>> _selected(None, 2, True, 5), _selected("4-5", 2, True, 5)
+        ((1, 2), (4, 5))
+    """
+    if spec is None:
+        pages = tuple(range(1, (min(total, max_pages) if truncate else total) + 1))
+    else:
+        pages = parse_pages(spec, total)
+
+    if len(pages) > max_pages:
+        raise ValueError(f"{len(pages)} pages exceed the limit of {max_pages}")
+
+    return pages
+
+
+type _Select = Callable[[int], tuple[int, ...]]
+"""Selects the 1-based pages to render of a document by its number of pages."""
+
+
+def _image_pages(
+    data: bytes, media_type: str, select: _Select, max_dimension: int
+) -> tuple[PageImage, ...]:
+    """Renders the selected frames of a multi-page image such as a TIFF."""
+    with _decoded(data, media_type) as image:
+        pages: list[PageImage] = []
+
+        for number in select(getattr(image, "n_frames", 1)):
+            image.seek(number - 1)
+            pages.append(PageImage(number=number, data=still(image, max_dimension)))
+
+        return tuple(pages)
+
+
+def _pdf_pages(
+    data: bytes, select: _Select, max_dimension: int
+) -> tuple[PageImage, ...]:
+    """Renders the selected pages of a PDF, each at the scale that fits `max_dimension`."""
+    import pypdfium2 as pdfium
+
+    try:
+        with pdfium.PdfDocument(data) as document:
+            pages: list[PageImage] = []
+
+            for number in select(len(document)):
+                page = document[number - 1]
+                bitmap = page.render(scale=max_dimension / max(page.get_size()))
+                pages.append(
+                    PageImage(number=number, data=still(bitmap.to_pil(), max_dimension))
+                )
+
+            return tuple(pages)
+    except pdfium.PdfiumError as error:
+        raise ValueError(f"PDF could not be opened: {error}") from error
+
+
 def render_pages(
-    pdf: bytes,
+    data: bytes,
+    media_type: str = "application/pdf",
     spec: str | None = None,
     *,
     max_dimension: int = MAX_DIMENSION,
     max_pages: int = MAX_PAGES,
+    truncate: bool = False,
 ) -> tuple[PageImage, ...]:
-    """Renders pages of a PDF to PNG images whose longer side is near `max_dimension`.
+    """Renders pages of a PDF or a multi-page image such as a TIFF to opaque PNG images within `max_dimension`.
 
     Args:
-        pdf: The PDF.
+        data: The document.
+        media_type: Its media type, any other than a PDF is decoded by Pillow.
         spec: The pages as for `parse_pages`, all if None.
         max_dimension: Pixels of the longer side of a page.
         max_pages: Pages that may be rendered at once.
+        truncate: Whether a document of more pages than `max_pages` is cut to its first ones
+            rather than refused, without a selection.
 
     Returns:
         The images of the pages in the order of the selection.
 
     Raises:
-        ValueError: For an invalid selection, too many pages, or an unreadable PDF.
+        ValueError: For an invalid selection, too many pages, or an unreadable document.
     """
-    import pypdfium2 as pdfium
+    select = partial(_selected, spec, max_pages, truncate)
 
-    try:
-        with pdfium.PdfDocument(pdf) as document:
-            total = len(document)
-            pages = (
-                tuple(range(1, total + 1)) if spec is None else parse_pages(spec, total)
-            )
+    if media_type == "application/pdf":
+        return _pdf_pages(data, select, max_dimension)
 
-            if len(pages) > max_pages:
-                raise ValueError(f"{len(pages)} pages exceed the limit of {max_pages}")
-
-            images: list[PageImage] = []
-
-            for number in pages:
-                page = document[number - 1]
-                scale = max_dimension / max(page.get_size())
-                data = still(page.render(scale=scale).to_pil(), max_dimension)
-                images.append(PageImage(number=number, data=data))
-
-            return tuple(images)
-    except pdfium.PdfiumError as error:
-        raise ValueError(f"PDF could not be opened: {error}") from error
+    return _image_pages(data, media_type, select, max_dimension)
 
 
 def extract_pages(pdf: bytes, spec: str) -> tuple[bytes, tuple[int, ...]]:
@@ -315,6 +485,70 @@ def sample_animation(
     return Sample(frames=tuple(frames), duration=elapsed / 1000)
 
 
+def visual(
+    data: bytes,
+    media_type: str,
+    *,
+    pages: str | None = None,
+    max_pages: int = MAX_PAGES,
+    truncate: bool = False,
+    max_frames: int = MAX_FRAMES,
+    max_dimension: int = MAX_DIMENSION,
+) -> Visual:
+    """What a vision model is shown of an image or a document other than a video.
+
+    The pages of a PDF or TIFF are rendered (`render_pages`),
+    an animated GIF, WebP, or APNG is sampled to frames (`sample_animation`),
+    and any other image is encoded anew (`normalize`).
+
+    Args:
+        data: The encoded file.
+        media_type: Its media type, such as from `exar.ingest.vision_media_type`.
+        pages: The pages of a PDF or TIFF as for `parse_pages`, all if None.
+        max_pages: Pages that may be rendered at once.
+        truncate: Whether a document of more pages than `max_pages` is cut to its first ones
+            rather than refused, without a selection.
+        max_frames: Frames sampled from an animation at most.
+        max_dimension: Pixels of the longer side of every image at most.
+
+    Raises:
+        ValueError: For a file that cannot be decoded, or pages that cannot be selected.
+        exar.errors.MissingExtra: For an SVG without the `svg` extra or a HEIF without the `heif` extra.
+
+    Examples:
+        >>> visual(png(PIL.Image.new("RGB", (1, 1))), "image/png").media_type
+        'image/png'
+        >>> visual(b"", "image/png", pages="1")
+        Traceback (most recent call last):
+        ValueError: pages= is only valid for PDF and TIFF inputs, got image/png.
+    """
+    if media_type in PAGED_MEDIA_TYPES:
+        return render_pages(
+            data,
+            media_type,
+            pages,
+            max_dimension=max_dimension,
+            max_pages=max_pages,
+            truncate=truncate,
+        )
+
+    if pages is not None:
+        raise ValueError(
+            f"pages= is only valid for PDF and TIFF inputs, got {media_type}."
+        )
+
+    if media_type in ANIMATED_MEDIA_TYPES and (
+        sample := sample_animation(
+            data, max_frames=max_frames, max_dimension=max_dimension
+        )
+    ):
+        return sample
+
+    data, encoded = normalize(data, media_type, max_dimension)
+
+    return Media(data=data, media_type=encoded)
+
+
 def sample_video(
     path: Path, *, max_frames: int = MAX_FRAMES, max_dimension: int = MAX_DIMENSION
 ) -> Sample:
@@ -355,52 +589,3 @@ def sample_video(
         return Sample(frames=tuple(frames), duration=duration)
     finally:
         capture.release()
-
-
-_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-# The critical chunks and the transparency, every other chunk is metadata that may trip decoders.
-_PNG_KEPT = frozenset({b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"})
-
-
-def sanitize_image(data: bytes, media_type: str) -> bytes:
-    """Drops the metadata chunks of a PNG, which trip the decompression limits of some inference servers.
-
-    Other formats and PNGs that cannot be parsed are returned unchanged.
-
-    Examples:
-        >>> from PIL.PngImagePlugin import PngInfo
-        >>> info, buffer = PngInfo(), io.BytesIO()
-        >>> info.add_text("author", "someone")
-        >>> PIL.Image.new("RGB", (1, 1)).save(buffer, format="PNG", pnginfo=info)
-        >>> clean = sanitize_image(buffer.getvalue(), "image/png")
-        >>> b"tEXt" in buffer.getvalue(), b"tEXt" in clean, PIL.Image.open(io.BytesIO(clean)).size
-        (True, False, (1, 1))
-        >>> truncated = buffer.getvalue()[:40]
-        >>> sanitize_image(truncated, "image/png") == truncated
-        True
-    """
-    if media_type != "image/png" or not data.startswith(_PNG_SIGNATURE):
-        return data
-
-    output = bytearray(_PNG_SIGNATURE)
-    offset = len(_PNG_SIGNATURE)
-
-    while offset + 8 <= len(data):
-        length = int.from_bytes(data[offset : offset + 4], "big")
-        kind = data[offset + 4 : offset + 8]
-        end = offset + 12 + length
-
-        if end > len(data):
-            break
-
-        if kind in _PNG_KEPT:
-            output += data[offset:end]
-
-        if kind == b"IEND":
-            return bytes(output)
-
-        offset = end
-
-    logger.warning("Keeping a PNG unchanged, its chunks could not be parsed")
-
-    return data

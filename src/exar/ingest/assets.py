@@ -6,31 +6,34 @@ such as an async function returning the output of a pydantic-ai agent for the pr
 grounded in the text around each of its occurrences.
 """
 
+import asyncio
 import bisect
 import io
 import logging
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, replace
+from concurrent.futures import Executor
+from dataclasses import replace
+from functools import partial
 
 import PIL.Image
 
 from ..helpers import bounded_gather, frozendict
 from ..typing import Agent
 from ._markdown import Image, images
-from .media import sanitize_image
-from .model import Asset, AssetRole, Parsed, Sample, vision_media_type
+from .media import visual
+from .model import Asset, AssetRole, Media, Parsed, Sample, Visual, vision_media_type
 
 __all__ = [
     "ANIMATION_INSTRUCTIONS",
     "IMAGE_INSTRUCTIONS",
     "Describe",
-    "Media",
     "caption",
     "caption_assets",
     "contexts",
     "drop_assets",
     "informative",
     "perceptual_key",
+    "prompt_parts",
     "relink",
 ]
 
@@ -68,14 +71,6 @@ ANIMATION_INSTRUCTIONS = (
     "Do not start with 'This video shows' or similar."
 )
 """Asks to describe how sampled frames progress over time."""
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Media:
-    """An encoded image or document in a prompt to a vision model."""
-
-    data: bytes
-    media_type: str
 
 
 type Describe = Agent[Sequence[str | Media], str]
@@ -240,18 +235,41 @@ def contexts(markdown: str, window: int = 400) -> dict[str, list[str]]:
     return result
 
 
+def prompt_parts(content: Visual) -> list[str | Media]:
+    """The parts of a prompt that show a visual to a vision model, each frame or page labeled.
+
+    Examples:
+        >>> from exar.ingest import PageImage
+        >>> prompt_parts((PageImage(number=2, data=b""),))
+        ['Page 2:', Media(data=b'', media_type='image/png')]
+    """
+    if isinstance(content, Media):
+        return [content]
+
+    if isinstance(content, Sample):
+        labeled = ((f"Frame at {f.timestamp:.1f}s:", f.data) for f in content.frames)
+    else:
+        labeled = ((f"Page {page.number}:", page.data) for page in content)
+
+    return [
+        part
+        for label, data in labeled
+        for part in (label, Media(data=data, media_type="image/png"))
+    ]
+
+
 async def caption(
     describe: Describe,
-    content: Media | Sample,
+    content: Visual,
     contexts: Sequence[str] = (),
     *,
     instructions: str | None = None,
 ) -> str:
-    """Describes an image, or the frames of a video or animation, once for all the places it appears.
+    """Describes an image, the pages of a document, or the frames of a video or animation, once for all the places it appears.
 
     Args:
         describe: The vision model.
-        content: The image, or the frames sampled from a video or animation.
+        content: The visual, such as from `exar.ingest.visual` or `exar.ingest.sample_video`.
         contexts: The text around each occurrence, such as from `contexts`.
         instructions: The task, `IMAGE_INSTRUCTIONS` or `ANIMATION_INSTRUCTIONS` if None.
 
@@ -270,23 +288,10 @@ async def caption(
     if unique:
         task += "\n\nContext where this content appears:\n" + "\n\n---\n\n".join(unique)
 
-    prompt: list[str | Media]
+    if isinstance(content, Sample):
+        task += f"\n\nTotal duration: {content.duration:.1f}s."
 
-    if isinstance(content, Media):
-        prompt = [
-            task,
-            replace(content, data=sanitize_image(content.data, content.media_type)),
-        ]
-    else:
-        prompt = [f"{task}\n\nTotal duration: {content.duration:.1f}s."]
-
-        for frame in content.frames:
-            prompt += [
-                f"Frame at {frame.timestamp:.1f}s:",
-                Media(data=frame.data, media_type="image/png"),
-            ]
-
-    return (await describe(prompt)).strip()
+    return (await describe([task, *prompt_parts(content)])).strip()
 
 
 async def caption_assets(
@@ -295,14 +300,20 @@ async def caption_assets(
     *,
     select: Callable[[Asset], bool] = informative,
     concurrency: int = 8,
+    executor: Executor | None = None,
 ) -> Parsed:
     """Captions every selected image of a parsed document, near duplicates once together.
+
+    Each image is decoded with `exar.ingest.visual`, of a multi-page one its first pages,
+    and one that cannot be decoded keeps its caption.
 
     Args:
         parsed: The document.
         describe: The vision model.
         select: Whether an image is worth describing.
         concurrency: Most images described at once.
+        executor: Runs the decoders, such as an `exar.ingest.ProcessPool` that isolates them,
+            the default executor of the event loop if None.
 
     Returns:
         The document with the captions of the selected images replaced by their descriptions.
@@ -314,22 +325,33 @@ async def caption_assets(
         if select(asset):
             groups.setdefault(perceptual_key(asset.data) or name, []).append(name)
 
-    async def describe_group(names: list[str]) -> str:
+    async def describe_group(names: list[str]) -> str | None:
         first = names[0]
-        media_type = vision_media_type(first) or "image/png"
         texts = [text for name in names for text in occurrences.get(name, [])]
 
-        return await caption(
-            describe,
-            Media(data=parsed.assets[first].data, media_type=media_type),
-            texts,
-        )
+        try:
+            content = await asyncio.get_running_loop().run_in_executor(
+                executor,
+                partial(
+                    visual,
+                    parsed.assets[first].data,
+                    vision_media_type(first) or "image/png",
+                    truncate=True,
+                ),
+            )
+        except ValueError:
+            logger.warning("Keeping the caption of %s, it could not be decoded", first)
+
+            return None
+
+        return await caption(describe, content, texts)
 
     captions = await bounded_gather(groups.values(), describe_group, limit=concurrency)
     updated = dict(parsed.assets)
 
     for names, text in zip(groups.values(), captions, strict=True):
         for name in names:
-            updated[name] = replace(updated[name], caption=text)
+            if text is not None:
+                updated[name] = replace(updated[name], caption=text)
 
     return replace(parsed, assets=frozendict(updated))

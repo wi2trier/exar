@@ -8,15 +8,8 @@ from pathlib import Path
 from pydantic_ai import BinaryContent, ToolReturn
 
 from ..ingest.executors import WorkerCrashed
-from ..ingest.media import (
-    downscale,
-    extract_pages,
-    render_pages,
-    sample_animation,
-    sample_video,
-    sanitize_image,
-)
-from ..ingest.model import ANIMATED_MEDIA_TYPES, Sample
+from ..ingest.media import extract_pages, sample_video, visual
+from ..ingest.model import Media, PageImage, Sample
 from ..memory.mounts import Mount, current
 from . import BatchData, Retry
 from ._media_model import BinaryRead, BinaryReadResult, ViewFields
@@ -73,22 +66,10 @@ def _bounded(budget: int, cap: int | None) -> int:
     return budget if cap is None else min(budget, cap)
 
 
-async def _pdf_rendered(
-    view: ViewFields, canonical: str, raw: bytes, pages: str | None, cap: int | None
+def _paged(
+    canonical: str, media_type: str, images: tuple[PageImage, ...]
 ) -> ToolReturn[BinaryReadResult]:
-    """Renders the requested PDF pages into one image attachment each."""
-    images = await _decode(
-        view,
-        "PDF could not be read",
-        partial(
-            render_pages,
-            raw,
-            pages,
-            max_dimension=view.max_dimension,
-            max_pages=_bounded(view.max_pages, cap),
-        ),
-    )
-
+    """The result of a rendered document, one image attachment per page."""
     attachments = [
         BinaryContent(
             data=image.data,
@@ -104,7 +85,7 @@ async def _pdf_rendered(
     return tool_return(
         BinaryReadResult(
             file_path=canonical,
-            media_type="application/pdf",
+            media_type=media_type,
             size=size,
             pages=selected,
         ),
@@ -157,24 +138,6 @@ async def _video(
     return _sampled(canonical, media_type, sample)
 
 
-async def _animation(
-    view: ViewFields, canonical: str, raw: bytes, media_type: str, cap: int | None
-) -> ToolReturn[BinaryReadResult] | None:
-    """Samples an animated GIF, WebP, or PNG into timestamped frame attachments, None for a still image."""
-    sample = await _decode(
-        view,
-        "animation rejected",
-        partial(
-            sample_animation,
-            raw,
-            max_frames=_bounded(view.max_frames, cap),
-            max_dimension=view.max_dimension,
-        ),
-    )
-
-    return None if sample is None else _sampled(canonical, media_type, sample)
-
-
 async def _view(
     view: ViewFields,
     mounts: Sequence[Mount],
@@ -193,10 +156,12 @@ async def _view(
             f"{view.hint('media', canonical) or '.'}"
         )
 
-    if item.pages is not None and media_type != "application/pdf":
-        raise Retry(f"pages= is only valid for PDF inputs, got {media_type}.")
-
     if media_type.startswith("video/"):
+        if item.pages is not None:
+            raise Retry(
+                f"pages= is only valid for PDF and TIFF inputs, got {media_type}."
+            )
+
         return await _video(view, canonical, absolute, media_type, cap)
 
     def check(size: int) -> None:
@@ -205,29 +170,39 @@ async def _view(
 
     raw = await asyncio.to_thread(read_bytes_or_retry, mount, local, canonical, check)
 
-    if (
-        media_type in ANIMATED_MEDIA_TYPES
-        and (sampled := await _animation(view, canonical, raw, media_type, cap))
-        is not None
-    ):
-        return sampled
+    if media_type == "application/pdf" and view.pdf == "native":
+        return await _pdf_native(view, canonical, raw, item.pages)
 
-    if media_type == "application/pdf":
-        if view.pdf == "native":
-            return await _pdf_native(view, canonical, raw, item.pages)
-
-        return await _pdf_rendered(view, canonical, raw, item.pages, cap)
-
-    # A quirky but storable image is returned verbatim, so a read never fails on sanitisation.
-    shrunk = await _decode(
-        view, "image rejected", partial(downscale, raw, view.max_dimension)
+    shown = await _decode(
+        view,
+        f"{canonical} could not be read",
+        partial(
+            visual,
+            raw,
+            media_type,
+            pages=item.pages,
+            max_pages=_bounded(view.max_pages, cap),
+            max_frames=_bounded(view.max_frames, cap),
+            max_dimension=view.max_dimension,
+        ),
     )
-    raw, media_type = shrunk or (sanitize_image(raw, media_type), media_type)
+
+    if isinstance(shown, Sample):
+        return _sampled(canonical, media_type, shown)
+
+    if not isinstance(shown, Media):
+        return _paged(canonical, media_type, shown)
 
     return tool_return(
-        BinaryReadResult(file_path=canonical, media_type=media_type, size=len(raw)),
-        f"attached {canonical} ({media_type}, {len(raw)} bytes)",
-        [BinaryContent(data=raw, media_type=media_type, identifier=canonical)],
+        BinaryReadResult(
+            file_path=canonical, media_type=shown.media_type, size=len(shown.data)
+        ),
+        f"attached {canonical} ({shown.media_type}, {len(shown.data)} bytes)",
+        [
+            BinaryContent(
+                data=shown.data, media_type=shown.media_type, identifier=canonical
+            )
+        ],
     )
 
 

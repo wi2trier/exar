@@ -24,7 +24,7 @@ __all__ = [
 ]
 
 MAX_BYTES = 20 * 1024 * 1024
-"""Default cap on the bytes of an image or PDF read off disk."""
+"""Default cap on the bytes of an image or document read off disk."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -45,15 +45,15 @@ class ViewFields(BaseTool, ABC):
 
 BinaryFilePathArg = Annotated[
     str,
-    Field(description="Full workspace path of the image, PDF, or video to read."),
+    Field(description="Full workspace path of the image, PDF, SVG, or video to read."),
 ]
 PagesArg = Annotated[
     str | None,
     Field(
         description=(
-            "PDF only: pages to extract, 1-indexed. Accepts a single page "
+            "PDF and TIFF only: pages to extract, 1-indexed. Accepts a single page "
             "(`3`), a range (`2-5`), or a comma-separated list (`1,3,5-7`). "
-            "Omit to send the whole document. Rejected for non-PDF inputs."
+            "Omit to send the whole document. Rejected for other inputs."
         ),
     ),
 ]
@@ -61,7 +61,7 @@ PagesArg = Annotated[
 
 @dataclass(slots=True, frozen=True)
 class BinaryRead:
-    """One image, PDF, or video to attach, with the PDF pages to take."""
+    """One image, document, or video to attach, with the pages of a PDF or TIFF to take."""
 
     __pydantic_config__ = ConfigDict(extra="forbid")
 

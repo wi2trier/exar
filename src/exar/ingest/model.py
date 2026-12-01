@@ -9,25 +9,31 @@ from ..helpers import frozendict
 
 __all__ = [
     "ANIMATED_MEDIA_TYPES",
+    "BINARY_MEDIA_TYPES",
+    "MARKUP_SUFFIXES",
     "MAX_DIMENSION",
     "MAX_FRAMES",
     "MAX_PAGES",
+    "PAGED_MEDIA_TYPES",
     "VISION_MEDIA_TYPES",
     "Asset",
     "AssetRole",
     "BBox",
     "Chunk",
     "Frame",
+    "Media",
     "PageImage",
     "Parsed",
     "Sample",
+    "Visual",
+    "binary_media_type",
     "collect_assets",
     "link_images",
     "vision_media_type",
 ]
 
 MAX_PAGES = 16
-"""Default of the pages rendered from one PDF."""
+"""Default of the pages rendered from one document."""
 
 MAX_FRAMES = 8
 """Default of the frames sampled from one video or animation."""
@@ -38,11 +44,32 @@ MAX_DIMENSION = 1024
 VISION_MEDIA_TYPES: frozendict[str, str] = frozendict(
     {
         ".pdf": "application/pdf",
+        # An Illustrator file embeds a PDF, which is what a reader is shown.
+        ".ai": "application/pdf",
+        ".tif": "image/tiff",
+        ".tiff": "image/tiff",
+        ".svg": "image/svg+xml",
+        ".svgz": "image/svg+xml",
         ".png": "image/png",
         ".jpg": "image/jpeg",
         ".jpeg": "image/jpeg",
         ".gif": "image/gif",
         ".webp": "image/webp",
+        ".avif": "image/avif",
+        ".heic": "image/heic",
+        ".heif": "image/heif",
+        ".jp2": "image/jp2",
+        ".bmp": "image/bmp",
+        ".ico": "image/vnd.microsoft.icon",
+        ".icns": "image/icns",
+        ".psd": "image/vnd.adobe.photoshop",
+        ".tga": "image/x-tga",
+        ".qoi": "image/qoi",
+        ".dds": "image/vnd-ms.dds",
+        ".pbm": "image/x-portable-bitmap",
+        ".pgm": "image/x-portable-graymap",
+        ".ppm": "image/x-portable-pixmap",
+        ".pnm": "image/x-portable-anymap",
         ".avi": "video/x-msvideo",
         ".mp4": "video/mp4",
         ".webm": "video/webm",
@@ -50,7 +77,13 @@ VISION_MEDIA_TYPES: frozendict[str, str] = frozendict(
         ".mkv": "video/x-matroska",
     }
 )
-"""Media types by suffix of the files a vision model is shown, declared so they cannot vary with the registry of the host."""
+"""Media types by suffix of the files a vision model is shown, declared so they cannot vary with the registry of the host.
+
+SVG needs the `svg` extra and HEIF the `heif` extra, any other image only Pillow.
+"""
+
+PAGED_MEDIA_TYPES = frozenset({"application/pdf", "image/tiff"})
+"""The media types of documents rendered page by page, whose pages may be selected."""
 
 ANIMATED_MEDIA_TYPES = frozenset({"image/gif", "image/png", "image/webp"})
 """The media types of images that may be animated, an APNG for PNG, whose frames are sampled."""
@@ -64,6 +97,29 @@ def vision_media_type(file_path: str, /) -> str | None:
         ('application/pdf', None)
     """
     return VISION_MEDIA_TYPES.get(PurePosixPath(file_path).suffix.lower())
+
+
+MARKUP_SUFFIXES = frozenset({".svg"})
+"""The suffixes of the vision media that is markup, which a reader of text reads too."""
+
+BINARY_MEDIA_TYPES: frozendict[str, str] = frozendict(
+    {
+        suffix: kind
+        for suffix, kind in VISION_MEDIA_TYPES.items()
+        if suffix not in MARKUP_SUFFIXES
+    }
+)
+"""The vision media types by suffix of the files that are no text."""
+
+
+def binary_media_type(file_path: str, /) -> str | None:
+    """The media type of a file that a vision model can be shown and that is no text, `None` for any other.
+
+    Examples:
+        >>> binary_media_type("a.svg"), binary_media_type("a.svgz"), binary_media_type("a.md")
+        (None, 'image/svg+xml', None)
+    """
+    return BINARY_MEDIA_TYPES.get(PurePosixPath(file_path).suffix.lower())
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -88,6 +144,18 @@ class PageImage:
 
     number: int
     data: bytes
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Media:
+    """An encoded image or document in a prompt to a vision model."""
+
+    data: bytes
+    media_type: str
+
+
+type Visual = Media | Sample | tuple[PageImage, ...]
+"""What a vision model is shown of a file: an image, the frames of an animation, or the pages of a document."""
 
 
 class AssetRole(StrEnum):

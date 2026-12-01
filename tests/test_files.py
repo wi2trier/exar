@@ -255,7 +255,7 @@ async def test_view(tmp_path: Path) -> None:
     assert (
         "is not a format a vision model can be shown Use read." in unpack(failed).text
     )
-    assert "pages= is only valid for PDF inputs" in unpack(failed).text
+    assert "pages= is only valid for PDF and TIFF inputs" in unpack(failed).text
 
     with pytest.raises(Retry, match="At most 2 files"):
         await view(
