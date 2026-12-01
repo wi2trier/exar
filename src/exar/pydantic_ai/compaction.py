@@ -334,7 +334,10 @@ async def _summarize(
     )
 
     while covered < len(messages):
-        rest = [ModelRequest(parts=[CompactionPart(content=summary)]), *messages[covered:]]
+        rest = [
+            ModelRequest(parts=[CompactionPart(content=summary)]),
+            *messages[covered:],
+        ]
         summary, more = await _summarize_prefix(
             rest, ask, max_tokens=max_tokens, is_overflow=is_overflow
         )
