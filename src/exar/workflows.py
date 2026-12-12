@@ -263,7 +263,7 @@ class Bpmn(Workflow[Any, Any]):
         if waiting := sorted(
             called_agents(graph, self.process) & set(pending) - self.agents.keys()
         ):
-            raise UnknownName(f"Tasks call the agents {', '.join(waiting)}")
+            raise UnknownName(f"Tasks call the agents {', '.join(waiting)}", waiting)
 
         if problems := validate(
             graph,

@@ -6,6 +6,7 @@ from copy import replace
 from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import PurePosixPath
+from stat import S_ISREG
 from typing import Annotated, ClassVar, Literal
 
 import anyio.to_thread
@@ -25,7 +26,6 @@ from ..common import (
     Hint,
     IncludeIgnoredArg,
     WorkerLimiter,
-    is_in_excluded_dir,
     line_clip,
     no_hint,
     omission_hints,
@@ -275,19 +275,23 @@ class Grep(ToolConfig):
     def _candidates(
         self, mount: Mount, glob: str | None, ignoring: bool
     ) -> tuple[list[str], int]:
-        """The files of a mount that a glob names and the mount does not exclude, and how many of them are hidden and left out."""
-        files = [local for local, _status in mount.walk(mount.root(), glob)]
+        """The visible files and the number of hidden entries, counting a skipped tree once."""
 
-        if not ignoring:
-            return files, 0
+        def hidden(local: str) -> bool:
+            return local.rpartition("/")[2] in self.exclude_dirs or mount.hides(local)
 
-        visible = [
-            local
-            for local in files
-            if not (is_in_excluded_dir(local, self.exclude_dirs) or mount.hides(local))
-        ]
+        visible: list[str] = []
+        skipped = 0
 
-        return visible, len(files) - len(visible)
+        for local, status in mount.walk(
+            mount.root(), glob, dirs=ignoring, prune=hidden if ignoring else None
+        ):
+            if ignoring and hidden(local):
+                skipped += 1
+            elif S_ISREG(status.st_mode):
+                visible.append(local)
+
+        return visible, skipped
 
     async def _hits(
         self, mount: Mount, query: GrepQuery, glob: str | None, ignoring: bool

@@ -8,7 +8,7 @@ from exar.errors import Retry
 from exar.helpers import effect_of, get_name
 from exar.memory import Mount
 from exar.tools import ItemFailure
-from exar.tools.table import Table
+from exar.tools.table import Table, frames
 
 
 def ok[R](item: R | ItemFailure) -> R:
@@ -19,6 +19,20 @@ def ok[R](item: R | ItemFailure) -> R:
 
 def table(path: Path) -> Table:
     return Table(mounts=[Mount(source=path)])
+
+
+async def test_empty_tables_are_evicted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cache = frames._Loaded(max_bytes=1024, max_sources=1)
+    monkeypatch.setattr(frames, "_LOADED", cache)
+    tool = table(tmp_path)
+
+    for name in ("a.csv", "b.csv"):
+        (tmp_path / name).write_text("n\n")
+        await tool.run([name])
+
+    assert [source.file_path for source in cache._sources.values()] == ["b.csv"]
 
 
 async def test_table(tmp_path: Path) -> None:

@@ -2,12 +2,14 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 import httpx2
 import pytest
 import sqlalchemy as sa
 from pydantic_core import to_json
 
+from exar import spec as specs
 from exar.agents import run
 from exar.errors import Refused
 from exar.helpers import effect_of, get_name
@@ -173,6 +175,29 @@ def test_round_trip() -> None:
 def test_data_is_no_custom_implementation(raw: str) -> None:
     with pytest.raises(ValueError):
         Spec.model_validate_json(raw)
+
+
+def test_workflow_names_must_be_strings() -> None:
+    chain = {"kind": "chain", "agents": []}
+
+    with pytest.raises(ValueError, match="valid string"):
+        Spec.model_validate({"workflows": {1: chain, "1": chain}})
+
+
+def test_forward_references_wait_for_all_dependencies() -> None:
+    workflows = {
+        "first": {"kind": "chain", "agents": ["second", "third"]},
+        "second": {"kind": "chain", "agents": ["third"]},
+        "third": {"kind": "chain", "agents": ["scorer"]},
+    }
+
+    with patch.object(
+        specs._WORKFLOW, "validate_python", wraps=specs._WORKFLOW.validate_python
+    ) as validate:
+        spec = Spec.model_validate({"workflows": workflows}, context={"agents": AGENTS})
+
+    assert list(spec.workflows) == list(workflows)
+    assert validate.call_count <= 5
 
 
 def test_unknown_name() -> None:

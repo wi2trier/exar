@@ -142,6 +142,6 @@ class Ref:
             )
 
         if (found := (info.context or {}).get(self.scope, {}).get(value)) is None:
-            raise UnknownName(f"No {what} named {value!r}")
+            raise UnknownName(f"No {what} named {value!r}", [value])
 
         return _Binding(value, found)

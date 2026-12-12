@@ -148,13 +148,20 @@ class Mount:
             return file.read()
 
     def walk(
-        self, folder: Path, pattern: str | None = None, /, *, dirs: bool = False
+        self,
+        folder: Path,
+        pattern: str | None = None,
+        /,
+        *,
+        dirs: bool = False,
+        prune: Callable[[str], bool] | None = None,
     ) -> Iterator[tuple[str, os.stat_result]]:
         """The entries below a folder of the mount by path local to it and own stat, in path order.
 
         The files are listed, and the folders with `dirs`, without those that the mount excludes and without symlinks,
         since a symlink is an alias for a file that the mount was never asked about.
         The stat is handed on because the size and date of a listing come off exactly that stat.
+        A directory matching `prune` can itself be listed with `dirs`, but is never entered.
         A pattern is a glob with `{a,b}` alternatives that matches at any depth like `Path.rglob`, see `anchored`, matched against the paths relative to the folder.
         The walk never leaves the folder nor follows a symlink, so no pattern reaches an entry outside the mount,
         and one that is absolute or has a `..` segment matches nothing, which `check_pattern` refuses up front.
@@ -171,7 +178,15 @@ class Mount:
             relative = _prefix(directory.relative_to(folder))
             local_dir = _prefix(directory.relative_to(base))
 
-            for name in (*folders, *files):
+            entries = (*folders, *files) if dirs else files
+            folders[:] = [
+                name
+                for name in folders
+                if not _matched(self.exclude, PurePosixPath(local_dir + name))
+                and not (prune and prune(local_dir + name))
+            ]
+
+            for name in entries:
                 if globs is not None and not any(
                     PurePosixPath(relative + name).full_match(glob) for glob in globs
                 ):

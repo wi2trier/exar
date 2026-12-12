@@ -694,10 +694,11 @@ def _open(
 class _Loaded:
     """The files loaded lately, kept for the next call, which asks about the same few files again and again.
 
-    The least recently used go first once all of them hold more than `max_bytes` in memory.
+    Bound the number of sources too, since an empty frame reports zero bytes.
     """
 
     max_bytes: int
+    max_sources: int = 16
     _sources: OrderedDict[Hashable, Source] = field(default_factory=OrderedDict)
     _lock: Lock = field(default_factory=Lock)
 
@@ -714,7 +715,10 @@ class _Loaded:
         with self._lock:
             self._sources[key] = source
 
-            while sum(kept.size for kept in self._sources.values()) > self.max_bytes:
+            while (
+                len(self._sources) > self.max_sources
+                or sum(kept.size for kept in self._sources.values()) > self.max_bytes
+            ):
                 _ = self._sources.popitem(last=False)
 
         return source

@@ -102,6 +102,18 @@ async def test_grep(tmp_path: Path) -> None:
         await grep.run("needle(")
 
 
+async def test_grep_prunes_ignored_trees(tmp_path: Path) -> None:
+    ignored = tmp_path / "nested" / "node_modules"
+    ignored.mkdir(parents=True)
+
+    for name in ("a.md", "b.md"):
+        (ignored / name).write_text("needle")
+
+    grep = Grep(mounts=mounts((tmp_path, "")))
+    assert "1 hidden entry" in (await grep.run("needle")).text
+    assert len((await grep.run("needle", include_ignored=True)).data) == 2
+
+
 async def test_grep_matches_each_line_alone(tmp_path: Path) -> None:
     (tmp_path / "a.md").write_text("foo\nbar foo\n")
 

@@ -46,6 +46,10 @@ class ProcessError(ValueError):
 class UnknownName(ValueError):
     """A name of an agent, experience, or workflow that nothing of the host or the spec answers to, so far."""
 
+    def __init__(self, message: str, names: Sequence[str]) -> None:
+        super().__init__(message)
+        self.names = names
+
 
 class AgentError(Exception):
     """An agent failed or was stopped before it produced a result."""

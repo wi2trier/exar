@@ -34,6 +34,7 @@ Examples:
     4
 """
 
+from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from copy import replace
 from dataclasses import dataclass
@@ -78,15 +79,17 @@ _WORKFLOWS = WORKFLOWS | CYCLES
 _WORKFLOW = TypeAdapter[Workflow[Any, Any]](Annotated[Workflow[Any, Any], _WORKFLOWS])
 
 
-def _awaits(error: ValueError) -> bool:
-    """Whether a workflow failed for a name that nothing built so far answers to, a validation error wrapping that or the error itself."""
+def _awaits(error: ValueError) -> set[str]:
+    """Names missing during validation, including those wrapped by Pydantic."""
     if isinstance(error, ValidationError):
-        return any(
-            isinstance(detail.get("ctx", {}).get("error"), UnknownName)
+        return {
+            name
             for detail in error.errors()
-        )
+            if isinstance(cause := detail.get("ctx", {}).get("error"), UnknownName)
+            for name in cause.names
+        }
 
-    return isinstance(error, UnknownName)
+    return set(error.names) if isinstance(error, UnknownName) else set()
 
 
 def _in_order(
@@ -107,37 +110,49 @@ def _in_order(
     if duplicates := sorted(agents.keys() & workflows.keys()):
         raise ValueError(f"Names used more than once: {', '.join(duplicates)}")
 
-    pending: dict[str, object] = dict(workflows)
+    ready = deque(workflows)
+    waiting: dict[str, list[str]] = defaultdict(list)
+    blocked: dict[str, tuple[set[str], ValueError]] = {}
 
-    while pending:
-        failures: dict[str, ValueError] = {}
+    while ready:
+        name = ready.popleft()
 
-        for name, entry in pending.items():
-            try:
-                workflow = replace(
-                    _WORKFLOW.validate_python(entry, context=context), name=name
-                )
-
-                if isinstance(workflow, Bpmn):
-                    workflow = replace(workflow, agents=dict(agents))
-                    workflow.check(pending.keys())
-            except ValueError as error:
-                if not _awaits(error):
-                    raise
-
-                failures[name] = error
-            else:
-                agents[name] = workflow
-
-        if len(failures) == len(pending):
-            raise ValueError(
-                "Workflows refer to unknown names or form a cycle: "
-                + "; ".join(f"{name}: {error}" for name, error in failures.items())
+        try:
+            workflow = replace(
+                _WORKFLOW.validate_python(workflows[name], context=context), name=name
             )
 
-        pending = {name: pending[name] for name in failures}
+            if isinstance(workflow, Bpmn):
+                workflow = replace(workflow, agents=dict(agents))
+                workflow.check(workflows.keys())
+        except ValueError as error:
+            if not (missing := _awaits(error)):
+                raise
 
-    return {name: agents[name] for name in workflows}
+            blocked[name] = missing, error
+
+            for dependency in missing:
+                waiting[dependency].append(name)
+
+            continue
+
+        agents[name] = workflow
+
+        for dependent in waiting.pop(name, ()):
+            missing, _ = blocked[dependent]
+            missing.remove(name)
+
+            if not missing:
+                del blocked[dependent]
+                ready.append(dependent)
+
+    if blocked:
+        raise ValueError(
+            "Workflows refer to unknown names or form a cycle: "
+            + "; ".join(f"{name}: {error}" for name, (_, error) in blocked.items())
+        )
+
+    return handler({name: agents[name] for name in workflows})
 
 
 class Spec(Model):
