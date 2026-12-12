@@ -65,6 +65,7 @@ async def serve(
     caller: str = "ada",
     served: AgentCard | None = None,
     wait: float = 600,
+    max_pending: int = 8,
     approvals: int = 100,
     task_type: type[Any] = str,
     output: TypeAdapter[Any] | None = None,
@@ -78,6 +79,7 @@ async def serve(
         card=served or card(),
         authenticate=principal,
         wait=wait,
+        max_pending=max_pending,
         on_trace=on_trace,
     )
 
@@ -146,6 +148,14 @@ async def test_a_task_waits_for_its_answer_for_a_bounded_time() -> None:
 
         with pytest.raises(AgentError, match="waited too long"):
             await run(remote, "a.md", RunConfig(policy=allow_all, approve=late))
+
+
+async def test_the_tasks_of_a_principal_are_bounded() -> None:
+    async with AsyncExitStack() as stack:
+        remote = await serve(stack, guarded, max_pending=0)
+
+        with pytest.raises(AgentError, match="Too many tasks"):
+            await run(remote, "a.md", RunConfig(policy=allow_all))
 
 
 async def test_the_approvals_of_an_invocation_are_bounded() -> None:

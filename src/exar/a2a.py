@@ -188,6 +188,7 @@ class _Executor[I, O](AgentExecutor):
     config: RunConfig
     task: TypeAdapter[I]
     wait: float
+    max_pending: int
     on_trace: Callable[[Trace[I, O]], object] | None
     pending: dict[tuple[str, str], _Pending] = field(
         default_factory=dict[tuple[str, str], _Pending]
@@ -248,6 +249,16 @@ class _Executor[I, O](AgentExecutor):
         if pending is None and context.current_task is not None:
             await updater.failed(
                 updater.new_agent_message(_parts("The task waited too long for input"))
+            )
+
+            return
+
+        if (
+            pending is None
+            and sum(o == owner for o, _ in self.pending) >= self.max_pending
+        ):
+            await updater.failed(
+                updater.new_agent_message(_parts("Too many tasks are running"))
             )
 
             return
@@ -327,6 +338,7 @@ def app[I, O](
     card: AgentCard,
     authenticate: Authenticate,
     wait: float = 600,
+    max_pending: int = 8,
     rpc_url: str = "/",
     on_trace: Callable[[Trace[I, O]], object] | None = None,
 ) -> Starlette:
@@ -347,6 +359,7 @@ def app[I, O](
         card: Describes the agent to clients, its JSON-RPC interface should point to `rpc_url`.
         authenticate: Names the principal of each request, such as from a token the host verified.
         wait: Seconds a task waits for the client to answer.
+        max_pending: Most tasks of one principal that run at once, a further one fails.
         rpc_url: Path of the JSON-RPC endpoint.
         on_trace: Receives the trace of every run that ended without an error, such as to assess and retain it.
     """
@@ -356,6 +369,7 @@ def app[I, O](
             config=config,
             task=TypeAdapter(task_type),
             wait=wait,
+            max_pending=max_pending,
             on_trace=on_trace,
         ),
         task_store=InMemoryTaskStore(),

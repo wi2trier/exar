@@ -1,4 +1,6 @@
+import pytest
 from claude_agent_sdk import (
+    ClaudeAgentOptions,
     PermissionResultAllow,
     PermissionResultDeny,
     ToolPermissionContext,
@@ -71,6 +73,14 @@ async def test_claude_agent_serves_its_tools_with_their_effects() -> None:
     }
     assert options.can_use_tool is not None
     assert options.output_format is None
+
+    for bypass in (
+        ClaudeAgentOptions(allowed_tools=["Bash"]),
+        ClaudeAgentOptions(permission_mode="bypassPermissions"),
+    ):
+        with pytest.raises(ValueError, match="skip the policy"):
+            ClaudeAgent(name="claude", options=bypass)
+
     assert ClaudeAgent(
         name="claude", output=TypeAdapter(list[int])
     ).session_options().output_format == {

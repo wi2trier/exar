@@ -141,8 +141,14 @@ class ClaudeAgent[O = str]:
 
         Raises:
             TypeError: If there are `servers` and the MCP servers of the options are a file.
+            ValueError: If the options allow tools or bypass permissions, which Claude Code would then run without the policy.
         """
         options = self.options
+
+        if options.allowed_tools or options.permission_mode == "bypassPermissions":
+            raise ValueError(
+                "Allowed tools and bypassed permissions would skip the policy of the run, declare `effects` instead"
+            )
         effects: dict[str, Effect] = {}
 
         if self.servers:
