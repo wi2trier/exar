@@ -11,7 +11,7 @@ from cbrkit.retrieve import Retriever
 from cbrkit.sim.attribute_value import AttributeValue
 from cbrkit.sim.numbers import Linear
 from cbrkit.sim.strings import Levenshtein
-from cbrkit.system import System, load
+from cbrkit.system import Outcome, System, load
 from cbrkit.typing import Batch, Patch, Selection, Storage
 from pydantic import Field
 
@@ -175,6 +175,12 @@ async def test_reviewed_tools_apply_only_the_reviewed_changes() -> None:
     measure = AttributeValue(attributes={"price": Linear(max_distance=10)})
     system = replace(system, maintainer=Maintainer(measure=measure, duplicate=0.95))
     maintain = case_base_tools(system, reviewed=True)["maintain"]
+    preview = await maintain(dry_run=True)
+
+    assert isinstance(preview.data, Outcome) and not preview.data.hits
+    assert preview.data.changes is not None and not preview.data.changes.applied
+    assert "1 planned change." in preview.text
+    assert len(await system.storage.get_index()) == 3
 
     async def approve(action: Action) -> bool:
         assert isinstance(system.storage, Storage)

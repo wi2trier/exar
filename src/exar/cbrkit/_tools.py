@@ -179,13 +179,12 @@ async def _reviewed(
         Retry: If the case base changed while the changes were reviewed, so the model plans them again.
     """
     plan = await operation.plan(request)
-    changes = plan.outcome.changes
-    held = _held(changes, dry_run, operation.system)
+    held = _held(plan.changes, dry_run, operation.system)
 
-    if held is not None or changes is None:
-        return plan.outcome, held
+    if held is not None:
+        return Outcome(changes=plan.changes), held
 
-    await authorize_changes(from_changes(changes.items), policy_decision, name)
+    await authorize_changes(from_changes(plan.changes.items), policy_decision, name)
 
     try:
         return await operation.system.apply(plan), None
