@@ -136,18 +136,19 @@ Every one derives from `Workflow`, is traced as an `invoke_workflow` span, as is
 
 ### BPMN processes
 
-A `BpmnProcess[S]` (needs the `bpmn` extra) runs a BPMN graph read by cbrkit over a typed state `S`, a frozen dataclass or pydantic model, so it is an `Agent[S, S]`.
+A `BpmnProcess[S]` (needs the `bpmn` extra) runs a BPMN graph read by cbrkit over a typed state `S` that it names as `state`, a frozen dataclass or pydantic model, so it is an `Agent[S, S]`.
 It compiles the process into a pydantic-graph graph once, whose steps run the activities and whose decisions, forks, and joins are the gateways, so parallel branches run concurrently and a join waits for every token of the closest fork it follows.
 Its tasks invoke agents by name with the state, whose results update it: an `S` replaces it, a mapping updates the fields it names, and any other value the field that `outputs` names for the task, all validated against `S`.
-Error boundary events store the message of an error in the field `error_field`, which a process with them has to name.
-Gateways route by conditions over the state, and message events talk to other participants over a `Channel` of the host.
+The executable subset has one plain top-level start event, end events (plain, terminate, or error), ordinary agent tasks, embedded subprocesses, timer catch events with a `timeDuration`, and exclusive and parallel gateways.
+Exclusive gateways route by conditions over the state, a terminate end event ends its process or subprocess, an error end event raises an `AgentError`, and a timer waits for its duration.
+Messages and channels, boundary events, event-based and inclusive gateways, and conformance checking are not supported, and other executable BPMN constructs are rejected.
 The processes have to be structured, so pydantic-graph can pair every join with a fork, and `render` draws the graph as a Mermaid diagram.
 
 ```python
 >>> from dataclasses import dataclass
 >>> from cbrkit.model.graph import from_bpmn, parse_bpmn
 >>> from exar.bpmn import BpmnProcess
->>> @dataclass(frozen=True)
+>>> @dataclass(slots=True, frozen=True, kw_only=True)
 ... class Review:
 ...     draft: str
 ...     score: float = 0.0
@@ -170,21 +171,24 @@ The processes have to be structured, so pydantic-graph can pair every join with 
 ...     </process>
 ...   </definitions>
 ... '''))
->>> review = BpmnProcess[Review](
+>>> async def scorer(state: Review) -> dict[str, float]:
+...     return {"score": 0.9}
+>>> async def publisher(state: Review) -> str:
+...     return "published"
+>>> review = BpmnProcess(
 ...     graph=graph,
-...     agents={
-...         "scorer": FunctionAgent(func=lambda state: {"score": 0.9}),
-...         "publisher": FunctionAgent(func=lambda state: "published"),
-...     },
+...     state=Review,
+...     agents={"scorer": scorer, "publisher": publisher},
 ...     outputs={"publish": "publish"},
 ... )
->>> run(review, Review(draft="A draft"), anything).output
+>>> run_sync(review, Review(draft="A draft"), anything).output
 Review(draft='A draft', score=0.9, publish='published')
 
 ```
 
 Conditions are simpleeval expressions with the fields of the state as names, the attributes of nested models and dataclasses, and the default functions of simpleeval plus the `functions` of the host, such as `words(draft) > 100`.
-A process is checked for unsupported elements, unknown agents, invalid conditions, outputs of unknown tasks, error boundary events without an `error_field`, and joins without a fork when it is created, and `validate` reports these problems beforehand.
+A process is checked for unsupported constructs, unknown agents, invalid conditions, unknown state fields, and invalid graph structure when it is created, and `validate` reports these problems beforehand.
+Every executed node and gateway decision is a span below the run that records the node id (`exar.bpmn.NODE`) and the taken sequence flows (`exar.bpmn.FLOWS`), next to the process itself (`exar.bpmn.PROCESS`).
 `substitute_agents` lets the tasks of a process call other agents, keeping the rest of its BPMN document.
 
 ### Memory
@@ -304,22 +308,25 @@ toolset = exar.pydantic_ai.toolset(api.tools())
 ### Experience
 
 Experience is case-based reasoning over past runs (Meta-CBR) for any agent.
-The protocol `Experience` retrieves, retains, and forgets assessed runs, `Retained` runs with the full trace, its verdict, and the results of its evaluators, and its writes return the applied `Changes` of the runs.
-With the `cbrkit` extra, `StorageExperience` keeps them in any cbrkit storage as cases, a `cbrkit.model.Case` whose problem is the task of a run and whose solution is the `Retained` run, with a cbrkit `Retriever` of a `measure` over tasks, or the steps its `retriever` builds per limit like those of `StorageMemory`, and a cbrkit `Retainer`.
+The protocol `Experience` retrieves, retains, and forgets assessed runs, `Assessment`s with the full trace, its verdict, and the results of its evaluators, and its writes return the applied `Edit`s of the runs.
+With the `cbrkit` extra, `StorageExperience` is a thin adapter over a `cbrkit.system.System` of runs as cases, a `cbrkit.typing.Case` whose problem is the task of a run and whose solution is the `Assessment`, retrieved by a cbrkit `Retriever` of a `measure` over tasks or by any retriever of the system, such as a storage retriever that reads only its hits, retained by a cbrkit `Retainer`, and maintained by a `Maintainer`.
+Passed and failed runs of the same task stay apart (`by_verdict` is the partition of the retainer and the maintainer), so a failed run never replaces or removes a passed one.
 The measure is domain dependent, such as embeddings of the tasks, `cbrkit.sim.Transpose` of a field of a state, or `SmithWaterman` over the trajectories of tools and agents (`Trajectory`).
-Failed runs are retained as negative cases and rank lower by a `penalty`, and a run that failed with an error has no output, so the outputs of retained runs are optional.
-`CbrCycle` runs the cycle declaratively for any agent: it retrieves similar runs and renders them as hints (`recall`), the reuse agent solves the task, the revise agent assesses the run, such as `exar.eval.Evaluate`, and the run is retained.
+Failed runs are retained as negative cases and rank lower by a `penalty`, and a run that failed with an error has the output `Failed`, so the outputs of retained runs are `O | Failed`.
+`CbrCycle` runs the cycle declaratively for any agent: it retrieves similar runs and renders them as hints (`recall`), the reuse agent solves the task, the revise agent assesses the run, such as `exar.eval.Evaluate`, and the run is retained, and with `maintain_every` the experience is maintained, such as duplicate runs merged, after every n-th retained run, never by default.
 
 ```python
 >>> from cbrkit.indexable import InMemory
 >>> from cbrkit.sim.strings import WordCoverage
->>> from exar.experience import Retained, CbrCycle, ProcessReuse, StorageExperience, Substitute
->>> from exar.typing import Verdict
->>> cases = StorageExperience[int, str, str](storage=InMemory(), measure=WordCoverage())
+>>> from exar.experience import CbrCycle, ProcessReuse, StorageExperience, Substitute
+>>> from exar.typing import Assessment, Verdict
+>>> cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
 >>> async def check(trace):
-...     return Retained(trace=trace, verdict=Verdict(score=1.0, passed=trace.output == "4"))
->>> solve = CbrCycle[str, str](experience=cases, reuse=FunctionAgent(func=lambda task: "4"), revise=check, augment=lambda task, hints: f"{hints}\n\n{task}")
->>> run(solve, "Add 2 and 2", anything).output
+...     return Assessment(trace=trace, verdict=Verdict(score=1.0, passed=trace.output == "4"))
+>>> async def reuse(task: str) -> str:
+...     return "4"
+>>> solve = CbrCycle[str, str](experience=cases, reuse=reuse, revise=check, augment=lambda task, hints: f"{hints}\n\n{task}")
+>>> run_sync(solve, "Add 2 and 2", anything).output
 '4'
 >>> [hit.value.trace.task for hit in asyncio.run(cases.retrieve("Add 2 and 3"))]
 ['Add 2 and 2']
@@ -328,29 +335,45 @@ Failed runs are retained as negative cases and rank lower by a `penalty`, and a 
 
 What a run reuses is domain dependent as well: the outputs as few-shot examples (`Examples`), the trajectories of which tools and agents in what order succeeded or failed (`Trajectories`), the files a run changed in its workspace, such as the scripts it wrote and ran (`Files`), or the processes as executable plans (`ProcessReuse`).
 An `Adaptation[I, S]` fits trajectories and processes `S` to the new task `I`: `Substitute` replaces agents and tools the deployment lacks by the most similar available ones, deterministically, and cbrkit's `Rewrite` with the instructions `REWRITE` in an `exar.cbrkit.Adapt` lets a language model adapt them.
-`ProcessReuse` runs the process of the most similar passed run that passes the checks of `BpmnProcess` after adaptation in place of the graph of its template `BpmnProcess`, whose agents, functions, channel, and fields it keeps, every `BpmnProcess` records its process in the trace, and the fallback runs without one, such as a hand-written process, or else the template.
+`ProcessReuse` runs the process of the most similar passed run that passes the checks of `BpmnProcess` after adaptation in place of the graph of its template `BpmnProcess`, whose agents, functions, and outputs it keeps, every `BpmnProcess` records its process in the trace, and the fallback runs without one, such as a hand-written process, or else the template.
 As the reuse agent of a `CbrCycle`, it closes the loop of retrieving, adapting, validating, running, revising, and retaining processes.
 
 ```python
 >>> from cbrkit.sim import Transpose
->>> processes = StorageExperience[int, Review, Review](
-...     storage=InMemory(), measure=Transpose(measure=WordCoverage(), conversion=lambda state: state.draft)
+>>> processes = StorageExperience[Review, Review].of(
+...     InMemory(key_type=int), Transpose(measure=WordCoverage(), conversion=lambda state: state.draft)
 ... )
 >>> async def published(trace):
-...     return Retained(trace=trace, verdict=Verdict(score=1.0, passed=bool(trace.output.publish)))
->>> deployed = {
-...     "scorer": FunctionAgent(func=lambda state: {"score": 0.9}),
-...     "printer": FunctionAgent(func=lambda state: "printed"),
-... }
+...     return Assessment(trace=trace, verdict=Verdict(score=1.0, passed=bool(trace.output.publish)))
+>>> async def printer(state: Review) -> str:
+...     return "printed"
+>>> deployed = {"scorer": scorer, "printer": printer}
 >>> substitute = Substitute(available={"scorer": "scores drafts", "printer": "publisher of drafts"})
 >>> from exar.bpmn import substitute_agents
->>> template = BpmnProcess[Review](
-...     graph=substitute_agents(graph, {"publisher": "printer"}), agents=deployed, outputs={"publish": "publish"}
+>>> template = BpmnProcess(
+...     graph=substitute_agents(graph, {"publisher": "printer"}), state=Review, agents=deployed, outputs={"publish": "publish"}
 ... )
 >>> reuse = ProcessReuse(experience=processes, process=template, fallback=review, adaptation=substitute)
 >>> learn = CbrCycle[Review, Review](experience=processes, reuse=reuse, revise=published)
->>> run(learn, Review(draft="A draft"), anything).output.publish, run(learn, Review(draft="Another draft"), anything).output.publish
+>>> run_sync(learn, Review(draft="A draft"), anything).output.publish, run_sync(learn, Review(draft="Another draft"), anything).output.publish
 ('published', 'printed')
+
+```
+
+BPMN is both an executable format and a case format.
+A `BpmnProcess` runs a process and records the nodes and decisions of its run.
+`by_process` is the opt-in retriever of a `StorageExperience` that scores a past run by the weighted mean of the similarity of its task and of its recorded process to the process that is wanted, such as the template of `ProcessReuse`.
+Processes are compared by `cbrkit.sim.graphs.bpmn.measure`, which weighs element types, names, event kinds, agents, gateway kinds, and the conditions and direction of the flows, and maps the graphs exactly.
+
+```python
+>>> from exar.experience import by_process
+>>> words = Transpose(measure=WordCoverage(), conversion=lambda state: state.draft)
+>>> runs = StorageExperience[Review, Review].of(InMemory(key_type=int), words, retriever=by_process(words, graph, weight=0.5))
+>>> trace = run_sync(review, Review(draft="A draft"), anything)
+>>> assessment = asyncio.run(published(trace))
+>>> changes = asyncio.run(runs.retain([assessment]))
+>>> [(hit.value.verdict.passed, float(hit.score)) for hit in asyncio.run(runs.retrieve(Review(draft="A draft")))]
+[(True, 1.0)]
 
 ```
 
@@ -363,19 +386,25 @@ Workflows, memories, and policies are plain frozen dataclasses that hold other a
 Agents are configured natively, such as pydantic-ai agents with `Agent.from_file`, and passed to workflows and processes as plain objects.
 
 ```python
->>> from exar.memory import FileMemory, GatedMemory, Mount
+>>> from exar.memory import Gated, Mount, Mounted
 >>> pipeline = Chain(agents=[add, double])
 >>> twice = Chain(agents=[pipeline, pipeline])
->>> notes = GatedMemory(memory=FileMemory(mounts=[Mount(source=Path("notes"), target="/notes")]), policy=Rules(by_name={"memory": "ask"}))
->>> run(twice, 1, RunConfig(policy=Rules(by_name={"publish": "ask"}), limits=Limits(max_cost=1.5))).output
+>>> notes = Gated(memory=Mounted(mounts=[Mount(source=Path("notes"), target="/notes")]), policy=Rules(by_name={"memory": "ask"}))
+>>> run_sync(twice, 1, RunConfig(policy=Rules(by_name={"publish": "ask"}), max_cost=1.5)).output
 10
 
 ```
 
 An application can also be described as data.
-`exar.spec.Spec` holds a policy, memories, tools by `kind`, limits, BPMN processes by file with the `outputs` and `error_field` of their runs, and workflows that name agents, processes, or other workflows, `load` reads it from JSON, and `Spec.model_json_schema()` is its JSON Schema.
-A `case_base` tool references a cbrkit case base by its file, whose sidecar (`<casebase>.cbrkit.json`) specifies the operations of its `cbrkit.system.System` that become tools, and both files share one format: JSON with a `version`, an optional `$schema`, and classes named by their `kind`.
-`build` takes the agents of the host by name and returns the `App` of its objects, refusing unknown names and cycles, whose `config` is the `RunConfig` of the policy and limits.
+`exar.spec.Spec` holds a policy, memories, tools by `kind`, the bounds `max_depth` and `max_cost`, and workflows by `kind` (the workflows of `exar.workflows`, `CbrCycle`, and BPMN processes by file with the `process` and `outputs` of their runs, and the `functions` and `state` that only Python code sets) that name agents, experiences, or other workflows, `load` reads it from JSON, and `Spec.model_json_schema()` is its JSON Schema.
+A `case_base` tool references a cbrkit case base by its file, whose sidecar (`<casebase>.cbrkit.json`) specifies the operations of its `cbrkit.system.System` that become tools (`reviewed` asks the policy and approver about every change of `retain` and `maintain` before it is applied), and both files share one format: JSON with a `version`, an optional `$schema`, and classes named by their `kind`, the class name in snake case, such as `evaluate_optimize` for `EvaluateOptimize`.
+In Python, `exar.cbrkit.case_base_tools(system)` exposes any `cbrkit.system.System`, such as one over a database, as tools by operation name with the effect `"read"` or `"write"`, typed as `CaseBaseTool`, among them `describe`, which tells a model the attributes of the case base with their measures, weights, values, and ranges.
+Every result is a `ToolResult` with cbrkit's typed `Outcome` or `Description` as `data` and text a model can read: the cases ranked by similarity with the similarity of every queried attribute or the mapping of a query graph (`explain` defaults to true), notes on query values no case can match, the attributes of the case base, or the planned changes with their reasons.
+An operation that a system does not enable, such as a `retain` of a read-only storage, is refused when its tool is called, as `Definition.bind` of cbrkit raises `Refused` for it.
+Instead of a fixed system it takes a resolver, a typed async function from one tool argument such as a case base path to its system, so a host that keeps many case bases loads, caches, and limits them there and every tool takes that argument first.
+A `Resolved(system=..., commit=...)` hands all changes a write plans, each shown with cbrkit's rule and reason, to one `Commit` hook, such as a file changeset a person approves as a whole, instead of writing the storage of the system, and `dry_run=True` makes the tools plan unless asked otherwise.
+`exar.cbrkit.traced_models` `exar.cbrkit.traced_models` binds its language models to traced `exar.pydantic_ai.Generation`s, so their calls are policed and count toward `max_cost`.
+`build` takes the agents and experiences of the host by name and returns the `App` of its objects, refusing unknown names and cycles, whose `config` is the `RunConfig` of the policy and bounds.
 The tools name what the host owns, a database engine (`Sql`) or an HTTP client and session (`OpenApi`, `WebFetch`, `WebSearch`), which `load` binds to the functions of the host given as `engines`, `clients`, and `sessions`.
 `App.tools` are the functions of all tools in order.
 
@@ -383,7 +412,7 @@ The tools name what the host owns, a database engine (`Sql`) or an HTTP client a
 {
   "version": 1,
   "policy": { "kind": "rules", "by_name": { "double": "ask" } },
-  "limits": { "max_depth": 3 },
+  "max_depth": 3,
   "tools": [
     { "kind": "sql", "engine": "crm", "tables": ["customers"] },
     { "kind": "case_base", "casebase": "cars.csv", "prefix": "cars_" }
@@ -396,7 +425,7 @@ The tools name what the host owns, a database engine (`Sql`) or an HTTP client a
 from exar.spec import build, load
 
 app = build(load(Path("app.json"), engines={"crm": lambda: engine}), {"add": add, "double": double})
-trace = run(app.workflows["pipeline"], 1, app.config)
+trace = run_sync(app.workflows["pipeline"], 1, app.config)
 ```
 
 ### Ingestion
@@ -552,13 +581,15 @@ remote = A2aAgent(name="research", url="https://agents.example.org/research")
 pydantic-evals is the evaluation standard of exar, with the `eval` extra.
 `evaluate` runs pydantic-evals evaluators on a trace, with the gold data of a `Case`, into an `Assessment`, whose verdict experience learns from, passed by its assertions or, where no evaluator asserts, by a mean score of at least `threshold` (default 0.5).
 The evaluators see the spans of the trace as `ctx.span_tree` (`span_tree`), so span-based evaluators work on traces of every framework.
-exar adds native evaluators: `KeyFacts`, `AnswerabilityJudge` with a pydantic-ai model, and `exar.cbrkit.RetrievalMetric` with the ranking metrics of cbrkit.
+exar adds native evaluators: `KeyFacts`, `AnswerabilityJudge` with a `Decide` agent, such as `exar.pydantic_ai.decide` of a model, `exar.cbrkit.RetrievalMetric` with the ranking metrics of cbrkit.
 
 ```python
 >>> from pydantic_evals import Case
 >>> from pydantic_evals.evaluators import EqualsExpected
 >>> from exar.eval import KeyFact, KeyFacts, evaluate
->>> trace = run(FunctionAgent(func=lambda question: "Paris"), "Capital of France?", anything)
+>>> async def answer(question: str) -> str:
+...     return "Paris"
+>>> trace = run_sync(answer, "Capital of France?", anything)
 >>> case = Case(inputs="Capital of France?", expected_output="Paris", evaluators=[EqualsExpected()])
 >>> assessment = asyncio.run(evaluate(trace, [KeyFacts(facts=[KeyFact(text="Paris")])], case=case))
 >>> assessment.verdict.passed, assessment.scores

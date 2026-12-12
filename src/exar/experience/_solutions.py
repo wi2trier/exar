@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import TypeAdapter
 
-from ..otel import invoked, operation, tool_name
+from ..otel import first_text, invoked, operation, tool_name
 from ..text import tagged
 from ..typing import Span, Trace
 
@@ -22,7 +22,7 @@ CHANGES = "exar.workspace.changes"
 """The attribute of the span of a run under which `exar.pydantic_ai.RecordWorkspace` records its `FileChanges` as JSON."""
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Step:
     """An agent invocation or a tool call of a run.
 
@@ -62,7 +62,7 @@ def _steps(span: Span, agent: str | None) -> Iterator[Step]:
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Trajectory:
     """The trajectory of a run: which agents and tools it used in what order, and which failed.
 
@@ -73,11 +73,14 @@ class Trajectory:
         steps: The agent invocations and tool calls below the root of the run, depth first in order.
 
     Examples:
-        >>> from exar.agents import FunctionAgent, RunConfig, call, run
+        >>> from exar.agents import call, run_sync
+        >>> from exar.typing import RunConfig
         >>> from exar.policy import allow_all
+        >>> async def upper(text: str) -> str:
+        ...     return text.upper()
         >>> async def lead(task: str) -> str:
-        ...     return await call(FunctionAgent(func=str.upper), task, name="writer")
-        >>> trajectory = Trajectory.of(run(lead, "hi", RunConfig(policy=allow_all)))
+        ...     return await call(upper, task, name="writer")
+        >>> trajectory = Trajectory.of(run_sync(lead, "hi", RunConfig(policy=allow_all)))
         >>> print(trajectory.rename({"writer": "author"}).render())
         1. agent author
     """
@@ -111,7 +114,7 @@ class Trajectory:
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ChangedFile:
     """A file a run added, updated, or removed in its workspace.
 
@@ -140,7 +143,7 @@ class ChangedFile:
         return f"{self.path} ({self.change}, {self.size} bytes, content not recorded)"
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FileChanges:
     """The files a run added, updated, or removed in its workspace, such as the scripts it wrote and ran.
 
@@ -165,11 +168,9 @@ class FileChanges:
     @classmethod
     def of(cls, trace: Trace[Any, Any], /) -> FileChanges | None:
         """The changes recorded on the outermost span of a run that has them, None without any."""
-        for span in trace.walk():
-            if isinstance(value := span.attributes.get(CHANGES), str):
-                return cls.load(value)
+        found = first_text(trace.root, CHANGES)
 
-        return None
+        return None if found is None else cls.load(found[1])
 
     @classmethod
     def load(cls, value: str | bytes, /) -> FileChanges:

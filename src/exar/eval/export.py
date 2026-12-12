@@ -20,7 +20,8 @@ import base64
 from collections import defaultdict
 from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from pathlib import Path
-from typing import Any, Literal, NotRequired, TypedDict
+from types import MappingProxyType
+from typing import Literal, NotRequired, TypedDict
 from urllib.parse import urlsplit
 from urllib.request import urlopen
 
@@ -38,7 +39,7 @@ from opentelemetry.util.genai.types import (
 )
 from pydantic_core import to_json
 
-from ..helpers import atomic_write
+from .._shared.files import atomic_write
 from ..otel import (
     attribute,
     input_messages,
@@ -47,7 +48,7 @@ from ..otel import (
     system_instructions,
 )
 from ..text import as_text, media_parts
-from ..typing import Assessed, JsonEntry, Span, Trace
+from ..typing import Assessment, JsonEntry, Span, Trace
 
 __all__ = [
     "ChatMessage",
@@ -99,30 +100,35 @@ type Row = SftRow | RewardRow | PreferenceRow
 """A row of any format."""
 
 # The audio formats of `input_audio` by media type.
-_AUDIO = {
-    "audio/wav": "wav",
-    "audio/wave": "wav",
-    "audio/x-wav": "wav",
-    "audio/mpeg": "mp3",
-    "audio/mp3": "mp3",
-}
+_AUDIO = MappingProxyType(
+    {
+        "audio/wav": "wav",
+        "audio/wave": "wav",
+        "audio/x-wav": "wav",
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+    }
+)
 
 
-def _chats(trace: Trace[Any, Any]) -> list[Span]:
-    """The model calls of the outermost agent that calls models in order, skipping those of subagents."""
-    chats: list[tuple[int, Span]] = []
+def _chats(trace: Trace[object, object]) -> list[Span]:
+    """The model calls in order of the first outermost agent that calls models, skipping those of subagents and siblings."""
+    groups: dict[str | None, tuple[int, list[Span]]] = {}
 
-    def visit(span: Span, agents: int) -> None:
+    def visit(span: Span, agent: Span | None, depth: int) -> None:
+        invoking = operation(span) == "invoke_agent"
+
         if operation(span) == "chat":
-            chats.append((agents, span))
+            groups.setdefault(agent.span_id if agent else None, (depth, []))[1].append(
+                span
+            )
 
         for child in span.children:
-            visit(child, agents + (operation(span) == "invoke_agent"))
+            visit(child, span if invoking else agent, depth + invoking)
 
-    visit(trace.root, 0)
-    outermost = min((agents for agents, _ in chats), default=0)
+    visit(trace.root, None, 0)
 
-    return [span for agents, span in chats if agents == outermost]
+    return min(groups.values(), key=lambda group: group[0], default=(0, []))[1]
 
 
 def _url(part: BlobPart | UriPart) -> str:
@@ -235,7 +241,7 @@ def _chat(message: InputMessage | OutputMessage) -> list[ChatMessage]:
             return [{"role": role, "content": content}]
 
 
-def chat_messages(trace: Trace[Any, Any], /) -> list[ChatMessage]:
+def chat_messages(trace: Trace[object, object], /) -> list[ChatMessage]:
     """The conversation of the root agent of a run in the OpenAI chat format.
 
     It is the system instructions and the input messages of the first model call
@@ -245,9 +251,12 @@ def chat_messages(trace: Trace[Any, Any], /) -> list[ChatMessage]:
     and the output.
 
     Examples:
-        >>> from exar.agents import FunctionAgent, RunConfig, run
+        >>> from exar.agents import run_sync
+        >>> from exar.typing import RunConfig
         >>> from exar.policy import allow_all
-        >>> chat_messages(run(FunctionAgent(func=lambda question: "Paris"), "Capital of France?", RunConfig(policy=allow_all)))
+        >>> async def capital(question: str) -> str:
+        ...     return "Paris"
+        >>> chat_messages(run_sync(capital, "Capital of France?", RunConfig(policy=allow_all)))
         [{'role': 'user', 'content': 'Capital of France?'}, {'role': 'assistant', 'content': 'Paris'}]
     """
     if not (chats := _chats(trace)):
@@ -276,7 +285,7 @@ def chat_messages(trace: Trace[Any, Any], /) -> list[ChatMessage]:
     ]
 
 
-def chat_tools(trace: Trace[Any, Any], /) -> list[ChatMessage]:
+def chat_tools(trace: Trace[object, object], /) -> list[ChatMessage]:
     """The function tools offered in the last model call of the root agent in the OpenAI format, see `chat_messages`."""
     chats = _chats(trace)
     definitions = attribute(chats[-1], "gen_ai.tool.definitions") if chats else None
@@ -298,7 +307,7 @@ def chat_tools(trace: Trace[Any, Any], /) -> list[ChatMessage]:
     ]
 
 
-def task_key(trace: Trace[Any, Any], /) -> str:
+def task_key(trace: Trace[object, object], /) -> str:
     """The task of a run as JSON with its binary data in base64, which pairs runs of exactly the same task.
 
     Unlike `as_text`, it keeps the data of media, so tasks with different images of the same size differ.
@@ -318,11 +327,11 @@ def _split(
 
 
 def rows(
-    assessments: Iterable[Assessed[Any, Any]],
+    assessments: Iterable[Assessment[object, object]],
     /,
     *,
     format: Format = "sft",
-    key: Callable[[Trace[Any, Any]], Hashable] = task_key,
+    key: Callable[[Trace[object, object]], Hashable] = task_key,
 ) -> Iterator[Row]:
     """The rows of a dataset of the assessed runs, see `export` and the module.
 
@@ -361,22 +370,29 @@ def rows(
                 groups[key(trace)].append((verdict.passed, messages, tools))
 
             for group in groups.values():
-                for passed, messages, tools in group:
-                    if not passed:
-                        continue
+                yield from _pairs(group)
 
-                    prompt, chosen = _split(messages)
 
-                    for rejected_passed, rejected, _ in group:
-                        if not rejected_passed:
-                            yield _offered(
-                                {
-                                    "prompt": prompt,
-                                    "chosen": chosen,
-                                    "rejected": _split(rejected)[1],
-                                },
-                                tools,
-                            )
+def _pairs(
+    group: Sequence[tuple[bool, Sequence[ChatMessage], list[ChatMessage]]],
+) -> Iterator[PreferenceRow]:
+    """The rows that prefer each passed run of one task over each failed one."""
+    for passed, messages, tools in group:
+        if not passed:
+            continue
+
+        prompt, chosen = _split(messages)
+
+        for rejected_passed, rejected, _ in group:
+            if not rejected_passed:
+                yield _offered(
+                    {
+                        "prompt": prompt,
+                        "chosen": chosen,
+                        "rejected": _split(rejected)[1],
+                    },
+                    tools,
+                )
 
 
 def _offered[R: Row](row: R, tools: Sequence[ChatMessage]) -> R:
@@ -388,12 +404,12 @@ def _offered[R: Row](row: R, tools: Sequence[ChatMessage]) -> R:
 
 
 def export(
-    assessments: Iterable[Assessed[Any, Any]],
+    assessments: Iterable[Assessment[object, object]],
     path: Path,
     /,
     *,
     format: Format = "sft",
-    key: Callable[[Trace[Any, Any]], Hashable] = task_key,
+    key: Callable[[Trace[object, object]], Hashable] = task_key,
 ) -> int:
     """Writes the assessed runs as a JSONL dataset atomically and returns the number of rows.
 

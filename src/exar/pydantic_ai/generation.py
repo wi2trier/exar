@@ -7,16 +7,15 @@ from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models import KnownModelName, Model, infer_model
 from pydantic_ai.settings import ModelSettings
 
+from exar._shared.aio import gather
 from exar.agents import call
-from exar.helpers import bounded_gather
 
-from .agent import PydanticAiAgent
-from .decision import _reading_agent
+from .agent import PydanticAiAgent, reading_agent
 
 __all__ = ["Generation"]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Generation:
     """Generates a response of a type for every prompt, each a traced invocation of its own, a bounded number at once.
 
@@ -51,7 +50,7 @@ class Generation:
     async def __call__[T](
         self, prompts: Sequence[str], response_type: type[T], /
     ) -> Sequence[T]:
-        agent = _reading_agent(response_type, self.name, self.capabilities)
+        agent = reading_agent(response_type, self.name, self.capabilities)
         # Resolved once, since a model name would otherwise build a client per prompt.
         model = infer_model(self.model)
         generate = PydanticAiAgent[str, T](
@@ -62,6 +61,6 @@ class Generation:
             effect="read",
         )
 
-        return await bounded_gather(
-            prompts, lambda prompt: call(generate, prompt), limit=self.concurrency
+        return await gather(
+            lambda prompt: call(generate, prompt), prompts, limit=self.concurrency
         )

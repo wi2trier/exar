@@ -1,8 +1,8 @@
 """Native pydantic-evals evaluators for agentic applications: key facts, answerability, and judged questions.
 
 They run in pydantic-evals datasets like its own evaluators, and on exar traces through `exar.eval.evaluate`.
-The judges ask a pydantic-ai model, a `Model` or a model name such as `"openai:gpt-6.1-sol"`.
-`Judged` asks an `exar.typing.Judge` a yes/no question about the output, such as a decision model, and scores its probability.
+The judges ask an `exar.typing.Decide`, such as `exar.pydantic_ai.decide` of a model or any agent of the same signature,
+and `Judged` asks an `exar.typing.Judge` a yes/no question about the output and scores its probability.
 `KeyFacts` and `Judged` report a score under their name and whether it passed under `<name>_passed`, see `scored`,
 and `exar.cbrkit.RetrievalMetric` adds the ranking metrics of cbrkit.
 
@@ -16,26 +16,29 @@ Examples:
     (0.5, True)
 """
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any, Literal
+from abc import ABC, abstractmethod
+from collections.abc import Awaitable, Sequence
+from dataclasses import dataclass
+from typing import Literal, override
 
-from pydantic import BaseModel, Field
-from pydantic_ai import Agent
-from pydantic_ai.models import KnownModelName, Model
-from pydantic_evals.evaluators import EvaluationReason, Evaluator, EvaluatorContext
+from pydantic_evals.evaluators import (
+    EvaluationReason,
+    Evaluator,
+    EvaluatorContext,
+    EvaluatorOutput,
+)
 
 from ..agents import call
 from ..text import as_text, tagged
-from ..typing import Judge, Question
+from ..typing import Decide, Judge, Question
 
 __all__ = [
     "Answerability",
     "AnswerabilityJudge",
-    "JudgeModel",
     "Judged",
     "KeyFact",
     "KeyFacts",
+    "Scored",
     "scored",
 ]
 
@@ -49,9 +52,6 @@ and unanswerable if it declines or states that the information is missing."""
 type Answerability = Literal["answerable", "partial", "unanswerable"]
 """How an answer treats its question, after MTRAG (Katsis et al. 2025, arXiv 2501.03468)."""
 
-type JudgeModel = Model | KnownModelName | str
-"""A pydantic-ai model or model name."""
-
 
 def scored(
     name: str, score: float, passed: bool, reason: str
@@ -63,11 +63,28 @@ def scored(
     }
 
 
-async def _judge[T](model: JudgeModel, output_type: type[T], prompt: str) -> T:
-    return (await Agent(model, output_type=output_type).run(prompt)).output
+@dataclass(repr=False, kw_only=True)
+class Scored(Evaluator[object, object, object], ABC):
+    """An evaluator that reports under a name of its own, which `scored` and the other evaluators of exar derive from.
+
+    Args:
+        evaluation_name: Name of the score or assertion in reports, the class name by default.
+    """
+
+    evaluation_name: str | None = None
+
+    @override
+    def get_default_evaluation_name(self) -> str:
+        return self.evaluation_name or self.get_serialization_name()
+
+    @override
+    @abstractmethod
+    def evaluate(
+        self, ctx: EvaluatorContext[object, object, object]
+    ) -> EvaluatorOutput | Awaitable[EvaluatorOutput]: ...
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class KeyFact:
     """A fact that a good answer states.
 
@@ -80,36 +97,24 @@ class KeyFact:
     importance: Literal["must", "nice"] = "must"
 
 
-class _Stated(BaseModel):
-    facts: list[int] = Field(description="Numbers of the key facts the answer states")
-
-
-class _Classified(BaseModel):
-    answerability: Answerability
-
-
 @dataclass(repr=False, kw_only=True)
-class KeyFacts(Evaluator[Any, Any, Any]):
+class KeyFacts(Scored):
     """Scores the share of key facts the output states, passing if it states every must fact.
 
-    Without a model, the output states a fact that it contains ignoring case,
-    a model also recognizes paraphrases.
+    Without a `decide`, the output states a fact that it contains ignoring case,
+    a decision also recognizes paraphrases.
 
     Args:
         facts: The key facts.
-        model: The model that decides which facts the output states.
-        evaluation_name: Name of the score in reports, the class name by default.
+        decide: Decides the numbers of the key facts the output states, such as `exar.pydantic_ai.decide` of a model.
     """
 
     facts: Sequence[KeyFact]
-    model: JudgeModel | None = None
-    evaluation_name: str | None = field(default=None)
+    decide: Decide[list[int]] | None = None
 
-    def get_default_evaluation_name(self) -> str:
-        return self.evaluation_name or self.get_serialization_name()
-
+    @override
     async def evaluate(
-        self, ctx: EvaluatorContext[Any, Any, Any]
+        self, ctx: EvaluatorContext[object, object, object]
     ) -> dict[str, EvaluationReason]:
         name = self.get_default_evaluation_name()
 
@@ -118,7 +123,7 @@ class KeyFacts(Evaluator[Any, Any, Any]):
 
         output = as_text(ctx.output)
 
-        if self.model is None:
+        if self.decide is None:
             stated = {
                 index
                 for index, fact in enumerate(self.facts, 1)
@@ -128,10 +133,14 @@ class KeyFacts(Evaluator[Any, Any, Any]):
             facts = "\n".join(
                 f"{index}. {fact.text}" for index, fact in enumerate(self.facts, 1)
             )
-            prompt = "\n\n".join(
-                (KEY_FACTS, tagged("facts", facts), tagged("answer", output))
+            text = "\n\n".join((tagged("facts", facts), tagged("answer", output)))
+            stated = set(
+                await call(
+                    self.decide,
+                    Question(instructions=KEY_FACTS, text=text),
+                    name="key_facts",
+                )
             )
-            stated = set((await _judge(self.model, _Stated, prompt)).facts)
 
         missing = [
             fact for index, fact in enumerate(self.facts, 1) if index not in stated
@@ -148,31 +157,27 @@ class KeyFacts(Evaluator[Any, Any, Any]):
 
 
 @dataclass(repr=False, kw_only=True)
-class AnswerabilityJudge(Evaluator[Any, Any, Any]):
-    """Asks a model whether the output treats the question in the inputs as answerable as expected.
+class AnswerabilityJudge(Scored):
+    """Asks a decision whether the output treats the question in the inputs as answerable as expected.
 
     Args:
         expected: The gold answerability.
-        model: The model that classifies the output.
-        evaluation_name: Name of the assertion in reports, the class name by default.
+        decide: Classifies how the output treats the question, such as `exar.pydantic_ai.decide` of a model.
     """
 
     expected: Answerability
-    model: JudgeModel
-    evaluation_name: str | None = field(default=None)
+    decide: Decide[Answerability]
 
-    def get_default_evaluation_name(self) -> str:
-        return self.evaluation_name or self.get_serialization_name()
-
-    async def evaluate(self, ctx: EvaluatorContext[Any, Any, Any]) -> EvaluationReason:
-        prompt = "\n\n".join(
-            (
-                ANSWERABILITY,
-                tagged("question", ctx.inputs),
-                tagged("answer", ctx.output),
-            )
+    @override
+    async def evaluate(
+        self, ctx: EvaluatorContext[object, object, object]
+    ) -> EvaluationReason:
+        text = f"{tagged('question', ctx.inputs)}\n\n{tagged('answer', ctx.output)}"
+        actual = await call(
+            self.decide,
+            Question(instructions=ANSWERABILITY, text=text),
+            name="answerability",
         )
-        actual = (await _judge(self.model, _Classified, prompt)).answerability
 
         return EvaluationReason(
             value=actual == self.expected,
@@ -181,7 +186,7 @@ class AnswerabilityJudge(Evaluator[Any, Any, Any]):
 
 
 @dataclass(repr=False, kw_only=True)
-class Judged(Evaluator[Any, Any, Any]):
+class Judged(Scored):
     """Scores the probability of yes that a judge gives to a question about the inputs and the output.
 
     A decision model answers with a calibrated probability, so the score is graded rather than pass or fail.
@@ -191,7 +196,6 @@ class Judged(Evaluator[Any, Any, Any]):
         question: The yes/no question, such as "Is the answer grounded in the question?".
         judge: Answers the question, such as `exar.pydantic_ai.judge` of a model.
         threshold: Probability from which the output passes.
-        evaluation_name: Name of the score in reports, the class name by default.
 
     Examples:
         >>> import asyncio
@@ -208,13 +212,10 @@ class Judged(Evaluator[Any, Any, Any]):
     question: str
     judge: Judge
     threshold: float = 0.5
-    evaluation_name: str | None = field(default=None)
 
-    def get_default_evaluation_name(self) -> str:
-        return self.evaluation_name or self.get_serialization_name()
-
+    @override
     async def evaluate(
-        self, ctx: EvaluatorContext[Any, Any, Any]
+        self, ctx: EvaluatorContext[object, object, object]
     ) -> dict[str, EvaluationReason]:
         text = f"{tagged('inputs', ctx.inputs)}\n{tagged('output', ctx.output)}"
         probability = await call(

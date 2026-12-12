@@ -1,22 +1,32 @@
-import asyncio
-from collections.abc import Awaitable, Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import anyio
 import pydantic_graph.graph_builder
 import pytest
 from cbrkit.model.graph import BpmnGraph, from_bpmn, parse_bpmn
 from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict
+from simpleeval import InvalidExpression
 
 from exar import otel
-from exar.agents import FunctionAgent, RunConfig, run_async
-from exar.bpmn import BpmnProcess, validate
+from exar.agents import run
+from exar.bpmn import (
+    FLOWS,
+    NODE,
+    BpmnProcess,
+    called_agents,
+    parse_process,
+    validate,
+)
+from exar.bpmn._conditions import condition
+from exar.errors import AgentError, ProcessError
 from exar.experience import Trajectory
 from exar.otel import provider
 from exar.policy import allow_all
-from exar.typing import Agent
+from exar.typing import Agent, RunConfig
 
 DATA = Path(__file__).parent / "data"
 
@@ -33,46 +43,20 @@ class State(BaseModel):
     web: int = 0
     papers: int = 0
     summary: int = 0
-    wants_mail: bool = False
-    wants_chat: bool = False
-    mail: bool = False
-    chat: bool = False
-    log: bool = False
     done: bool = False
     revisions: int = 0
     needs_revision: bool = False
-    slow: bool = False
-    error: str | None = None
-    recovered: bool = False
-    order: int = 0
-    confirmed: bool = False
-    ok: bool = False
 
 
-type Handler = Callable[[State], Awaitable[object]]
+type Handler = Agent[State, object]
 
 
-@dataclass(slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class FakeContext:
-    """Records the invoked agents and answers sent messages with the given replies."""
+    """Records the invoked agents."""
 
     agents: Mapping[str, Handler] = field(default_factory=dict)
-    replies: Mapping[str, object] = field(default_factory=dict[str, object])
-    sent: list[tuple[str | None, object]] = field(
-        default_factory=list[tuple[str | None, object]]
-    )
     calls: list[str] = field(default_factory=list)
-    inbox: asyncio.Queue[tuple[str, object]] = field(default_factory=asyncio.Queue)
-
-    async def send(self, to: str | None, content: object, /) -> None:
-        self.sent.append((to, content))
-
-        if to is not None and to in self.replies:
-            self.inbox.put_nowait((to, self.replies[to]))
-
-    async def receive(self, /, *, timeout: float | None = None) -> tuple[str, object]:
-        async with asyncio.timeout(timeout):
-            return await self.inbox.get()
 
     def agent(self, name: str) -> Agent[State, object]:
         async def invoke(state: State, /) -> object:
@@ -85,37 +69,35 @@ class FakeContext:
 
 def returns(value: object, delay: float = 0) -> Handler:
     async def handler(state: State) -> object:
-        await asyncio.sleep(delay)
+        await anyio.sleep(delay)
 
         return value
 
     return handler
 
 
-async def fails(state: State) -> object:
-    raise RuntimeError("model unavailable")
+async def done(state: State) -> object:
+    return {"done": True}
 
 
 def load(name: str) -> BpmnGraph:
     return from_bpmn(parse_bpmn((DATA / f"{name}.bpmn").read_bytes()))
 
 
-async def run(
+async def run_graph(
     name: str,
     ctx: FakeContext,
     state: State | None = None,
     *,
     functions: Mapping[str, Callable[..., object]] | None = None,
     outputs: Mapping[str, str] | None = None,
-    error_field: str | None = None,
 ) -> State:
     graph = load(name)
-    process = BpmnProcess[State](
+    process = BpmnProcess(
         graph=graph,
+        state=State,
         agents={agent: ctx.agent(agent) for agent in ctx.agents},
         functions=functions or {},
-        channel=ctx,
-        error_field=error_field,
         outputs=outputs or {},
     )
 
@@ -134,7 +116,7 @@ async def test_exclusive(score: float, calls: list[str], verdict: str | None) ->
             "rejecter": returns("no"),
         }
     )
-    state = await run(
+    state = await run_graph(
         "exclusive", ctx, State(task="Review the paper"), outputs={"reject": "verdict"}
     )
 
@@ -154,34 +136,10 @@ async def test_parallel() -> None:
             "combine": combine,
         }
     )
-    state = await run("parallel", ctx, outputs={"combine": "summary"})
+    state = await run_graph("parallel", ctx, outputs={"combine": "summary"})
 
     assert state.summary == 3
     assert ctx.calls.count("combine") == 1
-
-
-@pytest.mark.parametrize(
-    ("content", "called"),
-    [
-        (State(wants_mail=True, wants_chat=True), {"mail", "chat"}),
-        (State(wants_chat=True), {"chat"}),
-        (State(), {"log"}),
-    ],
-)
-async def test_inclusive(content: State, called: set[str]) -> None:
-    ctx = FakeContext(
-        agents={
-            "mail": returns({"mail": True}, delay=0.02),
-            "chat": returns({"chat": True}),
-            "log": returns({"log": True}),
-            "done": returns({"done": True}),
-        }
-    )
-    state = await run("inclusive", ctx, content)
-
-    assert set(ctx.calls[:-1]) == called
-    assert ctx.calls[-1] == "done"
-    assert all(getattr(state, name) for name in called)
 
 
 async def test_loop() -> None:
@@ -191,58 +149,42 @@ async def test_loop() -> None:
         return {"revisions": revisions, "needs_revision": revisions < 3}
 
     ctx = FakeContext(agents={"drafter": draft})
-    state = await run("loop", ctx)
+    state = await run_graph("loop", ctx)
 
     assert state.revisions == 3
 
 
-async def test_boundary_events() -> None:
-    ctx = FakeContext(
-        agents={
-            "slow": returns({"slow": True}, delay=1),
-            "risky": fails,
-            "recover": returns({"recovered": True}),
-        }
+async def test_exclusive_without_applicable_flow() -> None:
+    graph = inline("""
+        <startEvent id="s"/><exclusiveGateway id="g"/><endEvent id="e1"/><endEvent id="e2"/>
+        <sequenceFlow id="f1" sourceRef="s" targetRef="g"/>
+        <sequenceFlow id="f2" sourceRef="g" targetRef="e1">
+          <conditionExpression>score &gt; 1</conditionExpression>
+        </sequenceFlow>
+        <sequenceFlow id="f3" sourceRef="g" targetRef="e2">
+          <conditionExpression>score &gt; 2</conditionExpression>
+        </sequenceFlow>
+    """)
+
+    with pytest.raises(ValueError, match="No outgoing sequence flow of 'g' applies"):
+        await BpmnProcess(graph=graph, state=State)(State())
+
+    with pytest.raises(ValueError, match="no valid XML"):
+        parse_process("<definitions")
+
+
+def test_validate() -> None:
+    assert validate(load("exclusive"), ["scorer", "publisher", "rejecter"], {}) == []
+    assert called_agents(load("messages")) == {"confirm"}
+    assert any(
+        "Unsupported element" in problem
+        for problem in validate(load("messages"), ["confirm"], {})
     )
-    state = await run("boundary", ctx, error_field="error")
-
-    assert not state.slow
-    assert state.error == "model unavailable"
-    assert state.recovered
-
-
-@pytest.mark.parametrize(
-    ("replies", "confirmed"), [({"Customer": {"ok": True}}, True), ({}, False)]
-)
-async def test_messages(replies: dict[str, object], confirmed: bool) -> None:
-    ctx = FakeContext(agents={"confirm": returns({"confirmed": True})}, replies=replies)
-    state = await run("messages", ctx, State(order=7))
-
-    assert ctx.sent == [("Customer", State(order=7))]
-    assert state.confirmed == state.ok == confirmed
-
-
-async def test_validate() -> None:
-    graph = load("inclusive")
-
-    assert validate(load("messages"), ["confirm"], {}) == []
-    assert validate(graph, ["mail", "chat", "log"], {}) == [
-        "Task 'done' calls the unknown agent 'done'"
-    ]
-    assert validate(graph, None, {"wants_chat": print}) == []
-
-    with pytest.raises(ValueError, match="calls the unknown agent"):
-        BpmnProcess(graph=graph)
-
-    assert validate(load("boundary"), None, {}, outputs={"end": "x"}) == [
-        "Outputs name 'end', which is no task or catch event",
-        "Error boundary event 'failed' needs an error_field",
-    ]
 
 
 @pytest.mark.parametrize(
     ("outputs", "problem"),
-    [({}, "outputs` names no field"), ({"combine": "total"}, "no fields total")],
+    [({}, "outputs` names no field"), ({"combine": "total"}, "state lacks")],
 )
 async def test_outputs(outputs: dict[str, str], problem: str) -> None:
     ctx = FakeContext(
@@ -250,7 +192,7 @@ async def test_outputs(outputs: dict[str, str], problem: str) -> None:
     )
 
     with pytest.raises(ValueError, match=problem):
-        await run("parallel", ctx, outputs=outputs)
+        await run_graph("parallel", ctx, outputs=outputs)
 
 
 def flow(key: str, source: str, target: str, condition: str = "") -> str:
@@ -277,7 +219,7 @@ def flow(key: str, source: str, target: str, condition: str = "") -> str:
             + flow("f1", "s", "t")
             + flow("f2", "t", "e")
             + flow("f3", "u", "e"),
-            "Unreachable elements: 'u'",
+            "Invalid incoming sequence flows of 'u'",
         ),
         (
             '<startEvent id="s"/><parallelGateway id="j"/><task id="t" name="done"/>'
@@ -297,8 +239,14 @@ def flow(key: str, source: str, target: str, condition: str = "") -> str:
             "The process reaches no end event",
         ),
         (
+            '<startEvent id="s"/><subProcess id="sub"><task id="t" name="done"/></subProcess><endEvent id="e"/>'
+            + flow("f1", "s", "sub")
+            + flow("f2", "sub", "e"),
+            "The subprocess 'sub' must have exactly one start event",
+        ),
+        (
             '<task id="t" name="done"/><endEvent id="e"/>' + flow("f1", "t", "e"),
-            "The process has no start event",
+            "The process must have exactly one top-level start event",
         ),
     ],
     ids=[
@@ -306,6 +254,7 @@ def flow(key: str, source: str, target: str, condition: str = "") -> str:
         "unreachable",
         "join without fork",
         "no end",
+        "subprocess without start",
         "no start",
     ],
 )
@@ -315,48 +264,262 @@ async def test_degenerate(elements: str, problem: str) -> None:
             f'<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="p">{elements}</process></definitions>'
         )
     )
-    agents = {"done": FunctionAgent(func=lambda state: {"done": True})}
+    agents = {"done": done}
 
-    [reported] = validate(graph, agents, {})
+    assert any(problem in reported for reported in validate(graph, agents, {}))
 
-    assert problem in reported
-
-    with pytest.raises(ValueError, match="Invalid process"):
-        BpmnProcess[State](graph=graph, agents=agents)
+    with pytest.raises(ProcessError, match="Invalid process"):
+        BpmnProcess(graph=graph, state=State, agents=agents)
 
 
-GATE = from_bpmn(
-    parse_bpmn("""
-    <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL">
-      <process id="gate">
-        <startEvent id="start"/>
-        <exclusiveGateway id="check" default="skip"/>
-        <task id="publish" name="publisher"/>
-        <endEvent id="end"/>
-        <sequenceFlow id="f1" sourceRef="start" targetRef="check"/>
-        <sequenceFlow id="long" sourceRef="check" targetRef="publish">
-          <conditionExpression>words(task) &gt; 2</conditionExpression>
-        </sequenceFlow>
-        <sequenceFlow id="skip" sourceRef="check" targetRef="end"/>
-        <sequenceFlow id="f2" sourceRef="publish" targetRef="end"/>
-      </process>
-    </definitions>
-""")
+def process_of(elements: str, condition: str = "", language: str = "") -> BpmnGraph:
+    """A process that runs `elements` between its start and end, over a flow with a condition."""
+    attribute = f' language="{language}"' if language else ""
+    expression = (
+        f"<conditionExpression{attribute}>{condition}</conditionExpression>"
+        if condition
+        else ""
+    )
+
+    return from_bpmn(
+        parse_bpmn(
+            f"""<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="p">
+            <startEvent id="s"/>{elements}<endEvent id="e"/>
+            <sequenceFlow id="f1" sourceRef="s" targetRef="t">{expression}</sequenceFlow>
+            <sequenceFlow id="f2" sourceRef="t" targetRef="e"/></process></definitions>"""
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    ("elements", "condition", "language", "problem"),
+    [
+        (
+            '<task id="t" name="done"><multiInstanceLoopCharacteristics/></task>',
+            "",
+            "",
+            "Unsupported activity characteristics of 't'",
+        ),
+        (
+            '<task id="t" name="done"><standardLoopCharacteristics/></task>',
+            "",
+            "",
+            "Unsupported activity characteristics of 't'",
+        ),
+        (
+            '<intermediateCatchEvent id="t"><messageEventDefinition/><timerEventDefinition><timeDuration>PT1S</timeDuration></timerEventDefinition></intermediateCatchEvent>',
+            "",
+            "",
+            "Unsupported event definition of 't'",
+        ),
+        (
+            '<intermediateCatchEvent id="t"><timerEventDefinition/></intermediateCatchEvent>',
+            "",
+            "",
+            "Timer 't' needs an ISO 8601 timeDuration",
+        ),
+        (
+            '<adHocSubProcess id="t"/>',
+            "",
+            "",
+            "Unsupported element adHocSubProcess 't'",
+        ),
+        (
+            '<task id="t" name="done" isForCompensation="true"/>',
+            "",
+            "",
+            "Unsupported activity characteristics of 't'",
+        ),
+        (
+            '<subProcess id="t" triggeredByEvent="true"/>',
+            "",
+            "",
+            "Unsupported element subProcess 't'",
+        ),
+        (
+            '<callActivity id="t" name="done" calledElement="other"/>',
+            "",
+            "",
+            "Unsupported element callActivity 't'",
+        ),
+        (
+            '<task id="t" name="done"/>',
+            "score > 1",
+            "xpath",
+            "Condition of 'f1' is written in 'xpath', not Python",
+        ),
+        (
+            '<task id="t" name="done"/>',
+            "score > limit",
+            "",
+            "Condition of 'f1': Condition 'score > limit' uses the unknown name 'limit'",
+        ),
+    ],
+    ids=[
+        "multi-instance",
+        "loop",
+        "several definitions",
+        "timer without duration",
+        "ad hoc subprocess",
+        "compensation",
+        "event subprocess",
+        "call activity",
+        "language",
+        "unknown name",
+    ],
 )
+async def test_unsupported(
+    elements: str, condition: str, language: str, problem: str
+) -> None:
+    graph = process_of(elements, condition, language)
+
+    assert problem in validate(graph, ["done"], {}, state=State)
+
+    with pytest.raises(ProcessError, match="Invalid process"):
+        BpmnProcess(graph=graph, state=State, agents={"done": done})
+
+
+@pytest.mark.parametrize(
+    "element",
+    [
+        '<inclusiveGateway id="t"/>',
+        '<eventBasedGateway id="t"/>',
+        '<sendTask id="t"/>',
+        '<receiveTask id="t"/>',
+        '<scriptTask id="t"/>',
+        '<intermediateThrowEvent id="t"/>',
+    ],
+)
+def test_unsupported_execution(element: str) -> None:
+    assert any(
+        "Unsupported element" in problem
+        for problem in validate(process_of(element), None, {})
+    )
+
+
+@pytest.mark.parametrize(
+    "definition",
+    ["<messageEventDefinition/>", "<eventDefinitionRef>event</eventDefinitionRef>"],
+)
+def test_unsupported_end_event(definition: str) -> None:
+    graph = inline(f"""
+        <startEvent id="s"/><endEvent id="e">{definition}</endEvent>
+        <sequenceFlow id="f" sourceRef="s" targetRef="e"/>
+    """)
+
+    assert "Unsupported event definition of 'e'" in validate(graph, None, {})
+
+
+def inline(body: str) -> BpmnGraph:
+    return from_bpmn(
+        parse_bpmn(
+            f'<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="p">{body}</process></definitions>'
+        )
+    )
+
+
+GATE = inline("""
+    <startEvent id="start"/><exclusiveGateway id="check" default="skip"/>
+    <task id="publish" name="publisher"/><endEvent id="end"/>
+    <sequenceFlow id="f1" sourceRef="start" targetRef="check"/>
+    <sequenceFlow id="long" sourceRef="check" targetRef="publish">
+      <conditionExpression>words(task) &gt; 2</conditionExpression>
+    </sequenceFlow>
+    <sequenceFlow id="skip" sourceRef="check" targetRef="end"/>
+    <sequenceFlow id="f2" sourceRef="publish" targetRef="end"/>
+""")
 
 
 @pytest.mark.parametrize(
     ("task", "published"), [("a long task", True), ("short", False)]
 )
 async def test_functions(task: str, published: bool) -> None:
-    process = BpmnProcess[State](
+    process = BpmnProcess(
         graph=GATE,
-        agents={"publisher": FunctionAgent(func=lambda state: {"published": True})},
+        state=State,
+        agents={"publisher": returns({"published": True})},
         functions={"words": lambda text: len(text.split())},
     )
 
     assert "state check <<choice>>" in process.render()
     assert (await process(State(task=task))).published == published
+
+
+async def test_terminate_end_event_cancels_other_branches() -> None:
+    graph = inline("""
+        <startEvent id="s"/><parallelGateway id="fork"/><task id="slow" name="slow"/>
+        <endEvent id="stop"><terminateEventDefinition/></endEvent><endEvent id="e"/>
+        <sequenceFlow id="f1" sourceRef="s" targetRef="fork"/>
+        <sequenceFlow id="f2" sourceRef="fork" targetRef="slow"/>
+        <sequenceFlow id="f3" sourceRef="fork" targetRef="stop"/>
+        <sequenceFlow id="f4" sourceRef="slow" targetRef="e"/>
+    """)
+    process = BpmnProcess(
+        graph=graph, state=State, agents={"slow": returns({"web": 1}, delay=0.05)}
+    )
+
+    assert (await process(State())).web == 0
+
+
+async def test_error_end_event_ends_the_run_with_its_error() -> None:
+    graph = inline("""
+        <startEvent id="s"/><task id="t" name="done"/>
+        <endEvent id="e"><errorEventDefinition errorRef="refused"/></endEvent>
+        <sequenceFlow id="f1" sourceRef="s" targetRef="t"/>
+        <sequenceFlow id="f2" sourceRef="t" targetRef="e"/>
+    """)
+    process = BpmnProcess(graph=graph, state=State, agents={"done": done})
+
+    with pytest.raises(AgentError, match="refused"):
+        await process(State())
+
+
+async def test_timer_waits_for_its_duration(monkeypatch: pytest.MonkeyPatch) -> None:
+    slept: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    monkeypatch.setattr(anyio, "sleep", sleep)
+    graph = inline("""
+        <startEvent id="s"/>
+        <intermediateCatchEvent id="wait">
+          <timerEventDefinition><timeDuration>PT1M30S</timeDuration></timerEventDefinition>
+        </intermediateCatchEvent>
+        <task id="t" name="done"/><endEvent id="e"/>
+        <sequenceFlow id="f1" sourceRef="s" targetRef="wait"/>
+        <sequenceFlow id="f2" sourceRef="wait" targetRef="t"/>
+        <sequenceFlow id="f3" sourceRef="t" targetRef="e"/>
+    """)
+    process = BpmnProcess(graph=graph, state=State, agents={"done": done})
+
+    assert (await process(State())).done
+    assert slept == [90]
+
+
+async def test_subprocess_runs_over_the_same_state() -> None:
+    graph = inline("""
+        <startEvent id="s"/>
+        <subProcess id="sub">
+          <startEvent id="ss"/><task id="a" name="a"/><endEvent id="se"/>
+          <sequenceFlow id="i1" sourceRef="ss" targetRef="a"/>
+          <sequenceFlow id="i2" sourceRef="a" targetRef="se"/>
+        </subProcess>
+        <task id="b" name="b"/><endEvent id="e"/>
+        <sequenceFlow id="f1" sourceRef="s" targetRef="sub"/>
+        <sequenceFlow id="f2" sourceRef="sub" targetRef="b"/>
+        <sequenceFlow id="f3" sourceRef="b" targetRef="e"/>
+    """)
+
+    async def after(state: State) -> object:
+        return {"papers": state.web + 1}
+
+    process = BpmnProcess(
+        graph=graph, state=State, agents={"a": returns({"web": 1}), "b": after}
+    )
+    state = await process(State())
+
+    assert (state.web, state.papers) == (1, 2)
 
 
 @contextmanager
@@ -369,21 +532,25 @@ def logfire_span(name: str, **attributes: object) -> Generator[trace.Span]:
 async def test_traced_and_typed(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pydantic_graph.graph_builder, "logfire_span", logfire_span)
 
-    def combine(state: State) -> int:
+    async def combine(state: State) -> int:
         return state.web + state.papers
 
-    process = BpmnProcess[State](
+    process = BpmnProcess(
         graph=load("parallel"),
+        state=State,
         agents={
-            "web": FunctionAgent(func=lambda state: {"web": 1}),
-            "papers": FunctionAgent(func=lambda state: {"papers": 2}),
-            "combine": FunctionAgent(func=combine),
+            "web": returns({"web": 1}),
+            "papers": returns({"papers": 2}),
+            "combine": combine,
         },
         outputs={"combine": "summary"},
     )
-    trace = await run_async(process, State(), RunConfig(policy=allow_all))
+    trace = await run(process, State(), RunConfig(policy=allow_all))
 
     assert trace.output.summary == 3
+    assert {
+        str(span.attributes[NODE]) for span in trace.walk() if NODE in span.attributes
+    } == {"web", "papers", "combine"}
     assert otel.operation(trace.root) == "invoke_workflow"
     assert sorted(otel.agents(trace.root)) == [
         "BpmnProcess",
@@ -402,7 +569,7 @@ async def test_traced_and_typed(monkeypatch: pytest.MonkeyPatch) -> None:
     ]
 
     with pytest.raises(ValueError, match="unknown fields of the state: unknown"):
-        await run(
+        await run_graph(
             "parallel",
             FakeContext(
                 agents={
@@ -412,3 +579,34 @@ async def test_traced_and_typed(monkeypatch: pytest.MonkeyPatch) -> None:
                 }
             ),
         )
+
+
+async def test_decisions_recorded() -> None:
+    process = BpmnProcess(
+        graph=GATE,
+        state=State,
+        agents={"publisher": returns({"published": True})},
+        functions={"words": lambda text: len(text.split())},
+    )
+
+    for task, flows in [("a long task", ["long"]), ("short", ["skip"])]:
+        trace = await run(process, State(task=task), RunConfig(policy=allow_all))
+
+        assert [
+            (span.attributes[NODE], span.attributes[FLOWS])
+            for span in trace.walk()
+            if FLOWS in span.attributes
+        ] == [("check", flows)]
+
+
+def test_conditions_cannot_mutate_the_state() -> None:
+    @dataclass
+    class Tagged:
+        tags: list[str]
+
+    state = Tagged(tags=[])
+
+    with pytest.raises(InvalidExpression):
+        condition("tags.append('x')", {})(state)
+
+    assert state.tags == [] and condition("tags.count('x') == 0", {})(state)

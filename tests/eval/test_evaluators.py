@@ -1,35 +1,31 @@
 from dataclasses import dataclass
 
-from pydantic_ai import ModelMessage, ModelResponse, ToolCallPart
-from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_evals import Case
 from pydantic_evals.evaluators import Evaluator, EvaluatorContext, HasMatchingSpan
 
-from exar.agents import FunctionAgent, RunConfig, run_async
+from exar.agents import run
 from exar.eval import AnswerabilityJudge, KeyFact, KeyFacts, evaluate
-from exar.eval.assessment import span_of, span_tree
+from exar.eval.assessment import span_tree
 from exar.policy import allow_all
-from exar.typing import Trace, Verdict
+from exar.typing import Decide, Question, RunConfig, Trace, Verdict
 
 
-def judge(response: dict[str, object], prompts: list[str]) -> FunctionModel:
-    """A model that answers with a fixed structured output and records its prompts."""
+def decide[T](decision: T, prompts: list[str]) -> Decide[T]:
+    """A decision that answers a fixed value and records the texts it is asked about."""
 
-    def respond(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
-        prompts.append(str(messages[-1].parts[-1]))
+    async def answer(question: Question) -> T:
+        prompts.append(question.text)
 
-        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, response)])
+        return decision
 
-    return FunctionModel(respond)
+    return answer
 
 
 async def answer(output: str, question: str = "Capital of France?") -> Trace[str, str]:
-    def solve(task: str) -> str:
+    async def solve(task: str) -> str:
         return output
 
-    return await run_async(
-        FunctionAgent(func=solve), question, RunConfig(policy=allow_all)
-    )
+    return await run(solve, question, RunConfig(policy=allow_all))
 
 
 FACTS = [KeyFact(text="Paris"), KeyFact(text="since 508", importance="nice")]
@@ -44,9 +40,9 @@ async def test_key_facts() -> None:
         {"KeyFacts_passed": True},
     )
 
-    model = judge({"facts": [2]}, prompts)
     assessment = await evaluate(
-        await answer("Capital since 508."), [KeyFacts(facts=FACTS, model=model)]
+        await answer("Capital since 508."),
+        [KeyFacts(facts=FACTS, decide=decide([2], prompts))],
     )
 
     assert (assessment.verdict.score, assessment.verdict.passed) == (0.5, False)
@@ -58,10 +54,11 @@ async def test_answerability_and_spans_with_case() -> None:
         inputs="Capital of France?",
         evaluators=(HasMatchingSpan(query={"name_equals": "invoke_agent solve"}),),
     )
-    model = judge({"answerability": "answerable"}, [])
     trace = await answer("Paris")
     assessment = await evaluate(
-        trace, [AnswerabilityJudge(expected="unanswerable", model=model)], case=case
+        trace,
+        [AnswerabilityJudge(expected="unanswerable", decide=decide("answerable", []))],
+        case=case,
     )
 
     assert assessment.assertions == {
@@ -73,7 +70,7 @@ async def test_answerability_and_spans_with_case() -> None:
         passed=False,
         reason="AnswerabilityJudge: Treated as answerable, expected unanswerable",
     )
-    assert span_of(span_tree(trace).roots[0]).attributes == trace.root.attributes
+    assert span_tree(trace).roots[0].attributes == trace.root.attributes
 
 
 async def test_score_only_verdict_passes_at_the_threshold() -> None:

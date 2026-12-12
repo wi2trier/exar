@@ -1,13 +1,16 @@
 """Conditions of sequence flows, evaluated by simpleeval over the fields of the state."""
 
+import ast
 import dataclasses
 from collections.abc import Callable, Collection, Iterator, Mapping
+from types import MappingProxyType
 from typing import override
 
 from pydantic import BaseModel
 from simpleeval import (
     BASIC_ALLOWED_ATTRS,
     DEFAULT_FUNCTIONS,
+    DEFAULT_NAMES,
     InvalidExpression,
     SimpleEval,
 )
@@ -26,15 +29,30 @@ def fields(kind: type, /) -> tuple[str, ...] | None:
     return None
 
 
+_IMMUTABLE: Mapping[type, type] = MappingProxyType[type, type](
+    {
+        list: tuple,
+        set: frozenset,
+        dict: MappingProxyType,
+    }
+)
+"""The immutable counterparts of the mutable builtins, whose attributes a condition may use of them, so it cannot change the state."""
+
+
 class _Attributes(Mapping[type | None, Collection[str]]):
-    """The `allowed_attrs` of simpleeval: its basic attributes and the fields of models and dataclasses."""
+    """The `allowed_attrs` of simpleeval: its basic attributes without those that mutate, and the fields of models and dataclasses."""
 
     @override
     def __getitem__(self, kind: type | None, /) -> Collection[str]:
         if kind is not None and (names := fields(kind)) is not None:
             return names
 
-        return BASIC_ALLOWED_ATTRS[kind]
+        names = BASIC_ALLOWED_ATTRS[kind]
+
+        if (twin := _IMMUTABLE.get(kind) if kind is not None else None) is not None:
+            return [name for name in names if hasattr(twin, name)]
+
+        return names
 
     @override
     def __iter__(self) -> Iterator[type | None]:
@@ -49,7 +67,10 @@ _ATTRIBUTES = _Attributes()
 
 
 def condition(
-    text: str, functions: Mapping[str, Callable[..., object]], /
+    text: str,
+    functions: Mapping[str, Callable[..., object]],
+    names: Collection[str] | None = None,
+    /,
 ) -> Callable[[object], bool]:
     """Parses a condition into a predicate over a state, a pydantic model or dataclass.
 
@@ -57,12 +78,17 @@ def condition(
     its default functions and `functions`, and access to the basic attributes of builtins
     and the fields of nested models and dataclasses.
 
+    Args:
+        text: The condition.
+        functions: The functions besides the default ones of simpleeval.
+        names: The fields of the state that the names of the condition are checked against, None to skip the check.
+
     Raises:
-        ValueError: If the text is no expression or a function is forbidden.
+        ValueError: If the text is no expression, a function is forbidden, or a name is no field or function.
 
     Examples:
         >>> from dataclasses import dataclass
-        >>> @dataclass(frozen=True)
+        >>> @dataclass(slots=True, frozen=True, kw_only=True)
         ... class Review:
         ...     score: float
         ...     status: str
@@ -72,6 +98,9 @@ def condition(
         >>> condition("score >=", {})
         Traceback (most recent call last):
         ValueError: Invalid condition 'score >='
+        >>> condition("score > limit", {}, ["score"])
+        Traceback (most recent call last):
+        ValueError: Condition 'score > limit' uses the unknown name 'limit'
     """
     functions = {**DEFAULT_FUNCTIONS, **functions}
 
@@ -80,6 +109,16 @@ def condition(
         _ = SimpleEval(functions=functions)
     except (SyntaxError, InvalidExpression) as error:
         raise ValueError(f"Invalid condition {text!r}") from error
+
+    if names is not None:
+        used = [node for node in ast.walk(tree) if isinstance(node, ast.Name)]
+        loaded = {node.id for node in used if isinstance(node.ctx, ast.Load)}
+        bound = {node.id for node in used if isinstance(node.ctx, ast.Store)}
+
+        if unknown := sorted(loaded - bound - {*names, *functions, *DEFAULT_NAMES}):
+            raise ValueError(
+                f"Condition {text!r} uses the unknown name {', '.join(map(repr, unknown))}"
+            )
 
     def holds(state: object) -> bool:
         names = {name: getattr(state, name) for name in fields(type(state)) or ()}

@@ -12,12 +12,15 @@ Examples:
     >>> import asyncio
     >>> from pydantic_evals import Case, Dataset
     >>> from pydantic_evals.evaluators import EqualsExpected
-    >>> from exar.agents import FunctionAgent, RunConfig, run_async
+    >>> from exar.agents import run
+    >>> from exar.typing import RunConfig
     >>> from exar.policy import allow_all
-    >>> async def run(task: int) -> Trace[int, int]:
-    ...     return await run_async(FunctionAgent(func=lambda x: x % 3), task, RunConfig(policy=allow_all))
+    >>> async def mod3(x: int) -> int:
+    ...     return x % 3
+    >>> async def solve(task: int) -> Trace[int, int]:
+    ...     return await run(mod3, task, RunConfig(policy=allow_all))
     >>> dataset = Dataset[int, int, None](name="mod3", cases=[Case(inputs=x, expected_output=0) for x in range(4)], evaluators=[EqualsExpected()])
-    >>> curve = asyncio.run(evaluate_sequence(dataset, run))
+    >>> curve = asyncio.run(evaluate_sequence(dataset, solve))
     >>> curve.pass_rates
     [1.0, 0.5, 0.3333333333333333, 0.5]
 """
@@ -30,8 +33,8 @@ from decimal import Decimal
 from pydantic_evals import Dataset
 
 from ..otel import usage
-from ..typing import Trace
-from .assessment import Assessment, _assess
+from ..typing import Assessment, Trace
+from .assessment import assess
 
 __all__ = ["LearningCurve", "evaluate_sequence"]
 
@@ -42,7 +45,7 @@ def _running_mean(values: Iterable[float]) -> list[float]:
     ]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LearningCurve[I, O]:
     """The assessed runs of a sequence of test cases with the cumulative measures after each one.
 
@@ -87,7 +90,7 @@ async def evaluate_sequence[I, O, M](
         dataset: The test cases in order, assessed by the evaluators of the dataset and their own with their gold data,
             see `exar.eval.evaluate`.
         run: Solves the inputs of a test case with what the application learned so far,
-            such as with `exar.agents.run_async`.
+            such as with `exar.agents.run`.
         done: Assessed runs of the leading test cases from an earlier, interrupted evaluation,
             which are kept instead of solving these test cases again.
         threshold: The least mean score that passes when no evaluator asserts, see `evaluate`.
@@ -107,6 +110,6 @@ async def evaluate_sequence[I, O, M](
             )
 
     for case in remaining:
-        assessments.append(await _assess(case, run, dataset.evaluators, threshold))
+        assessments.append(await assess(case, run, dataset.evaluators, threshold))
 
     return LearningCurve(assessments=assessments)

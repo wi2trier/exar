@@ -1,29 +1,33 @@
 """Processes of past runs as executable plans, and the agent that reuses them."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
-from typing import Any
+from copy import replace
+from dataclasses import dataclass
+from typing import Any, override
 
-from .._lazy import extra_hint
-from ..agents import call
-from ..typing import Adaptation, Agent, Experience, Trace
-from ..workflows import Workflow
+from .._lazy import EXTRAS
+from ..agents import Workflow, call
+from ..typing import Adaptation, Agent, Assessment, Experience, Failed, Trace
 
-with extra_hint("The processes of exar.experience", "bpmn"):
-    from cbrkit.model.graph import (
-        BpmnGraph,
-        bpmn_document,
-        from_bpmn,
-        parse_bpmn,
-        render_bpmn,
+with EXTRAS.hint("The processes of exar.experience", "bpmn"):
+    from cbrkit.model.graph import BpmnGraph, bpmn_document, render_bpmn
+    from cbrkit.retrieve import Retriever, Transpose
+    from cbrkit.sim import Aggregator, AttributeValue
+    from cbrkit.sim.graphs.bpmn import measure
+    from cbrkit.typing import Case, CbrFunc, Float, SimFunc
+
+    from ..bpmn import (
+        BpmnProcess,
+        called_agents,
+        parse_process,
+        recorded,
+        substitute_agents,
     )
 
-    from ..bpmn import PROCESS, BpmnProcess, called_agents, substitute_agents
-
-__all__ = ["Process", "ProcessReuse"]
+__all__ = ["Described", "Process", "ProcessReuse", "by_process"]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Process:
     """A BPMN process of a run, an executable plan for `exar.bpmn.BpmnProcess`.
 
@@ -32,19 +36,20 @@ class Process:
     """
 
     bpmn: str
-    graph: BpmnGraph = field(init=False, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "graph", from_bpmn(parse_bpmn(self.bpmn)))
+    @property
+    def graph(self) -> BpmnGraph:
+        """The process as a graph, parsed once for the same BPMN.
+
+        Raises:
+            ValueError: If the BPMN is no XML.
+        """
+        return parse_process(self.bpmn)
 
     @classmethod
     def of(cls, trace: Trace[Any, Any], /) -> Process | None:
         """The first process a run ran, which `exar.bpmn.BpmnProcess` records under `exar.bpmn.PROCESS`, None without one."""
-        for span in trace.walk():
-            if isinstance(bpmn := span.attributes.get(PROCESS), str):
-                return cls(bpmn=bpmn)
-
-        return None
+        return None if (bpmn := recorded(trace)) is None else cls(bpmn=bpmn)
 
     @property
     def references(self) -> frozenset[str]:
@@ -58,13 +63,94 @@ class Process:
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Described[I]:
+    """What a retrieval by process compares of a run, its task and its process.
+
+    Args:
+        task: The task.
+        process: The process of the run, None for a run that recorded none.
+    """
+
+    task: I
+    process: BpmnGraph | None = None
+
+
+def by_process[I, O](
+    task: SimFunc[I, Float],
+    process: BpmnGraph,
+    /,
+    *,
+    graph: SimFunc[BpmnGraph, Float] | None = None,
+    weight: float = 0.5,
+    limit: int | None = None,
+) -> CbrFunc[Any, Case[I, Assessment[I, O | Failed]], Float]:
+    """A retriever of the runs whose tasks and processes both fit, for `exar.experience.StorageExperience.of`.
+
+    It scores a run by the weighted mean of the similarity of its task to the new task
+    and the similarity of the process it recorded (`Process.of`) to the process that is wanted.
+    Runs that recorded no process score 0 for their process.
+    Every run that it scores has its process parsed (cached by its BPMN) and compared, a malformed one counting as none,
+    so for large experience chain it behind a cheaper retriever or give it a `limit` of a retriever of tasks first.
+
+    Args:
+        task: Similarity of the task of a run to the new task, such as `cbrkit.sim.strings.Levenshtein()`.
+        process: The process that is wanted, such as the template of a `ProcessReuse`.
+        graph: Similarity of the process of a run to the wanted one, `cbrkit.sim.graphs.bpmn.measure()` if None.
+        weight: Share of the similarity of the processes, between 0 for the tasks only and 1 for the processes only.
+        limit: Most retrieved runs, all if None.
+
+    Raises:
+        ValueError: If the weight is not between 0 and 1.
+
+    Examples:
+        >>> import asyncio
+        >>> from cbrkit.indexable import InMemory
+        >>> from cbrkit.sim.strings import WordCoverage
+        >>> from exar.bpmn import parse_process
+        >>> from exar.experience import StorageExperience
+        >>> template = parse_process('<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="p"><startEvent id="s"/><task id="t" name="write"/><sequenceFlow id="f" sourceRef="s" targetRef="t"/></process></definitions>')
+        >>> experience = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage(), retriever=by_process(WordCoverage(), template))
+        >>> asyncio.run(experience.retrieve("write a poem"))
+        []
+    """
+    if not 0 <= weight <= 1:
+        raise ValueError(f"weight must be between 0 and 1, got {weight}")
+
+    def describe(case: Case[I, Assessment[I, O | Failed]]) -> Described[I]:
+        if case.solution is None:
+            return Described(task=case.problem, process=process)
+
+        found = Process.of(case.solution.trace)
+
+        try:
+            graph = None if found is None else found.graph
+        except ValueError:
+            # A malformed stored process is None like a run without one, which `default` scores 0.
+            graph = None
+
+        return Described(task=case.problem, process=graph)
+
+    return Transpose(
+        retriever=Retriever(
+            measure=AttributeValue(
+                attributes={"task": task, "process": graph or measure()},
+                aggregator=Aggregator(weights={"task": 1 - weight, "process": weight}),
+                default=0.0,
+            ),
+            limit=limit,
+        ),
+        conversion=describe,
+    )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ProcessReuse[S](Workflow[S, S]):
     """An agent that runs the process of the most similar passed run, adapted to the task, over a state `S`.
 
     The processes of the retrieved runs that passed are adapted in order of their similarity,
     and the first one that `exar.bpmn.BpmnProcess` accepts runs in place of the graph of the template `process`,
-    so with its agents, functions, channel, error field, and outputs.
+    so with its agents, functions, and outputs.
     Without one, the fallback runs, such as a hand-written process or an agent that generates and runs one,
     or else the template itself.
     As the reuse agent of a `CbrCycle` over the same experience, every run is assessed and retained with its process.
@@ -96,11 +182,12 @@ class ProcessReuse[S](Workflow[S, S]):
 
             try:
                 return replace(self.process, graph=process.graph)
-            except ValueError, SyntaxError:
+            except ValueError:
                 # The process is malformed or invalid for the agents.
                 continue
 
         return self.process if self.fallback is None else self.fallback
 
+    @override
     async def __call__(self, task: S, /) -> S:
         return await call(await self.select(task), task)

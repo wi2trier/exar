@@ -2,28 +2,40 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, override
 
 from cbrkit.model.graph import BpmnGraph, bpmn_document, render_bpmn
 from opentelemetry import trace
 from pydantic_graph import Graph
 
-from ..typing import Agent, Channel
-from ..workflows import Workflow
+from ..agents import Workflow
+from ..otel import Node, first_text
+from ..schema import Derived, derive
+from ..typing import Agent, Trace
 from ._graph import Deps, State
-from ._validate import checked
+from ._validate import check
 
-__all__ = ["PROCESS", "BpmnProcess"]
+__all__ = ["PROCESS", "PROCESS_ID", "BpmnProcess", "recorded"]
 
 PROCESS = "exar.bpmn.process"
 """Span attribute of the process of a run as BPMN XML, on the span of the invocation of a `BpmnProcess`."""
+PROCESS_ID = "exar.bpmn.process_id"
+"""Span attribute of the id of the process of a run, next to `PROCESS`, for runs of documents with several processes."""
+
+
+def recorded(run: Trace[object, object] | Node, /) -> str | None:
+    """Return the BPMN XML of the first process recorded by a run."""
+    root = run.root if isinstance(run, Trace) else run
+    found = first_text(root, PROCESS)
+
+    return None if found is None else found[1]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class BpmnProcess[S](Workflow[S, S]):
     """An agent that runs a BPMN process over a typed state, see the module for the supported elements.
 
-    The task is the initial state, a frozen pydantic model or dataclass `S`, and the output the final state.
+    The task is the initial state, a frozen pydantic model or dataclass `state`, and the output the final state.
     Every task invokes the agent named by its `agent` attribute or else its name with the current state,
     through `exar.agents.call`, and its result updates the state by one rule:
     an `S` replaces the state, a mapping updates the fields it names,
@@ -34,102 +46,98 @@ class BpmnProcess[S](Workflow[S, S]):
 
     Conditions of sequence flows are expressions of simpleeval over the state as it left the source of the flow,
     with the fields of the state as names, the default functions of simpleeval and `functions`,
-    and attribute access to the fields of nested models and dataclasses and to safe attributes of builtins.
+    and attribute access to the fields of nested models and dataclasses and to safe attributes of builtins,
+    in Python or without a language.
     Exclusive gateways take the first flow whose condition holds,
-    parallel gateways and activities without conditional flows take all,
-    other gateways and activities every flow whose condition holds, the default flow if none does.
+    parallel gateways take all outgoing flows.
     Joining gateways are pydantic-graph joins that wait for every token of the closest fork they follow,
     so a process has to be structured, with every join dominated by a fork that it is part of every cycle with.
 
-    Send tasks and message throw events send the state over the channel to the node's `agent`,
-    or else to the pool, agent, or name at the other end of its message flow,
-    or else to whoever runs the process.
-    Receive tasks and message catch events wait for a message of the channel and update the state with its content
-    by the same rule.
-    After an event-based gateway, the first message goes to the catch event whose peer is its sender,
-    or else to the first one, unless a timer expires first.
-    Error boundary events catch every exception of their activity and store its message in the field `error_field`,
-    which a process with error boundary events has to name.
-    Timer boundary events interrupt their activity after their `timeDuration`.
-    Embedded subprocesses run as graphs of their own over the same state.
-    A run ends once no token is left or at a terminate end event, which cancels all other tokens.
-    Loops are bounded by the limits of the run, see `exar.agents.Limits`.
+    The executable subset has one plain start event per process and subprocess,
+    plain, terminate, and error end events, ordinary agent tasks, timer intermediate catch events,
+    embedded subprocesses, and exclusive and parallel gateways.
+    Subprocesses run over the same state, timers sleep for their `timeDuration`,
+    a terminate end event ends its process or subprocess and cancels its other branches,
+    and an error end event ends the run with an `exar.errors.AgentError` of its error reference.
+    Other executable BPMN constructs are rejected.
+    Loops of the flow are bounded by the limits of the run, see `exar.typing.RunConfig`.
 
-    The process is validated and compiled into a pydantic-graph graph once, when it is created.
+    The process is validated and compiled into a pydantic-graph graph once, when it is created,
+    including the names of its conditions against the fields of the state.
     A run records the process as BPMN XML under `PROCESS` on the span of its invocation,
     so it has to be invoked through `exar.agents.call` or `exar.agents.run`,
-    and pydantic-graph instruments the graph and its nodes for Logfire.
+    and every executed task and event, and every decision of a gateway, is a span below it
+    that names the id of its node under `NODE` and the ids of the sequence flows it took under `FLOWS`.
+    pydantic-graph instruments the graph and its nodes for Logfire as well.
 
     Args:
         graph: The process, as constructed by `cbrkit.model.graph.from_bpmn`.
-            All its processes run, so other participants should be pools without a process.
+        state: The type of the state, a pydantic model or dataclass.
+        process: The id of the process of the document to run, which may be left out if it has only one.
         agents: The agents the tasks invoke by name.
         functions: The functions of conditions besides the default ones of simpleeval.
-        channel: Exchanges the messages of message events and send and receive tasks.
-        error_field: The field of the state that error boundary events store the message of an error in.
-        outputs: The fields of the state that plain results update, by the id of the task or catch event.
+        outputs: The fields of the state that plain results update, by the id of the task.
 
     Returns:
         The final state.
 
     Raises:
-        ValueError: On creation if the graph was not read from BPMN or the process has problems, such as unsupported elements, unknown agents,
-            unreachable elements, loops without an activity, a join that no fork dominates, error boundary events without
-            an `error_field`, or `outputs` of unknown tasks,
-            on a run if the state lacks the fields of `error_field` or `outputs`,
-            no outgoing flow of an activity or inclusive gateway applies, a task without `outputs` returns a plain value,
+        exar.errors.ProcessError: On creation if the graph was not read from BPMN or the process has problems, see `validate`,
+            such as unsupported elements or constructs, unknown agents, unknown names in conditions,
+            unreachable elements, loops without an activity, a join that no fork dominates,
+            or `outputs` of unknown tasks or fields,
+            on a run if no outgoing flow of an activity or gateway applies, a task without `outputs` returns a plain value,
             or an update does not fit the state.
-        RuntimeError: If no outgoing flow of an exclusive gateway applies.
-        TypeError: If the state is neither a pydantic model nor a dataclass.
-        exar.errors.AgentError: If an error end event is reached outside of a boundary event.
+        exar.errors.AgentError: On a run if an error end event is reached.
+        TypeError: On a run if the task is no `state`.
     """
 
     graph: BpmnGraph
-    agents: Mapping[str, Agent[S, Any]] = field(
-        default_factory=dict[str, Agent[S, Any]]
-    )
-    functions: Mapping[str, Callable[..., object]] = field(
-        default_factory=dict[str, Callable[..., object]]
-    )
-    channel: Channel[S] | None = None
-    error_field: str | None = None
-    outputs: Mapping[str, str] = field(default_factory=dict[str, str])
-    _flow: Graph[State[S], Deps[S], None, None] = field(
+    state: type[S]
+    process: str | None = None
+    agents: Mapping[str, Agent[S, Any]] = field(default_factory=dict)
+    functions: Mapping[str, Callable[..., object]] = field(default_factory=dict)
+    outputs: Mapping[str, str] = field(default_factory=dict)
+    _bpmn: Derived[str] = field(init=False, repr=False, compare=False)
+    _flow: Derived[Graph[State[S], Deps[S], None, None]] = field(
         init=False, repr=False, compare=False
     )
-    _bpmn: str = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "_bpmn", render_bpmn(bpmn_document(self.graph)))
-        problems, flow = checked(
-            self.graph, self.agents, self.functions, self.outputs, self.error_field
+        derive(
+            self,
+            _bpmn=render_bpmn(bpmn_document(self.graph)),
+            _flow=check(
+                self.graph,
+                self.agents,
+                self.functions,
+                self.state,
+                self.process,
+                self.outputs,
+            ),
         )
-
-        if flow is None:
-            raise ValueError("Invalid process:\n" + "\n".join(problems))
-
-        object.__setattr__(self, "_flow", flow)
 
     def render(self) -> str:
         """The graph that runs the process as a Mermaid state diagram."""
         return self._flow.render()
 
+    @override
     async def __call__(self, task: S, /) -> S:
         span = trace.get_current_span()
 
         if span.is_recording():
             span.set_attribute(PROCESS, self._bpmn)
 
-        state = State.of(task)
-        named = {*self.outputs.values()} | (
-            set() if self.error_field is None else {self.error_field}
-        )
+            if self.process is not None:
+                span.set_attribute(PROCESS_ID, self.process)
 
-        if unknown := sorted(named.difference(state.fields)):
-            raise ValueError(f"The state has no fields {', '.join(unknown)}")
+        if not isinstance(task, self.state):
+            raise TypeError(
+                f"The task is a {type(task).__name__}, not the state type {self.state.__name__}"
+            )
 
-        await self._flow.run(
-            state=state, deps=Deps[S](agents=self.agents, channel=self.channel)
-        )
+        state = State.of(task, self.state)
+
+        await self._flow.run(state=state, deps=Deps[S](agents=self.agents))
 
         return state.value

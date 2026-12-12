@@ -3,7 +3,7 @@
 `optimize` follows GEPA (Agrawal et al. 2025, arXiv 2507.19457):
 it runs each candidate instruction on every case of a pydantic-evals dataset, assessed by its evaluators and those of the case,
 picks a parent from the Pareto front of the candidates that are best on at least one task,
-shows a proposer model of pydantic-ai failed runs of the parent with the reasons of their verdicts,
+shows a proposer agent failed runs of the parent with the reasons of their verdicts,
 and scores the improved instructions it proposes as a new candidate.
 Instructions are plain strings, storing the best one is up to the caller.
 `render_examples` renders runs for a prompt, also as few-shot examples.
@@ -14,16 +14,14 @@ from collections import Counter
 from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
 
-from pydantic_ai import Agent
 from pydantic_evals import Dataset
 
-from ..helpers import bounded_gather
+from .._shared.aio import gather
+from ..agents import call
 from ..text import render_example, tagged
-from ..typing import Assessed, Trace
-from .assessment import Assessment, _assess
-from .evaluators import JudgeModel
+from ..typing import Agent, Assessment, Trace
+from .assessment import assess
 
 __all__ = ["REFLECTION", "Candidate", "optimize", "render_examples"]
 
@@ -32,17 +30,19 @@ Find the causes of the failures in the verdicts, keep what works, and generalize
 Respond with the complete improved instructions only."""
 
 
-def render_examples(assessments: Iterable[Assessed[Any, Any]], /) -> str:
+def render_examples[I, O](assessments: Iterable[Assessment[I, O]], /) -> str:
     """Renders assessed runs as examples for a prompt.
 
     Examples:
-        >>> from exar.agents import FunctionAgent, RunConfig, run
+        >>> from exar.agents import run_sync
+        >>> from exar.typing import RunConfig
         >>> from exar.policy import allow_all
-        >>> from exar.experience import Retained
-        >>> from exar.typing import Verdict
-        >>> trace = run(FunctionAgent(func=lambda task: 5), "2 + 2", RunConfig(policy=allow_all))
+        >>> from exar.typing import Assessment, Verdict
+        >>> async def solve(task: str) -> int:
+        ...     return 5
+        >>> trace = run_sync(solve, "2 + 2", RunConfig(policy=allow_all))
         >>> verdict = Verdict(score=0.0, passed=False, reason="Wrong sum")
-        >>> print(render_examples([Retained(trace=trace, verdict=verdict)]))
+        >>> print(render_examples([Assessment(trace=trace, verdict=verdict)]))
         <example>
         <task>
         2 + 2
@@ -60,7 +60,7 @@ def render_examples(assessments: Iterable[Assessed[Any, Any]], /) -> str:
     )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Candidate[I, O]:
     """Instructions with their assessed runs on the cases of the dataset.
 
@@ -85,7 +85,9 @@ class Candidate[I, O]:
         return sum(self.scores) / len(self.scores) if self.scores else 0.0
 
 
-def _select[C: Candidate[Any, Any]](candidates: Sequence[C], rng: random.Random) -> C:
+def _select[I, O](
+    candidates: Sequence[Candidate[I, O]], rng: random.Random
+) -> Candidate[I, O]:
     """Samples a candidate of the Pareto front, weighted by the number of tasks it is best on."""
     wins: Counter[int] = Counter()
 
@@ -105,7 +107,7 @@ async def optimize[I, O, M](
     prompt: str,
     dataset: Dataset[I, O, M],
     run: Callable[[str, I], Awaitable[Trace[I, O]]],
-    propose: JudgeModel,
+    propose: Agent[str, str],
     /,
     *,
     budget: int = 10,
@@ -124,7 +126,7 @@ async def optimize[I, O, M](
         dataset: The cases to score the instructions on, such as a training split,
             assessed by the evaluators of the dataset and their own.
         run: Solves the inputs of a case with instructions.
-        propose: The pydantic-ai model that proposes improved instructions.
+        propose: The agent that proposes improved instructions from a reflection on failed runs, such as one of `exar.pydantic_ai.PydanticAiAgent`.
         budget: Most proposals, each scored on every case.
         examples: Most failed runs shown per proposal.
         instructions: How to improve, followed by the parent instructions and the failed runs.
@@ -136,14 +138,13 @@ async def optimize[I, O, M](
         The scored candidates, the best first.
     """
     rng = random.Random(seed)
-    proposer = Agent(propose, output_type=str)
 
     async def score(text: str, parent: str | None) -> Candidate[I, O]:
-        assessments = await bounded_gather(
-            dataset.cases,
-            lambda case: _assess(
+        assessments = await gather(
+            lambda case: assess(
                 case, partial(run, text), dataset.evaluators, threshold
             ),
+            dataset.cases,
             limit=concurrency,
         )
 
@@ -166,7 +167,7 @@ async def optimize[I, O, M](
                 render_examples(shown),
             )
         )
-        proposal = (await proposer.run(reflection)).output
+        proposal = await call(propose, reflection, name="propose")
         candidates.append(await score(proposal.strip(), parent.prompt))
 
     return sorted(candidates, key=lambda c: c.score, reverse=True)

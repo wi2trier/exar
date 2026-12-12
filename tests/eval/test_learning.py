@@ -1,5 +1,6 @@
 import json
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -15,18 +16,18 @@ from pydantic_ai import (
     ToolCallPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
-from pydantic_ai.models.test import TestModel
 from pydantic_evals import Case, Dataset
 from pydantic_evals.evaluators import EqualsExpected, Evaluator, EvaluatorContext
 
-from exar.agents import FunctionAgent, RunConfig, run_async
+from exar.agents import run
 from exar.eval import evaluate_sequence, export, optimize
 from exar.eval.export import Format, chat_messages
-from exar.experience import Retained
 from exar.otel import handler
 from exar.policy import allow_all
 from exar.pydantic_ai import PydanticAiAgent, instrumentation
-from exar.typing import Trace, Verdict
+from exar.typing import Assessment, RunConfig, Span, Trace, Verdict
+
+NOW = datetime.now(UTC)
 
 Agent.instrument_all(instrumentation())
 
@@ -38,7 +39,7 @@ async def solve(task: str, instructions: str = "") -> Trace[str, str]:
 
         return text.upper() if "uppercase" in instructions else text
 
-    return await run_async(answer, task, RunConfig(policy=allow_all), name="qa")
+    return await run(answer, task, RunConfig(policy=allow_all), name="qa")
 
 
 def cases(*tasks: str) -> Dataset[str, str, None]:
@@ -84,7 +85,9 @@ async def test_evaluate_sequence() -> None:
 
 
 async def test_optimize() -> None:
-    proposer = TestModel(custom_output_text="Answer in uppercase.")
+    async def proposer(reflection: str) -> str:
+        return "Answer in uppercase."
+
     candidates = await optimize(
         "Answer.",
         cases("a", "b"),
@@ -119,14 +122,16 @@ async def test_export_is_lossless(tmp_path: Path) -> None:
         """Looks up."""
         return "Paris"
 
-    trace = await run_async(
+    trace = await run(
         PydanticAiAgent(run=agent.run, name="agent"),
         "Capital?",
         RunConfig(policy=allow_all),
     )
-    lyon = await run_async(
-        FunctionAgent(func=str), "Capital?", RunConfig(policy=allow_all)
-    )
+
+    async def lyon_agent(task: str) -> str:
+        return task
+
+    lyon = await run(lyon_agent, "Capital?", RunConfig(policy=allow_all))
 
     assert chat_messages(trace) == [
         {"role": "system", "content": "Answer briefly."},
@@ -148,8 +153,8 @@ async def test_export_is_lossless(tmp_path: Path) -> None:
     ]
 
     assessments = [
-        Retained(trace=trace, verdict=Verdict(score=1.0, passed=True)),
-        Retained(trace=lyon, verdict=Verdict(score=0.0, passed=False)),
+        Assessment(trace=trace, verdict=Verdict(score=1.0, passed=True)),
+        Assessment(trace=lyon, verdict=Verdict(score=0.0, passed=False)),
     ]
     path = tmp_path / "data.jsonl"
 
@@ -165,6 +170,42 @@ async def test_export_is_lossless(tmp_path: Path) -> None:
     assert sft["tools"][0]["function"]["name"] == "lookup"
     assert [row["reward"] for row in rows("rewards")] == [1.0, 0.0]
     assert preference["rejected"] == [{"role": "assistant", "content": "Capital?"}]
+
+
+def test_chat_messages_keep_the_first_agent_of_siblings() -> None:
+    def agent(name: str) -> Span:
+        chat = Span(
+            name="chat m",
+            span_id=f"{name}1",
+            start=NOW,
+            end=NOW,
+            attributes={
+                "gen_ai.operation.name": "chat",
+                "gen_ai.system_instructions": f'[{{"type": "text", "content": "{name}"}}]',
+                "gen_ai.input.messages": f'[{{"role": "user", "parts": [{{"type": "text", "content": "{name}"}}]}}]',
+                "gen_ai.output.messages": f'[{{"role": "assistant", "parts": [{{"type": "text", "content": "{name}"}}], "finish_reason": "stop"}}]',
+            },
+        )
+
+        return Span(
+            name=f"invoke_agent {name}",
+            span_id=name,
+            start=NOW,
+            end=NOW,
+            attributes={"gen_ai.operation.name": "invoke_agent"},
+            children=(chat,),
+        )
+
+    root = Span(
+        name="flow", span_id="r", start=NOW, end=NOW, children=(agent("a"), agent("b"))
+    )
+    trace = Trace[str, str](task="t", output="o", root=root, id="x")
+
+    assert chat_messages(trace) == [
+        {"role": "system", "content": "a"},
+        {"role": "user", "content": "a"},
+        {"role": "assistant", "content": "a"},
+    ]
 
 
 @pytest.mark.parametrize(
@@ -202,8 +243,11 @@ async def test_export_is_lossless(tmp_path: Path) -> None:
 async def test_chat_messages_export_media(
     part: MessagePart, content: JsonValue
 ) -> None:
-    trace = await run_async(
-        FunctionAgent(func=lambda task: "ok"),
+    async def ok(task: list[str | MessagePart]) -> str:
+        return "ok"
+
+    trace = await run(
+        ok,
         ["Listen", part],
         RunConfig(policy=allow_all),
     )

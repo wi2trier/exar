@@ -31,10 +31,10 @@ class Substitute:
             others stay and fail validation.
 
     Examples:
-        >>> import asyncio
         >>> from exar.experience import Step, Trajectory
         >>> substitute = Substitute(available={"author": "writer of drafts", "critic": "reviewer"})
         >>> trajectory = Trajectory(steps=(Step(kind="agent", name="writer"), Step(kind="agent", name="critic")))
+        >>> import asyncio
         >>> [step.name for step in asyncio.run(substitute(trajectory, "task", "task")).steps]
         ['author', 'critic']
     """

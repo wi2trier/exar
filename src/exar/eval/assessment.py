@@ -4,14 +4,17 @@
 through the public `pydantic_evals.online.run_evaluators` for evaluating stored runs.
 The evaluators see the spans of the trace as `ctx.span_tree`, see `span_tree`,
 so span-based evaluators such as `HasMatchingSpan` work on traces of every framework.
-The `Assessment` keeps the trace with the evaluation results, which experience and learning curves summarize as a verdict.
+The `exar.typing.Assessment` keeps the trace with the evaluation results, which experience and learning curves summarize as a verdict.
 
 Examples:
     >>> import asyncio
     >>> from pydantic_evals.evaluators import Contains, HasMatchingSpan
-    >>> from exar.agents import FunctionAgent, RunConfig, run
+    >>> from exar.agents import run_sync
+    >>> from exar.typing import RunConfig
     >>> from exar.policy import allow_all
-    >>> trace = run(FunctionAgent(func=lambda question: "Paris"), "Capital of France?", RunConfig(policy=allow_all))
+    >>> async def capital(question: str) -> str:
+    ...     return "Paris"
+    >>> trace = run_sync(capital, "Capital of France?", RunConfig(policy=allow_all))
     >>> evaluators = [Contains(value="Paris"), HasMatchingSpan(query={"name_contains": "invoke_agent"})]
     >>> assessment = asyncio.run(evaluate(trace, evaluators))
     >>> assessment.verdict
@@ -20,11 +23,9 @@ Examples:
 
 import statistics
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Any, ClassVar
+from dataclasses import dataclass
+from typing import ClassVar, override
 
-from pydantic import JsonValue, TypeAdapter
-from pydantic_core import to_jsonable_python
 from pydantic_evals import Case
 from pydantic_evals.evaluators import (
     EvaluationResult,
@@ -36,11 +37,16 @@ from pydantic_evals.online import run_evaluators
 from pydantic_evals.otel import SpanNode, SpanTree
 
 from ..otel import usage
-from ..typing import Effect, Evaluation, Span, Trace, Verdict
+from ..typing import Agent, Assessment, Effect, Evaluation, Span, Trace, Verdict
 
-_ATTRIBUTES = TypeAdapter(dict[str, JsonValue])
-
-__all__ = ["Assessment", "Evaluate", "context", "evaluate", "span_of", "span_tree"]
+__all__ = [
+    "Evaluate",
+    "assess",
+    "context",
+    "evaluate",
+    "span_tree",
+    "verdict_of",
+]
 
 
 def _nodes(span: Span, trace_id: int) -> list[SpanNode]:
@@ -58,45 +64,23 @@ def _nodes(span: Span, trace_id: int) -> list[SpanNode]:
     return [node, *(n for child in span.children for n in _nodes(child, trace_id))]
 
 
-def span_tree(trace: Trace[Any, Any], /) -> SpanTree:
+def span_tree(trace: Trace[object, object], /) -> SpanTree:
     """The spans of a trace as a pydantic-evals span tree.
 
     Examples:
-        >>> from exar.agents import FunctionAgent, RunConfig, run
+        >>> from exar.agents import run_sync
+        >>> from exar.typing import RunConfig
         >>> from exar.policy import allow_all
-        >>> tree = span_tree(run(FunctionAgent(func=len), "abc", RunConfig(policy=allow_all)))
+        >>> async def length(text: str) -> int:
+        ...     return len(text)
+        >>> tree = span_tree(run_sync(length, "abc", RunConfig(policy=allow_all)))
         >>> [node.name for node in tree]
-        ['invoke_agent len']
+        ['invoke_agent length']
     """
     tree = SpanTree()
     tree.add_spans(_nodes(trace.root, int(trace.id, 16)))
 
     return tree
-
-
-def span_of(node: SpanNode, /) -> Span:
-    """The record of a node of a pydantic-evals span tree with the nodes below it, the inverse of `span_tree`.
-
-    Examples:
-        >>> from exar.agents import FunctionAgent, RunConfig, run
-        >>> from exar.policy import allow_all
-        >>> trace = run(FunctionAgent(func=len), "abc", RunConfig(policy=allow_all))
-        >>> from dataclasses import replace
-        >>> span_of(span_tree(trace).roots[0]) == replace(trace.root, scope="", error=None)
-        True
-    """
-    return Span(
-        name=node.name,
-        span_id=f"{node.span_id:016x}",
-        parent_id=None
-        if node.parent_span_id is None
-        else f"{node.parent_span_id:016x}",
-        start=node.start_timestamp,
-        end=node.end_timestamp,
-        status=node.status,
-        attributes=_ATTRIBUTES.validate_python(to_jsonable_python(node.attributes)),
-        children=tuple(span_of(child) for child in node.children),
-    )
 
 
 def context[I, O, M](
@@ -118,77 +102,40 @@ def context[I, O, M](
     )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Assessment[I, O]:
-    """A trace with the results of pydantic-evals evaluators, an `exar.typing.Assessed`.
+def verdict_of(
+    results: Sequence[EvaluationResult],
+    failures: Sequence[EvaluatorFailure] = (),
+    threshold: float = 0.5,
+) -> Verdict:
+    """The summary of the results of evaluators.
 
-    Args:
-        trace: The run.
-        results: The results of the evaluators, scores, assertions, and labels alike.
-        failures: The evaluators that raised.
-        threshold: The least mean score that passes when no evaluator asserts.
+    The score is the mean of the scores, or else the share of passed assertions, 1 without either.
+    It passes if no evaluator failed and every assertion holds,
+    or without assertions if the score reaches the `threshold`,
+    and the reason lists the reasons of the results and the failures.
+
+    Examples:
+        >>> verdict_of([EvaluationResult(name="exact", value=True, reason=None, source=None)])
+        Verdict(score=1.0, passed=True, reason='')
     """
+    scores = [
+        float(result.value)
+        for result in results
+        if isinstance(result.value, int | float) and not isinstance(result.value, bool)
+    ]
+    assertions = [result.value for result in results if isinstance(result.value, bool)]
+    values = scores or [float(value) for value in assertions]
+    reasons = [
+        *(f"{r.name}: {r.reason}" for r in results if r.reason),
+        *(f"{f.name} failed: {f.error_message}" for f in failures),
+    ]
 
-    trace: Trace[I, O]
-    results: Sequence[EvaluationResult] = ()
-    failures: Sequence[EvaluatorFailure] = field(
-        default_factory=tuple[EvaluatorFailure, ...]
+    score = statistics.fmean(values) if values else 1.0
+    holds = all(assertions) if assertions else score >= threshold
+
+    return Verdict(
+        score=score, passed=holds and not failures, reason="\n".join(reasons)
     )
-    threshold: float = 0.5
-
-    @property
-    def scores(self) -> dict[str, float]:
-        """The numeric results by name."""
-        return {
-            result.name: float(result.value)
-            for result in self.results
-            if isinstance(result.value, int | float)
-            and not isinstance(result.value, bool)
-        }
-
-    @property
-    def evaluations(self) -> tuple[Evaluation, ...]:
-        """The results as the evaluations of `exar.typing.Assessed`."""
-        return tuple(
-            Evaluation(name=result.name, value=result.value, reason=result.reason)
-            for result in self.results
-        )
-
-    @property
-    def assertions(self) -> dict[str, bool]:
-        """The boolean results by name."""
-        return {
-            result.name: result.value
-            for result in self.results
-            if isinstance(result.value, bool)
-        }
-
-    @property
-    def verdict(self) -> Verdict:
-        """The summary of the results.
-
-        The score is the mean of the scores, or else the share of passed assertions, 1 without either.
-        It passes if no evaluator failed and every assertion holds,
-        or without assertions if the score reaches the `threshold`,
-        and the reason lists the reasons of the results and the failures.
-        """
-        scores, assertions = self.scores, self.assertions
-        values = list(scores.values()) or [
-            float(value) for value in assertions.values()
-        ]
-        reasons = [
-            *(f"{r.name}: {r.reason}" for r in self.results if r.reason),
-            *(f"{f.name} failed: {f.error_message}" for f in self.failures),
-        ]
-
-        score = statistics.fmean(values) if values else 1.0
-        holds = all(assertions.values()) if assertions else score >= self.threshold
-
-        return Verdict(
-            score=score,
-            passed=holds and not self.failures,
-            reason="\n".join(reasons),
-        )
 
 
 async def evaluate[I, O, M](
@@ -199,7 +146,7 @@ async def evaluate[I, O, M](
     case: Case[I, O, M] | None = None,
     threshold: float = 0.5,
 ) -> Assessment[I, O]:
-    """Assesses a trace with pydantic-evals evaluators and those of a case.
+    """Assesses a trace with pydantic-evals evaluators and those of a case, into an `exar.typing.Assessment`.
 
     Args:
         trace: The run.
@@ -212,11 +159,16 @@ async def evaluate[I, O, M](
     )
 
     return Assessment(
-        trace=trace, results=results, failures=failures, threshold=threshold
+        trace=trace,
+        verdict=verdict_of(results, failures, threshold),
+        evaluations=tuple(
+            Evaluation(name=result.name, value=result.value, reason=result.reason)
+            for result in results
+        ),
     )
 
 
-async def _assess[I, O, M](
+async def assess[I, O, M](
     case: Case[I, O, M],
     run: Callable[[I], Awaitable[Trace[I, O]]],
     evaluators: Sequence[Evaluator[I, O, M]],
@@ -228,8 +180,8 @@ async def _assess[I, O, M](
     )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Evaluate[I, O, M]:
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Evaluate[I, O, M](Agent[Trace[I, O], Assessment[I, O]]):
     """An agent that assesses the trace of a run with pydantic-evals evaluators, see `evaluate`.
 
     It is the revise agent of an `exar.experience.CbrCycle`, which retains the assessed run.
@@ -240,11 +192,14 @@ class Evaluate[I, O, M]:
 
     Examples:
         >>> from pydantic_evals.evaluators import Contains
-        >>> from exar.agents import FunctionAgent, RunConfig, run
+        >>> from exar.agents import run_sync
+        >>> from exar.typing import RunConfig
         >>> from exar.policy import allow_all
         >>> config = RunConfig(policy=allow_all)
-        >>> trace = run(FunctionAgent(func=lambda question: "Paris"), "Capital of France?", config)
-        >>> run(Evaluate(evaluators=[Contains(value="Paris")]), trace, config).output.verdict.passed
+        >>> async def capital(question: str) -> str:
+        ...     return "Paris"
+        >>> trace = run_sync(capital, "Capital of France?", config)
+        >>> run_sync(Evaluate(evaluators=[Contains(value="Paris")]), trace, config).output.verdict.passed
         True
     """
 
@@ -252,5 +207,6 @@ class Evaluate[I, O, M]:
     evaluators: Sequence[Evaluator[I, O, M]]
     threshold: float = 0.5
 
+    @override
     async def __call__(self, trace: Trace[I, O], /) -> Assessment[I, O]:
         return await evaluate(trace, self.evaluators, threshold=self.threshold)

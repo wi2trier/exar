@@ -1,60 +1,75 @@
 """Memories over cbrkit storages."""
 
-from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Self
 
-from cbrkit.cycle import run_async
-from cbrkit.typing import AnyCbrFunc, Casebase, ConversionFunc, Float, Storage
+from cbrkit.cycle import run
+from cbrkit.model import apply
+from cbrkit.typing import (
+    CbrFunc,
+    ConversionFunc,
+    Storage,
+)
 
-from ..typing import Changes, Hit
-from ._convert import from_changes, to_changes, translated
+from ..typing import Edit, Hit
+from .convert import from_changes, to_changes, translated
 
 __all__ = ["IndexMemory", "StorageMemory"]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class _Stored[K, V]:
     """Reads, keys, and writes of a cbrkit storage, which its memories share."""
 
     storage: Storage[K, V]
-    select: Callable[[Collection[K]], Awaitable[Casebase[K, V]]] | None = None
 
-    async def read(self, keys: Collection[K], /) -> dict[K, V]:
-        """Reads the cases of the keys, leaving out missing ones and those `select` leaves out."""
-        if self.select is not None:
-            return dict(await self.select(keys))
+    @property
+    def key_type(self) -> type[K]:
+        """The type of the keys of the storage."""
+        return self.storage.key_type
 
-        cases = await self.storage.get_index()
+    async def cases(self, /) -> Mapping[K, V]:
+        """The current cases."""
+        return await self.storage.get_index()
 
-        return {key: cases[key] for key in keys if key in cases}
+    async def read(self, keys: Collection[K], /) -> Mapping[K, V]:
+        """Reads the cases of the keys, leaving out missing ones."""
+        return await self.storage.get_cases(keys)
 
     async def keys(self, /) -> list[K]:
-        """Keys of the current cases, leaving out those `select` leaves out."""
-        keys = (await self.storage.get_index()).keys()
-
-        return list(keys if self.select is None else await self.select(keys))
+        """Keys of the current cases."""
+        return list(await self.storage.get_keys())
 
     async def write(
-        self, changes: Changes[K, V], /, *, expected: Mapping[K, V] | None = None
-    ) -> Changes[K, V]:
+        self,
+        changes: Sequence[Edit[K, V]],
+        /,
+        *,
+        expected: Mapping[K, V] | None = None,
+    ) -> list[Edit[K, V]]:
         """Applies changes as one mutation of the storage, which allocates the keys of additions without one.
 
+        Only the expected cases have to be unchanged, so cases stored since under other keys do not conflict.
+
         Raises:
-            ValueError: If the changes are applied already or change a case twice.
-            exar.errors.Conflict: If the storage holds other cases than the expected ones
-                or a case under the key of an addition.
+            ValueError: If the changes change a case twice.
+            exar.errors.Conflict: If an expected case changed,
+                or a key that the changes write without expecting it holds a case.
         """
         with translated():
-            applied = await to_changes(changes, expected).apply(self.storage)
+            applied = await apply(
+                self.storage, to_changes(changes), expected, partial=True
+            )
 
-        return from_changes(applied, lambda value: value)
+        return from_changes(applied.items)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class StorageMemory[K, V](_Stored[K, V]):
     """A cbrkit storage whose current cases cbrkit retrievers score, such as a case base on disk.
 
-    Searching and reading without `select` load the current cases of the storage,
+    Searching and reading load the current cases of the storage,
     so storages that search themselves are an `IndexMemory` instead.
 
     Args:
@@ -63,7 +78,6 @@ class StorageMemory[K, V](_Stored[K, V]):
             The rankings of several queries are fused before the limit applies, see `cbrkit.model.Result.hits`,
             so steps that keep more cases than the limit deepen the fusion.
         conversion: Turns the text of a search into a query case, such as `lambda text: {"task": text}`.
-        select: Reads the cases of keys, such as `get_where` of a `cbrkit.typing.FilterableIndex`.
 
     Examples:
         >>> import asyncio
@@ -71,7 +85,7 @@ class StorageMemory[K, V](_Stored[K, V]):
         >>> from cbrkit.retrieve import Retriever
         >>> from cbrkit.sim.strings import Levenshtein
         >>> memory = StorageMemory[int, str](
-        ...     storage=InMemory({0: "retrieve", 1: "retain"}),
+        ...     storage=InMemory({0: "retrieve", 1: "retain"}, key_type=int),
         ...     retriever=lambda limit: [Retriever(measure=Levenshtein(), limit=limit)],
         ...     conversion=str,
         ... )
@@ -79,14 +93,14 @@ class StorageMemory[K, V](_Stored[K, V]):
         [1]
     """
 
-    retriever: Callable[[int], Sequence[AnyCbrFunc[K, V, Float]]]
+    retriever: Callable[[int], Sequence[CbrFunc[K, V, float]]]
     conversion: ConversionFunc[str, V]
 
     async def search(self, *queries: str, limit: int = 10) -> list[Hit[K, V]]:
         """Retrieves the cases most similar to the query cases of the texts."""
         with translated():
-            result = await run_async(
-                self.storage,
+            result = await run(
+                await self.cases(),
                 {i: self.conversion(query) for i, query in enumerate(queries)},
                 *self.retriever(limit),
             )
@@ -97,12 +111,13 @@ class StorageMemory[K, V](_Stored[K, V]):
         ]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class IndexMemory[K, V](_Stored[K, V]):
     """A cbrkit storage that searches its own text index, such as a pgvector table of typed rows.
 
     A search queries the index with the text itself and reads its hits as `read` returns them,
     leaving out hits it can't read, so searches and reads see the same values.
+    `IndexMemory.of` builds it from a storage, the retrieval to run, and an optional reranker.
 
     Args:
         storage: The cases that writes change, such as a `cbrkit.indexable.Pgvector` scoped to a tenant.
@@ -111,32 +126,57 @@ class IndexMemory[K, V](_Stored[K, V]):
             and a reranker of `cbrkit.retrieve.rerank`.
             The queries of a search run as one batch, whose rankings are fused before the limit applies,
             so the candidates the steps keep are the depth of the fusion.
-        select: Reads the cases of keys, such as `get_where` of a `cbrkit.typing.FilterableIndex`
-            with the filter its retriever searches within, so reads see what searches see.
 
     Examples:
         >>> import asyncio
         >>> from cbrkit.indexable import InMemory
         >>> from cbrkit.retrieve import Retriever
         >>> from cbrkit.sim.strings import Levenshtein
+        >>> from cbrkit.typing import Batch
         >>> texts = {0: "retrieve", 1: "retain"}
-        >>> def index(batches):
-        ...     return Retriever(measure=Levenshtein())([(texts, query) for _, query in batches])
-        >>> memory = IndexMemory[int, str](
-        ...     storage=InMemory({0: "RETRIEVE", 1: "RETAIN"}), retriever=lambda limit: [index]
-        ... )
+        >>> async def index(batches):
+        ...     return await Retriever(measure=Levenshtein())([Batch(texts, batch.query) for batch in batches])
+        >>> storage = InMemory({0: "RETRIEVE", 1: "RETAIN"}, key_type=int)
+        >>> memory = IndexMemory[int, str](storage=storage, retriever=lambda limit: [index])
         >>> [hit.value for hit in asyncio.run(memory.search("retained", limit=1))]
         ['RETAIN']
     """
 
-    retriever: Callable[[int], Sequence[AnyCbrFunc[K, str, Float]]]
+    retriever: Callable[[int], Sequence[CbrFunc[K, str, float]]]
+
+    @classmethod
+    def of(
+        cls,
+        storage: Storage[K, V],
+        search: Callable[[int], CbrFunc[K, str, float]],
+        /,
+        *,
+        reranker: CbrFunc[K, str, float] | None = None,
+        candidates: int = 1,
+    ) -> Self:
+        """The memory that searches a storage, optionally reranked, and reads the cases of its hits from the storage.
+
+        Args:
+            storage: The cases, whose scope the database evaluates per search and read, so both see fresh data.
+            search: Builds the retrieval of a search over the storage for its limit,
+                such as `lambda limit: PgvectorRetriever(storage=storage, search=..., limit=limit)`.
+            reranker: Rescores the candidates of a search, none if None.
+                It is a phase, so it keeps what it is configured to, such as `Rerank(model=..., limit=3)` of `cbrkit.retrieve.rerank`.
+            candidates: How many times the limit of a search the reranker rescores.
+        """
+
+        def steps(limit: int, /) -> list[CbrFunc[K, str, float]]:
+            return [
+                search(limit * candidates if reranker else limit),
+                *([reranker] if reranker else []),
+            ]
+
+        return cls(storage=storage, retriever=steps)
 
     async def search(self, *queries: str, limit: int = 10) -> list[Hit[K, V]]:
         """Searches the index with the texts and reads the hits at once."""
         with translated():
-            result = await run_async(
-                None, dict(enumerate(queries)), *self.retriever(limit)
-            )
+            result = await run(None, dict(enumerate(queries)), *self.retriever(limit))
 
         hits = result.hits(limit)
         values = await self.read([hit.key for hit in hits])

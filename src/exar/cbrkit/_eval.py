@@ -2,13 +2,13 @@
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, override
 
 from cbrkit.eval import Metric
 from cbrkit.typing import EvalMetricFunc
-from pydantic_evals.evaluators import EvaluationReason, Evaluator, EvaluatorContext
+from pydantic_evals.evaluators import EvaluationReason, EvaluatorContext
 
-from ..eval.evaluators import scored
+from ..eval.evaluators import Scored, scored
 
 __all__ = ["RetrievalMetric"]
 
@@ -18,7 +18,7 @@ def _output_scores(ctx: EvaluatorContext[Any, Any, Any]) -> Mapping[str, float]:
 
 
 @dataclass(repr=False, kw_only=True)
-class RetrievalMetric(Evaluator[object, object, object]):
+class RetrievalMetric(Scored):
     """Scores the items a run retrieved by a cbrkit retrieval metric against relevance judgments.
 
     Args:
@@ -27,7 +27,6 @@ class RetrievalMetric(Evaluator[object, object, object]):
             the output by default, or such as the results of a search tool from `ctx.span_tree`.
         metric: A metric of `cbrkit.eval` with values from 0 to 1, such as `Metric(name="recall", k=10)`.
         threshold: The least passing value of the metric.
-        evaluation_name: Name of the score in reports, the class name by default.
 
     Examples:
         >>> import asyncio
@@ -45,11 +44,8 @@ class RetrievalMetric(Evaluator[object, object, object]):
     )
     metric: EvalMetricFunc = field(default_factory=lambda: Metric(name="ndcg"))
     threshold: float = 0.5
-    evaluation_name: str | None = field(default=None)
 
-    def get_default_evaluation_name(self) -> str:
-        return self.evaluation_name or self.get_serialization_name()
-
+    @override
     def evaluate(
         self, ctx: EvaluatorContext[object, object, object]
     ) -> dict[str, EvaluationReason]:
