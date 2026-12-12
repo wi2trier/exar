@@ -115,14 +115,20 @@ class KnownUrls:
         self.add(*spelled_urls(text, "."))
 
     def add_results(self, results: Iterable[WebResult]) -> None:
-        """Knows the hits of searches, and the URL of fetched pages with their links to their own host."""
+        """Knows the hits of searches, and the URL of fetched pages with their links to their own host.
+
+        A page that a redirect moved to another host adds no links, since an open redirect would otherwise let any host offer them.
+        """
         for result in results:
             match result:
                 case WebSearchResults():
                     self.add(*(hit.href for hit in result.hits))
-                case WebPage(url=url, links=links):
+                case WebPage(requested_url=requested, url=url, links=links):
                     host = _host(url)
-                    self.add(url, *(link for link in links if _host(link) == host))
+                    same = host == _host(requested)
+                    self.add(
+                        url, *(link for link in links if same and _host(link) == host)
+                    )
                 case ItemFailure():
                     pass
 

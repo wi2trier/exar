@@ -2,6 +2,8 @@
 
 import errno
 import os
+import secrets
+import stat
 import threading
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from copy import replace
@@ -13,7 +15,6 @@ import anyio
 import anyio.to_thread
 
 from .._shared.aio import gather
-from .._shared.files import atomic_write, sync_directory
 from ..errors import Conflict, Refused
 from ..schema import Derived, Family, Open, PythonOnly, serializable
 from ..typing import (
@@ -29,7 +30,7 @@ from ..typing import (
 from ._common import authorize_changes, digest, fuse, search_entries, word_coverage
 from ._document import Document
 from ._in_memory import InMemory
-from .mounts import MAX_FILE_BYTES, Mount, resolve, targets
+from .mounts import MAX_FILE_BYTES, Mount, open_parent, resolve, targets
 
 __all__ = ["Index", "Mounted"]
 
@@ -239,7 +240,7 @@ class Mounted:
             changes, lambda _: mount.write, self.name, [mount.render(local)]
         )
         await anyio.to_thread.run_sync(
-            _commit, path, stamp, change, sources, dict(expected or {})
+            _commit, mount.root(), local, stamp, change, sources, dict(expected or {})
         )
 
         return list(changes)
@@ -412,7 +413,8 @@ def _stamp(path: Path, /) -> _File | None:
 
 
 def _commit(
-    path: Path,
+    root: Path,
+    local: str,
     stamp: _File | None,
     change: Edit[str, Document],
     sources: Mapping[str, tuple[Mount, str]],
@@ -423,11 +425,24 @@ def _commit(
     Raises:
         exar.errors.Conflict: If the file or the documents changed, an addition exists, or the path is a folder.
     """
-    with _WRITING:
-        if _stamp(path) != stamp:
+    with (
+        _WRITING,
+        open_parent(root, local, create=not isinstance(change, Remove)) as (
+            folder,
+            name,
+        ),
+    ):
+        try:
+            status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            status = None
+
+        current = None if status is None else _File.of("", status)
+
+        if current != stamp or (status is not None and stat.S_ISLNK(status.st_mode)):
             raise Conflict(f"{change.key!r} changed while it awaited approval")
 
-        if path.is_dir():
+        if status is not None and stat.S_ISDIR(status.st_mode):
             raise Conflict(f"{change.key!r} is a folder")
 
         if isinstance(change, Add) and stamp is not None:
@@ -437,7 +452,40 @@ def _commit(
             raise Conflict("The documents changed while the change awaited approval")
 
         if isinstance(change, Remove):
-            path.unlink(missing_ok=True)
-            sync_directory(path.parent)
+            try:
+                os.unlink(name, dir_fd=folder)
+            except FileNotFoundError:
+                pass
         else:
-            atomic_write(path, change.value.dump())
+            _write_at(
+                folder,
+                name,
+                change.value.dump().encode(),
+                None if status is None else status.st_mode & 0o777,
+            )
+
+        os.fsync(folder)
+
+
+def _write_at(folder: int, name: str, data: bytes, mode: int | None, /) -> None:
+    """Replaces a file of an open folder durably through a partial file, which takes the `mode` of the file it replaces."""
+    partial = f".~{secrets.token_hex(8)}.partial"
+    descriptor = os.open(
+        partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=folder
+    )
+
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            if mode is not None:
+                os.fchmod(file.fileno(), mode)
+
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+
+        os.rename(partial, name, src_dir_fd=folder, dst_dir_fd=folder)
+    finally:
+        try:
+            os.unlink(partial, dir_fd=folder)
+        except FileNotFoundError:
+            pass

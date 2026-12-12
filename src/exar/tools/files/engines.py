@@ -10,7 +10,7 @@ from typing import Annotated, Protocol, override
 from ...errors import Retry
 from ...helpers import run_in_executor
 from ...ingest.executors import LazyPool, ProcessPool
-from ...memory.mounts import MAX_FILE_BYTES
+from ...memory.mounts import MAX_FILE_BYTES, open_beneath
 from ...schema import Derived, Family, Open, derive, serializable
 from ...subprocess import require
 from ...text import decode
@@ -62,10 +62,10 @@ def _compile(query: GrepQuery) -> re.Pattern[str]:
         raise Retry(f"Invalid pattern: {error}") from error
 
 
-def _lines(path: Path) -> list[str] | None:
+def _lines(root: Path, local: str) -> list[str] | None:
     """The lines of a text file, `None` for a missing file, one that is no text, or one over `MAX_FILE_BYTES`."""
     try:
-        with path.open("rb") as file:
+        with open_beneath(root, local) as file:
             content = file.read(MAX_FILE_BYTES + 1)
     except OSError:
         return None
@@ -124,7 +124,7 @@ def _count(query: GrepQuery, root: Path, files: Sequence[str]) -> dict[str, int]
     counts: dict[str, int] = {}
 
     for local in files:
-        lines = _lines(root / local)
+        lines = _lines(root, local)
 
         if lines and (found := sum(bool(regex.search(line)) for line in lines)):
             counts[local] = found
@@ -140,7 +140,7 @@ def _search(query: GrepQuery, root: Path, files: Sequence[str]) -> list[GrepMatc
         GrepMatch(file_path=local, lines=block)
         for local in files
         for block in _blocks(
-            _lines(root / local) or (), regex, query.context_lines, query.max_count
+            _lines(root, local) or (), regex, query.context_lines, query.max_count
         )
     ]
 

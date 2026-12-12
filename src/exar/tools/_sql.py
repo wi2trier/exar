@@ -299,10 +299,15 @@ async def list_tables(config: SqlFields) -> str:
 
 
 async def describe(config: SqlFields, table: str) -> str:
-    """The DDL of an allowed table or view in the dialect of the database, with its columns, primary key, and foreign keys."""
+    """The DDL of an allowed table or view in the dialect of the database, with its columns, primary key, and foreign keys to allowed tables."""
 
     def work(conn: sa.Connection) -> str:
         reflected = _reflect(config, conn, table, resolve_fks=True)
+
+        # a foreign key would name a table and column the model may not see
+        for key in list(reflected.foreign_key_constraints):
+            if key.referred_table.name not in config.tables:
+                reflected.constraints.discard(key)
 
         return str(CreateTable(reflected).compile(conn)).strip()
 

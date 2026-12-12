@@ -13,7 +13,8 @@ A remote store is mirrored into a local folder by the host, so every mount is a 
 
 import errno
 import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -551,25 +552,12 @@ def open_beneath(root: Path, local: str, /) -> BinaryIO:
         ...         file.read()
         b'hi'
     """
-    parts = PurePosixPath(local).parts
-
-    if not parts or any(part in ("/", ".", "..") for part in parts):
-        raise OSError(
-            errno.EINVAL, "The path does not name a file below the folder", local
+    with open_parent(root, local) as (folder, name):
+        handle = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=folder,
         )
-
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
-    folder = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-
-    try:
-        for part in parts[:-1]:
-            below = os.open(part, flags | os.O_DIRECTORY, dir_fd=folder)
-            os.close(folder)
-            folder = below
-
-        handle = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=folder)
-    finally:
-        os.close(folder)
 
     try:
         if not S_ISREG(os.fstat(handle).st_mode):
@@ -581,3 +569,35 @@ def open_beneath(root: Path, local: str, /) -> BinaryIO:
     except BaseException:
         os.close(handle)
         raise
+
+
+@contextmanager
+def open_parent(
+    root: Path, local: str, /, *, create: bool = False
+) -> Generator[tuple[int, str]]:
+    """Opens the parent of a local path without following its directory symlinks."""
+    parts = PurePosixPath(local).parts
+
+    if not parts or any(part in ("/", ".", "..") for part in parts):
+        raise OSError(
+            errno.EINVAL, "The path does not name a file below the folder", local
+        )
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    folder = os.open(root, flags | os.O_DIRECTORY)
+
+    try:
+        for part in parts[:-1]:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=folder)
+                except FileExistsError:
+                    pass
+
+            below = os.open(part, flags | os.O_DIRECTORY, dir_fd=folder)
+            os.close(folder)
+            folder = below
+
+        yield folder, parts[-1]
+    finally:
+        os.close(folder)

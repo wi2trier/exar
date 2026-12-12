@@ -169,7 +169,7 @@ def public_client(
 
     Args:
         max_redirects: Redirect hops followed.
-        headers: Headers sent with every request.
+        headers: Headers sent with every request and redirect hop to any host, so they must hold no secret.
     """
     return httpx2.AsyncClient(
         transport=_PublicTransport(),

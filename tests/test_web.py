@@ -21,6 +21,7 @@ from exar.tools.web import (
     WebSearch,
     WebSession,
 )
+from exar.tools.web.session import KnownUrls
 from exar.typing import ToolResult
 
 
@@ -201,3 +202,30 @@ def test_notes_extend_the_description() -> None:
 
     assert description is not None
     assert description.endswith("\n\nBehind a proxy.")
+
+
+def test_a_page_redirected_to_another_host_adds_no_links() -> None:
+    known = KnownUrls()
+    page = WebPage(
+        requested_url="https://a.org/go",
+        url="https://b.org/",
+        title="",
+        start_line=1,
+        end_line=1,
+        total_lines=1,
+        content="",
+        truncated=False,
+        links=("https://b.org/leak",),
+    )
+    known.add_results(
+        [page, replace(page, requested_url="https://b.org/", url="https://b.org/x")]
+    )
+
+    assert "https://b.org/" in known
+    assert "https://b.org/leak" in known
+
+    known = KnownUrls()
+    known.add_results([page])
+
+    assert "https://b.org/" in known
+    assert "https://b.org/leak" not in known

@@ -228,3 +228,16 @@ def test_a_pooled_connection_keeps_its_query_only_setting(engine: sa.Engine) -> 
 
     with engine.connect() as conn:
         assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
+
+
+async def test_describe_hides_foreign_keys_to_other_tables(engine: sa.Engine) -> None:
+    with engine.begin() as conn:
+        _ = conn.exec_driver_sql(
+            "create table owners (id integer primary key, secret integer references secrets(id), pet integer references pets(id))"
+        )
+
+    tool = Sql(engine=HostEngine("db", func=lambda: engine), tables=("pets", "owners"))
+    (describe,) = [t for t in tool.tools() if get_name(t) == "describe"]
+    described = str(await describe("owners"))
+
+    assert "REFERENCES pets" in described and "secrets" not in described
