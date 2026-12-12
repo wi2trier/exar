@@ -346,7 +346,7 @@ def pieces(
 
 
 def images(markdown: str) -> list[Image]:
-    """The inline images of *markdown*, in order, but none that code shows or a reference names.
+    """The outer inline images of *markdown* in order, excluding code and reference images.
 
     Examples:
         >>> [image.path for image in images("![a](a.png) `![b](b.png)` | ![c](<c d.png>) |")]
@@ -372,9 +372,18 @@ def images(markdown: str) -> list[Image]:
 
         inline.included_ranges = [text.range]
 
-        for _, match in QueryCursor(_IMAGES).matches(inline.parse(data).root_node):
+        matches = QueryCursor(_IMAGES).matches(inline.parse(data).root_node)
+        matches.sort(key=lambda item: item[1]["image"][0].start_byte)
+
+        # A nested image belongs to the alternative text of the outer image.
+        for _, match in matches:
+            image = match["image"][0]
+
+            if found and image.start_byte < found[-1][0].end_byte:
+                continue
+
             alt = match.get("alt")
-            found.append((match["image"][0], alt[0] if alt else None, match["path"][0]))
+            found.append((image, alt[0] if alt else None, match["path"][0]))
 
     spans = char_spans(
         data, ((image.start_byte, image.end_byte) for image, _, _ in found)

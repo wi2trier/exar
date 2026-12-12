@@ -4,6 +4,7 @@ from collections.abc import Sequence
 import PIL.Image
 
 from exar.ingest import Media, caption_assets
+from exar.ingest.assets import relink
 from exar.typing import Asset, AssetRole, Parsed
 
 
@@ -12,6 +13,14 @@ def noise() -> bytes:
     PIL.Image.effect_noise((300, 200), 64).save(buffer, format="PNG")
 
     return buffer.getvalue()
+
+
+def test_relink_keeps_nested_images_in_alt_text() -> None:
+    text = "ß ![alpha ![ä](in.png)](out.png) ç ![omega](o.png)"
+
+    assert relink(text, str.upper) == (
+        "ß ![alpha ![ä](in.png)](OUT.PNG) ç ![omega](O.PNG)"
+    )
 
 
 async def test_caption_assets_describes_duplicates_once() -> None:
