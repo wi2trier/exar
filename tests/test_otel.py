@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from decimal import Decimal
 
@@ -7,16 +8,18 @@ from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from opentelemetry.sdk.trace.sampling import TraceIdRatioBased
 from pydantic import TypeAdapter
 
 from exar import agents, otel
-from exar.agents import FunctionAgent, Limits, RunConfig, call, run_async
+from exar.agents import call, run
 from exar.errors import Refused
-from exar.otel import Usage
 from exar.policy import allow_all
-from exar.typing import Span
+from exar.typing import RunConfig, Span, Usage
 from exar.workflows import Chain
+
+
+async def length(task: str) -> int:
+    return len(task)
 
 
 async def test_capture_composes_with_the_host_provider(
@@ -28,32 +31,18 @@ async def test_capture_composes_with_the_host_provider(
     monkeypatch.setattr(trace, "get_tracer_provider", lambda: host)
 
     with trace.get_tracer("host").start_as_current_span("request"):
-        recorded = await run_async(
-            Chain(agents=[FunctionAgent(func=len)]), "abc", RunConfig(policy=allow_all)
-        )
+        recorded = await run(Chain(agents=[length]), "abc", RunConfig(policy=allow_all))
 
     assert otel.provider() is host
     assert [span.name for span in recorded.walk()] == [
         "invoke_workflow Chain",
-        "invoke_agent len",
+        "invoke_agent length",
     ]
     assert {span.name for span in exported.get_finished_spans()} == {
         "request",
         "invoke_workflow Chain",
-        "invoke_agent len",
+        "invoke_agent length",
     }
-
-
-def test_provider_warns_once_about_head_sampling(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
-) -> None:
-    host = TracerProvider(sampler=TraceIdRatioBased(0.1))
-    monkeypatch.setattr(trace, "get_tracer_provider", lambda: host)
-
-    otel.provider()
-    otel.provider()
-
-    assert ["tail sampling" in record.message for record in caplog.records] == [True]
 
 
 # pydantic-ai also records the messages and the output of a run on its agent span.
@@ -82,7 +71,7 @@ async def test_redact_drops_content() -> None:
 
     Agent.instrument_all(instrumentation())
     agent = Agent(TestModel(custom_output_text="secret"), instructions="Be terse.")
-    recorded = await run_async(
+    recorded = await run(
         PydanticAiAgent(run=agent.run, name="agent"),
         "my secret",
         RunConfig(policy=allow_all, redact=redact),
@@ -110,22 +99,16 @@ async def test_max_cost_counts_model_calls_as_they_return() -> None:
     async def twice(task: int) -> int:
         return await call(spend, await call(spend, task))
 
-    trace = await run_async(
-        twice, 1, RunConfig(policy=allow_all, limits=Limits(max_cost=2.0))
-    )
+    trace = await run(twice, 1, RunConfig(policy=allow_all, max_cost=Decimal("2.0")))
 
     assert otel.usage(trace.root).cost == 2
 
     with pytest.raises(Refused, match="The cost of 1 reached the maximum of 1.0"):
-        await run_async(
-            twice, 1, RunConfig(policy=allow_all, limits=Limits(max_cost=1.0))
-        )
+        await run(twice, 1, RunConfig(policy=allow_all, max_cost=Decimal("1.0")))
 
     # A model without a price, such as a self-hosted one, counts toward no cost limit.
     cost[0] = None
-    unpriced = await run_async(
-        twice, 1, RunConfig(policy=allow_all, limits=Limits(max_cost=1.0))
-    )
+    unpriced = await run(twice, 1, RunConfig(policy=allow_all, max_cost=Decimal("1.0")))
 
     assert (otel.usage(unpriced.root).requests, otel.usage(unpriced.root).cost) == (
         2,
@@ -148,19 +131,23 @@ async def test_a_trace_is_built_only_once_it_is_read(
 
         return otel.tree(spans, span_id, redact)
 
+    def capture(span: trace.Span, /) -> AbstractContextManager[otel.Capture]:
+        captured.append(1)
+
+        return otel.capture(span)
+
     monkeypatch.setattr(agents, "tree", tree)
+    monkeypatch.setattr(agents, "capture", capture)
 
-    def double(x: int) -> int:
-        captures.append(len(otel._RECORDER._captures))  # pyright: ignore[reportPrivateUsage]
-
+    async def double(x: int) -> int:
         return 2 * x
 
-    captures: list[int] = []
+    captured: list[int] = []
 
-    assert await call(FunctionAgent(func=double), 2) == 4
-    assert built == [] and captures == [0]
+    assert await call(double, 2) == 4
+    assert built == [] and captured == []
 
-    trace = await run_async(FunctionAgent(func=double), 2, RunConfig(policy=allow_all))
+    result = await run(double, 2, RunConfig(policy=allow_all))
 
-    assert trace.output == 4 and otel.agent_name(trace.root) == "double"
-    assert built == [1] and captures == [0, 1]
+    assert result.output == 4 and otel.agent_name(result.root) == "double"
+    assert built == [1] and captured == [1]

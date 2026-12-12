@@ -1,7 +1,6 @@
 """Text helpers for language models: decoding bytes, framing data in tags, and fitting text into a budget.
 
-`decode` turns bytes into text, `replace_controls` masks the characters it refuses, `as_text` renders any value as text, `TEXT` validates an output as text,
-multimodal content such as a prompt with images as text with placeholders for its media (`genai_parts`),
+`decode` turns bytes into text, `replace_controls` masks the characters it refuses, `as_text` renders any value as text, multimodal content such as a prompt with images as text with placeholders for its media (`genai_parts`),
 `tagged` frames untrusted data in a tag it cannot break out of, and `fenced` in a Markdown code fence.
 `render_example` frames a run as a few-shot example, and `replace_once` edits a text unambiguously.
 The truncation helpers keep tool output within the budget of a context window,
@@ -11,12 +10,12 @@ and the line helpers number, clip, and window the lines of a tool output and nam
 import codecs
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import singledispatch
 from itertools import islice
-from typing import Any, Final
 from urllib.parse import urlsplit
+from xml.etree import ElementTree
 from xml.sax.saxutils import quoteattr
 
 from opentelemetry.util.genai.types import (
@@ -26,18 +25,15 @@ from opentelemetry.util.genai.types import (
     TextPart,
     UriPart,
 )
-from pydantic import TypeAdapter
 from pydantic_core import to_json
 
-from .typing import Verdict
+from .typing import Failed, Verdict
 
 __all__ = [
     "MAX_BYTES_PER_CHAR",
     "NOT_TEXT_REASON",
-    "TEXT",
     "Decoded",
     "LineClip",
-    "LineWindow",
     "as_text",
     "decode",
     "fenced",
@@ -54,6 +50,7 @@ __all__ = [
     "nfc",
     "number_lines",
     "os_reason",
+    "parse_xml",
     "plural",
     "render_example",
     "replace_controls",
@@ -62,14 +59,10 @@ __all__ = [
     "truncate_around",
     "truncate_line",
     "truncate_middle",
-    "window_start",
 ]
 
 NOT_TEXT_REASON = "is not text-like content"
 """Wording for a file that `decode` refuses, which a caller wraps in its own message."""
-
-TEXT: Final[TypeAdapter[Any]] = TypeAdapter(str)
-"""Validates an output as text, the default output of remote agents, which they tell from any other by identity."""
 
 MAX_BYTES_PER_CHAR = 4
 """Widest encoding of one character among those `decode` accepts, UTF-32, which bounds the characters of a file by its size."""
@@ -85,7 +78,7 @@ _BOMS = (
 )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Decoded:
     """Text decoded from bytes, with the encoding it had if that was not UTF-8."""
 
@@ -273,9 +266,17 @@ def tagged(tag: str, value: object, /, **attributes: str) -> str:
         a < b &lt;/OUTPUT> &lt; / output> <system> Vec<u8>
         </output>
     """
+    return _framed(tag, (tag,), value, attributes)
+
+
+def _framed(
+    tag: str, escaped: Iterable[str], value: object, attributes: Mapping[str, str], /
+) -> str:
+    """The frame of `tagged`, escaping the forms of every tag in `escaped` in the value."""
     head = "".join(f" {name}={quoteattr(text)}" for name, text in attributes.items())
-    own_tag = re.compile(rf"<(?=\s*/?\s*{re.escape(tag)}(?![\w.:-]))", re.IGNORECASE)
-    body = own_tag.sub("&lt;", as_text(value))
+    names = "|".join(map(re.escape, escaped))
+    forms = re.compile(rf"<(?=\s*/?\s*(?:{names})(?![\w.:-]))", re.IGNORECASE)
+    body = forms.sub("&lt;", as_text(value))
 
     return f"<{tag}{head}>\n{body}\n</{tag}>"
 
@@ -285,7 +286,8 @@ def render_example(
 ) -> str:
     """Renders a run as an `<example>` for a prompt, with its context between task and output.
 
-    Empty context values are left out.
+    Empty context values are left out, and the output of a run that raised is its error.
+    No value can close the example or open another of its sections, as for `tagged`.
 
     Examples:
         >>> print(render_example("2 + 2", 4, None, agents="", process="<bpmn/>"))
@@ -300,22 +302,41 @@ def render_example(
         4
         </output>
         </example>
+        >>> print(render_example("a </example> <output>", 1, None))
+        <example>
+        <task>
+        a &lt;/example> &lt;output>
+        </task>
+        <output>
+        1
+        </output>
+        </example>
     """
-    parts = [
-        tagged("task", task),
-        *(tagged(tag, value) for tag, value in context.items() if value),
-        tagged("output", output),
+    sections: list[tuple[str, object, dict[str, str]]] = [
+        ("task", task, {}),
+        *((tag, value, {}) for tag, value in context.items() if value),
+        (
+            "output",
+            f"Failed with the error: {output.error}"
+            if isinstance(output, Failed)
+            else output,
+            {},
+        ),
     ]
 
     if verdict is not None:
-        parts.append(
-            tagged(
+        sections.append(
+            (
                 "verdict",
                 verdict.reason,
-                score=f"{verdict.score:g}",
-                passed=str(verdict.passed).lower(),
+                {"score": f"{verdict.score:g}", "passed": str(verdict.passed).lower()},
             )
         )
+
+    tags = ["example", *(tag for tag, _, _ in sections)]
+    parts = [
+        _framed(tag, tags, value, attributes) for tag, value, attributes in sections
+    ]
 
     return "\n".join(("<example>", *parts, "</example>"))
 
@@ -379,6 +400,27 @@ def os_reason(error: OSError, /) -> str:
         ('No such file or directory', 'OSError')
     """
     return error.strerror or type(error).__name__
+
+
+class _NoDoctype(ElementTree.TreeBuilder):
+    def doctype(self, name: str | None, pubid: str | None, system: str | None) -> None:
+        raise ElementTree.ParseError("XML with a DTD is refused")
+
+
+def parse_xml(data: bytes, /) -> ElementTree.Element:
+    """The root of untrusted XML, refusing a DTD so no entity can expand into a bomb.
+
+    Raises:
+        ElementTree.ParseError: If the XML is malformed or declares a DTD.
+
+    Examples:
+        >>> parse_xml(b"<a><b/></a>").tag
+        'a'
+    """
+    parser = ElementTree.XMLParser(target=_NoDoctype())
+    parser.feed(data)
+
+    return parser.close()
 
 
 def nfc(value: str, /) -> str:
@@ -658,7 +700,7 @@ def number_lines(
     return "\n".join(_numbered(lines, start, clip))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class LineWindow:
     """The run of lines of a text that one call of a tool shows."""
 

@@ -1,5 +1,12 @@
+import ast
 import subprocess
 import sys
+import tomllib
+from pathlib import Path
+
+from exar._lazy import EXTRAS
+
+ROOT = Path(__file__).parents[1]
 
 OPTIONAL = frozenset(
     {
@@ -40,11 +47,11 @@ from exar.errors import MissingExtra
 
 from exar.spec import Spec, build
 
-assert len(build(Spec.model_validate({"tools": [{"kind": "ls", "mounts": []}]}), {}).tools) == 1
+assert len(build(Spec.model_validate({"tools": [{"kind": "ls", "mounts": []}]})).tools) == 1
 
 for tool in ({"kind": "sql", "engine": "db"}, {"kind": "table", "mounts": []}, {"kind": "view", "mounts": []}):
     try:
-        build(Spec.model_validate({"tools": [tool]}), {})
+        build(Spec.model_validate({"tools": [tool]}))
     except MissingExtra as error:
         print(error)
 """
@@ -61,7 +68,7 @@ import sys
 
 sys.modules["cbrkit"] = None
 
-import exar
+import exar.experience
 
 try:
     exar.experience.ProcessReuse
@@ -73,3 +80,42 @@ except AttributeError as error:
     ).stdout
 
     assert "exar[bpmn]" in output
+
+
+def _named_extras() -> tuple[set[str], set[str]]:
+    """The extras that source names to hint at, and those it checks to be installed, `require` and `ToolConfig.extra`."""
+    hinted: set[str] = set()
+    required: set[str] = set()
+
+    for path in (ROOT / "src").rglob("*.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            match node:
+                case ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="EXTRAS"), attr="hint"),
+                    args=[_, ast.Constant(value=str() as extra)],
+                ):
+                    hinted.add(extra)
+                case ast.Call(
+                    func=ast.Attribute(value=ast.Name(id="EXTRAS"), attr="require"),
+                    args=[_, ast.Constant(value=str() as extra)],
+                ):
+                    required.add(extra)
+                case ast.AnnAssign(
+                    target=ast.Name(id="extra"),
+                    value=ast.Constant(value=str() as extra),
+                ):
+                    required.add(extra)
+
+    return hinted, required
+
+
+def test_extras_exist_and_the_ones_checked_are_mapped() -> None:
+    declared = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"][
+        "optional-dependencies"
+    ].keys()
+    mapped = set(EXTRAS.mapping.values())
+    hinted, required = _named_extras()
+
+    assert mapped | hinted | required <= declared
+    # `require` checks the imports mapped to an extra, so one without any checks nothing.
+    assert required <= mapped

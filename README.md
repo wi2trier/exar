@@ -11,18 +11,18 @@ Its core depends only on pydantic and OpenTelemetry, and cbrkit is an optional e
 exar implements the architecture of the paper [EXAR: A Unified Experience-Grounded Agentic Reasoning Architecture](https://doi.org/10.1007/978-3-031-96559-3_1) by Ralph Bergmann, Florian Brand, Mirko Lenz, and Lukas Malburg.
 The library uses standard terminology, the table maps the terms of the paper to exar.
 
-| EXAR paper                              | exar                                                                                                                          |
-| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| Short-Term Memory                       | a `Memory` per run, such as `InMemoryMemory` or a `FileMemory` over a scratch folder, plus the conversation of an agent       |
-| Long-Term Memory                        | `FileMemory` mounts with search indexes, `exar.cbrkit.StorageMemory` and `IndexMemory` over cbrkit storages                   |
-| Knowledge Unit                          | a `Document` (a file with frontmatter metadata) or a case, an `Retained` run                                                  |
-| Reasoning agents (retrieve, adapt, act) | an `Agent[I, O]`, such as a natively configured pydantic-ai agent (`exar.pydantic_ai.PydanticAiAgent`), or a tool             |
-| Verify agent                            | a pydantic-evals `Evaluator`, such as `KeyFacts`, assessing a trace into an `Assessment`                                      |
-| Orchestrator                            | a workflow, a `BpmnProcess[S]`, or a language model agent that delegates natively, run by `exar.agents.run`                   |
-| Meta Learner                            | `exar.experience.CbrCycle` (retrieve, reuse, revise, and retain assessed runs as cases) and `exar.eval.optimize`              |
-| Process-Oriented CBR                    | `ProcessReuse`, which adapts retrieved processes with `Substitute` or cbrkit's `Rewrite` and runs them as `BpmnProcess`       |
-| Reasoning trace                         | `Trace[I, O]`, the tree of OpenTelemetry spans of a run with typed accessors for the GenAI conventions                        |
-| Environment                             | tools with the `execute` effect, MCP and A2A servers, and the host, which approves actions the `Policy` asks about            |
+| EXAR paper                              | exar                                                                                                                    |
+| --------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| Short-Term Memory                       | a `Memory` per run, such as `InMemory` or a `Mounted` memory over a scratch folder, plus the conversation of an agent   |
+| Long-Term Memory                        | `Mounted` memories with search indexes, `exar.cbrkit.StorageMemory` and `IndexMemory` over cbrkit storages              |
+| Knowledge Unit                          | a `Document` (a file with frontmatter metadata) or a case, an `Assessment` of a run                                     |
+| Reasoning agents (retrieve, adapt, act) | an `Agent[I, O]`, such as a natively configured pydantic-ai agent (`exar.pydantic_ai.PydanticAiAgent`), or a tool       |
+| Verify agent                            | a pydantic-evals `Evaluator`, such as `KeyFacts`, assessing a trace into an `Assessment`                                |
+| Orchestrator                            | a workflow, a `BpmnProcess[S]`, or a language model agent that delegates natively, run by `exar.agents.run`             |
+| Meta Learner                            | `exar.experience.CbrCycle` (retrieve, reuse, revise, and retain assessed runs as cases) and `exar.eval.optimize`        |
+| Process-Oriented CBR                    | `ProcessReuse`, which adapts retrieved processes with `Substitute` or cbrkit's `Rewrite` and runs them as `BpmnProcess` |
+| Reasoning trace                         | `Trace[I, O]`, the tree of OpenTelemetry spans of a run with typed accessors for the GenAI conventions                  |
+| Environment                             | tools with the `execute` effect, MCP and A2A servers, and the host, which approves actions the `Policy` asks about      |
 
 ## Installation
 
@@ -32,11 +32,11 @@ uv add exar
 
 The extras add the integrations and ingestion backends:
 
-- `cbrkit`: Case-based reasoning with cbrkit: memories over its storages, retrieval metrics, and adaptations (`exar.cbrkit`), and the storage of experience (`StorageExperience`).
+- `cbrkit`: Case-based reasoning with cbrkit: memories over its storages, retrieval metrics, adaptations, and systems as tools (`exar.cbrkit`), and the experience of runs as a `cbrkit.system.System` (`StorageExperience`).
 - `bpmn`: BPMN processes read by cbrkit and run by pydantic-graph with conditions of simpleeval (`exar.bpmn`), and their reuse (`ProcessReuse`).
 - `pydantic-ai`: Natively configured pydantic-ai agents as exar agents, an effect gate, toolsets, and guards (`exar.pydantic_ai`).
 - `claude-agent-sdk`: Claude Agent SDK sessions and tools (`exar.claude_agent_sdk`).
-- `mcp`: Serving tools over MCP with FastMCP (`exar.mcp`), and with `pydantic-ai` supervised connections to external MCP servers (`exar.mcp_client`).
+- `mcp`: Serving tools over MCP with FastMCP (`exar.mcp`), and with `pydantic-ai` supervised connections to external MCP servers (`exar.pydantic_ai.mcp_client`).
 - `table`: DuckDB SQL over spreadsheets and delimited files (`exar.tools.table`).
 - `sql`: SQL tools for any SQLAlchemy database, typed selections and host-written statements (`exar.tools.sql`).
 - `http`: Tools for the operations of an OpenAPI document (`exar.tools.http`).
@@ -48,45 +48,50 @@ The extras add the integrations and ingestion backends:
 
 The tools that run a binary need it installed, which exar never bundles: `Ripgrep` needs `rg` and `Jq` needs `jq` (`exar.tools.files`).
 
-`import exar` gives every module, the integrations are imported on first access, such as `exar.pydantic_ai.PydanticAiAgent`, and a missing extra raises an `AttributeError` that names it.
+`import exar` loads no module, so an integration is imported by its own module, such as `import exar.pydantic_ai`.
+The names of an optional backend, such as `exar.ingest.Docling`, are imported on first access, and a missing extra raises an `AttributeError` that names it.
 
 ## Quickstart
 
 ### Agents and runs
 
 An agent handles a task of type `I` with an output of type `O`, by a language model, a deterministic function, a workflow, or a process.
-It is any async callable from a task to its output, and `FunctionAgent` adapts a plain function.
-`run` runs an agent on a task under a `RunConfig` and returns the `Trace` of the run, `run_async` is its async form.
-The frozen `RunConfig` holds what a host decides once: the required policy, where `allow_all` is the explicit choice of a run without restrictions, the approver, the `Limits`, and the redaction of spans.
+`run` runs an agent on a task under a `RunConfig` and returns the `Trace` of the run, `run_sync` is its synchronous twin.
+An agent is any coroutine function of the task or object with such an `async def __call__`.
+Agents, tools, approvals, and other components with effects are coroutine functions, while pure ones such as a `Policy`, `Redact`, or `Measure` are plain functions.
+The frozen `RunConfig` holds what a host decides once: the required policy, where `allow_all` is the explicit choice of a run without restrictions, the approver, the limits `max_depth` and `max_cost`, and the redaction of spans.
 `session` traces a run that the host drives, such as a streamed run of an agent framework, under the same config.
 
 ```python
->>> from exar.agents import FunctionAgent, RunConfig, run
+>>> from exar.agents import run_sync
+>>> from exar.typing import RunConfig
 >>> from exar.otel import agents, operation
 >>> from exar.policy import allow_all
->>> add = FunctionAgent(func=lambda x: x + 1)
->>> double = FunctionAgent(func=lambda x: 2 * x)
+>>> async def add(x: int) -> int:
+...     return x + 1
+>>> async def double(x: int) -> int:
+...     return 2 * x
 >>> anything = RunConfig(policy=allow_all)
->>> trace = run(double, 21, anything)
+>>> trace = run_sync(double, 21, anything)
 >>> trace.output, trace.root.name, operation(trace.root)
-(42, 'invoke_agent <lambda>', 'invoke_agent')
+(42, 'invoke_agent double', 'invoke_agent')
 
 ```
 
 An agent invokes other agents with `call`, which checks the invocation against the policy and the limits of the run and records it below the invoking agent.
-Only the traces a caller reads are recorded in memory, once per trace at the outermost invocation that wants one: `run`, `run_async`, and `session` record theirs, `traced` returns the trace of a nested invocation as its part of the trace it is in, and `call` only emits spans.
-Outside a run there is no policy, so `call` there traces a single agent, while invoking agents below it or `decide` raise a `RuntimeError`.
+Only the traces a caller reads are recorded in memory, once per trace at the outermost invocation that wants one: `run`, `run_sync`, and `session` record theirs, `invocation(..., record=True)` records one of a nested invocation as its part of the trace it is in, and `call` only emits spans.
+Outside a run there is no policy, so `call` there traces a single agent, while invoking agents below it or `policy_decision` raise a `RuntimeError`.
 A policy decides by the effect of an agent or a tool, which the `effect` decorator declares and which fails closed to `"execute"` if undeclared, or by its name: it allows the action, refuses it, or asks the `approve` callback of the host, and a refusal raises `Refused`.
 
 ```python
->>> from exar.agents import Limits, call
+>>> from exar.agents import call
 >>> from exar.typing import Action
 >>> from exar.policy import Rules
 >>> async def delegate(task: int) -> int:
 ...     return await call(double, task, name="double")
 >>> async def approve(action: Action) -> bool:
 ...     return action.depth <= 1
->>> trace = run(delegate, 21, RunConfig(policy=Rules(by_name={"double": "ask"}), approve=approve, limits=Limits(max_depth=3)))
+>>> trace = run_sync(delegate, 21, RunConfig(policy=Rules(by_name={"double": "ask"}), approve=approve, max_depth=3))
 >>> trace.output, agents(trace.root)
 (42, ('delegate', 'double'))
 
@@ -105,10 +110,10 @@ The functions of `exar.otel` parse the GenAI payload on demand into the dataclas
 ```
 
 Agents return their output alone, and exar counts what their model calls consumed beside them.
-Framework adapters count the usage of each model call as it returns (`exar.agents.spend`), such as the capability `CountUsage` of every pydantic-ai agent (see pydantic-ai), so what `Limits.max_cost` checks and `exar.agents.usage()` reports holds whatever spans a sampler drops or content they leave out.
-exar sets the counted usage of each invocation as `exar.usage.*` on its span, a namespace of its own so backends that add up `gen_ai.usage.*` count nothing twice, and `exar.otel.usage` reads it from there, while a span without it adds up the `chat`, `text_completion`, `generate_content`, and `embeddings` spans below it (`MODEL_CALLS`), so the usage of the root span covers the whole run, nested invocations and subagents of frameworks included, and a failed invocation counts what it consumed until it failed.
+Framework adapters count the usage of each model call as it returns (`exar.agents.spend`), such as the capability `CountUsage` of every pydantic-ai agent (see pydantic-ai), so what `RunConfig.max_cost` checks and `exar.agents.spent()` reports holds whatever spans a sampler drops or content they leave out.
+exar sets the counted usage of each invocation as `exar.usage.*` on its span, a namespace of its own so backends that add up `gen_ai.usage.*` count nothing twice, and `exar.otel.usage` reads it from there, while a span without it adds up the `chat`, `text_completion`, `generate_content`, and `embeddings` spans below it, so the usage of the root span covers the whole run, nested invocations and subagents of frameworks included, and a failed invocation counts what it consumed until it failed.
 The cost is a `Decimal` as pydantic-ai prices a call or as the `operation.cost` of a span reports it, and adds up the priced model calls, as pydantic-ai adds it up, while it is `None` until one is priced, so an unknown cost stays distinct from a free one.
-`Limits.max_cost` thus counts only priced calls and never refuses a model without a price, such as a self-hosted one, so the request and token limits of the framework, such as the `UsageLimits` of pydantic-ai, bound it instead.
+`max_cost` thus counts only priced calls and never refuses a model without a price, such as a self-hosted one, so the request and token limits of the framework, such as the `UsageLimits` of pydantic-ai, bound it instead.
 An agent that calls models without an adapter should count them with `spend` and emit their spans itself, ideally with `exar.otel.handler().inference(...)` of `opentelemetry.util.genai`.
 
 exar never replaces the tracer provider of the host: if one accepting span processors is configured, such as the SDK's or Logfire's, exar adds its capturing processor to it, so the spans also reach the exporters of the host, and otherwise it records into a provider of its own that is never registered globally (`exar.otel`).
@@ -118,11 +123,11 @@ Message content follows the upstream settings, `instrumentation(include_content=
 ### Workflows
 
 Workflows are agents that hold other agents, generic over their tasks and outputs, so they nest and mix with agents of any framework.
-Every one derives from `Workflow`, is traced as an `invoke_workflow` span, and has the effect `"read"` unless it changes something itself, such as `CbrCycle`, which retains experience and has the effect `"write"`, while every agent it invokes is checked on its own.
+Every one derives from `Workflow`, is traced as an `invoke_workflow` span, as is any agent that declares that `operation`, and has the effect `"read"` unless it changes something itself, such as `CbrCycle`, which retains experience and has the effect `"write"`, while every agent it invokes is checked on its own.
 
 ```python
 >>> from exar.workflows import Chain, Parallel
->>> run(Chain[int, int](agents=[add, double]), 1, anything).output, run(Parallel(agents=[add, double]), 3, anything).output
+>>> run_sync(Chain[int, int](agents=[add, double]), 1, anything).output, run_sync(Parallel(agents=[add, double]), 3, anything).output
 (4, [4, 6])
 
 ```
@@ -366,13 +371,13 @@ The tools name what the host owns, a database engine (`Sql`) or an HTTP client a
 ```json
 {
   "version": 1,
-  "policy": {"kind": "rules", "by_name": {"double": "ask"}},
-  "limits": {"max_depth": 3},
+  "policy": { "kind": "rules", "by_name": { "double": "ask" } },
+  "limits": { "max_depth": 3 },
   "tools": [
-    {"kind": "sql", "engine": "crm", "tables": ["customers"]},
-    {"kind": "case_base", "casebase": "cars.csv", "prefix": "cars_"}
+    { "kind": "sql", "engine": "crm", "tables": ["customers"] },
+    { "kind": "case_base", "casebase": "cars.csv", "prefix": "cars_" }
   ],
-  "workflows": {"pipeline": {"kind": "chain", "agents": ["add", "double"]}}
+  "workflows": { "pipeline": { "kind": "chain", "agents": ["add", "double"] } }
 }
 ```
 
@@ -561,7 +566,7 @@ exar adds native evaluators: `KeyFacts`, `AnswerabilityJudge` with a pydantic-ai
 - Complement the guard `LenientArguments`, `exar.pydantic_ai.notes`, and the compaction with the `RepairToolArguments`, `ClampOversizedMessages`, `ClearToolResults`, and `DeduplicateFileReads` capabilities of pydantic-ai-harness, which cover other slips, since the harness repairs only arguments that are invalid JSON, its reminders are request-scoped by default, which drops them from the cached prefix of later requests on providers that cannot clear them, and none of its compactions reacts to a context window the provider refused.
 - Record the model calls and tool executions of the Claude Agent SDK as OpenTelemetry spans in the trace.
 - An optional SpiffWorkflow integration for full BPMN with DMN, compensation, non-interrupting boundary events, and durable resume.
-- Chunked `FileMemory` indexing that fuses the hits of a document.
+- Chunked indexing of `Mounted` memories that fuses the hits of a document.
 - Mine processes from the traces of dynamic runs, such as of language model agents that delegate, as cases for `ProcessReuse`.
 - Adapt processes by replacing fragments with those of other cases, beyond substituting agents and rewriting by a language model.
 - Dynamic planning, programmatic prompt optimization beyond `exar.eval.optimize`, and explanations of traces.

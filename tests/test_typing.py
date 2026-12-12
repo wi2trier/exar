@@ -71,14 +71,21 @@ def _imports(path: Path) -> set[str]:
     }
 
 
-def test_core_depends_on_the_standard_library_only() -> None:
+def test_core_depends_on_the_standard_library_and_anyio_only() -> None:
     root = Path(exar.__file__).parent
 
-    for name in ("typing.py", "errors.py"):
+    for name in (
+        "typing.py",
+        "errors.py",
+        "_shared/aio.py",
+        "_shared/changes.py",
+        "_shared/errors.py",
+    ):
         foreign = {
             module
-            for module in _imports(root / name) - {".typing"}
-            if module.split(".")[0] not in sys.stdlib_module_names
+            for module in _imports(root / name)
+            - {".typing", "._shared.aio", "._shared.changes", "._shared.errors"}
+            if module.split(".")[0] not in sys.stdlib_module_names | {"anyio"}
         }
 
         assert foreign == set(), name

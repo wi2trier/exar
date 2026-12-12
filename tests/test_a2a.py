@@ -1,8 +1,8 @@
-import asyncio
 from collections.abc import Callable
 from contextlib import AsyncExitStack
 from typing import Any
 
+import anyio
 import httpx
 import pytest
 from a2a.types import AgentCapabilities, AgentCard, AgentInterface
@@ -11,17 +11,15 @@ from starlette.requests import Request
 
 from exar import otel
 from exar.a2a import A2aAgent, app
-from exar.agents import FunctionAgent, RunConfig, call, run_async, spend
+from exar.agents import call, run, spend
 from exar.errors import AgentError
-from exar.otel import Usage
 from exar.policy import Rules, allow_all
-from exar.text import TEXT
-from exar.typing import Action, Agent, Policy, Trace
+from exar.typing import Action, Agent, Policy, RunConfig, Trace, Usage
 
 URL = "http://remote"
 
 
-def double(data: dict[str, float]) -> float:
+async def double(data: dict[str, float]) -> float:
     return 2 * data["value"]
 
 
@@ -36,7 +34,8 @@ async def spending(task: str, /) -> str:
 
 
 async def guarded(task: str, /) -> str:
-    delete = FunctionAgent[str, str](func=lambda path: f"deleted {path}")
+    async def delete(path: str) -> str:
+        return f"deleted {path}"
 
     return await call(delete, task, name="delete")
 
@@ -68,7 +67,7 @@ async def serve(
     wait: float = 600,
     approvals: int = 100,
     task_type: type[Any] = str,
-    output: TypeAdapter[Any] = TEXT,
+    output: TypeAdapter[Any] | None = None,
     on_trace: Callable[[Trace[Any, Any]], object] | None = None,
 ) -> A2aAgent[Any, Any]:
     """Serves an agent and returns a client agent for it, calling as *caller*."""
@@ -101,23 +100,21 @@ async def test_remote_agent(caplog: pytest.LogCaptureFixture) -> None:
     async with AsyncExitStack() as stack:
         remote = await serve(
             stack,
-            FunctionAgent(func=double),
+            double,
             task_type=dict[str, float],
             output=TypeAdapter(float),
             on_trace=served.append,
         )
-        trace = await run_async(remote, {"value": 21}, RunConfig(policy=allow_all))
-        spent = await run_async(
+        trace = await run(remote, {"value": 21}, RunConfig(policy=allow_all))
+        spent = await run(
             await serve(stack, spending), "go", RunConfig(policy=allow_all)
         )
 
         with pytest.raises(AgentError, match="Invalid task"):
-            await run_async(remote, {"value": "many"}, RunConfig(policy=allow_all))
+            await run(remote, {"value": "many"}, RunConfig(policy=allow_all))
 
         with pytest.raises(AgentError, match="The run failed$"):
-            await run_async(
-                await serve(stack, failing), "go", RunConfig(policy=allow_all)
-            )
+            await run(await serve(stack, failing), "go", RunConfig(policy=allow_all))
 
     assert trace.output == 42
     assert [t.output for t in served] == [42]
@@ -133,12 +130,12 @@ async def test_a_card_cannot_redirect_the_requests() -> None:
         remote = await serve(stack, failing, served=card("http://elsewhere"))
 
         with pytest.raises(AgentError, match="no interface"):
-            await run_async(remote, "go", RunConfig(policy=allow_all))
+            await run(remote, "go", RunConfig(policy=allow_all))
 
 
 async def test_a_task_waits_for_its_answer_for_a_bounded_time() -> None:
     async def late(action: Action) -> bool:
-        await asyncio.sleep(0.1)
+        await anyio.sleep(0.1)
 
         return True
 
@@ -148,7 +145,7 @@ async def test_a_task_waits_for_its_answer_for_a_bounded_time() -> None:
         )
 
         with pytest.raises(AgentError, match="waited too long"):
-            await run_async(remote, "a.md", RunConfig(policy=allow_all, approve=late))
+            await run(remote, "a.md", RunConfig(policy=allow_all, approve=late))
 
 
 async def test_the_approvals_of_an_invocation_are_bounded() -> None:
@@ -158,7 +155,7 @@ async def test_the_approvals_of_an_invocation_are_bounded() -> None:
         )
 
         with pytest.raises(AgentError, match="more than 0 approvals"):
-            await run_async(remote, "a.md", RunConfig(policy=allow_all, approve=allow))
+            await run(remote, "a.md", RunConfig(policy=allow_all, approve=allow))
 
 
 @pytest.mark.parametrize("approved", [True, False])
@@ -172,7 +169,7 @@ async def test_remote_ask_reaches_local_approver(approved: bool) -> None:
 
     async with AsyncExitStack() as stack:
         remote = await serve(stack, guarded, Rules(by_name={"delete": "ask"}))
-        trace = run_async(remote, "a.md", RunConfig(policy=allow_all, approve=approve))
+        trace = run(remote, "a.md", RunConfig(policy=allow_all, approve=approve))
 
         if approved:
             assert (await trace).output == "deleted a.md"
@@ -197,7 +194,7 @@ async def test_an_unauthenticated_request_runs_nothing() -> None:
         remote = await serve(stack, record, caller="")
 
         with pytest.raises(Exception, match="authenticates no principal"):
-            await run_async(remote, "go", RunConfig(policy=allow_all))
+            await run(remote, "go", RunConfig(policy=allow_all))
 
     assert ran == []
 
@@ -206,19 +203,21 @@ async def allow(action: Action) -> bool:
     return True
 
 
+async def echo(task: Any, /) -> Any:
+    return task
+
+
 async def test_json_tasks_arrive_as_sent_and_empty_ones_are_refused() -> None:
     async with AsyncExitStack() as stack:
         remote = await serve(
             stack,
-            FunctionAgent(func=lambda task: task),
+            echo,
             task_type=object,
             output=TypeAdapter(object),
         )
         task = {"n": 5, "big": 2**60, "xs": [1.5, None]}
 
-        assert (
-            await run_async(remote, task, RunConfig(policy=allow_all))
-        ).output == task
+        assert (await run(remote, task, RunConfig(policy=allow_all))).output == task
 
         with pytest.raises(AgentError, match="empty text"):
-            await run_async(remote, "", RunConfig(policy=allow_all))
+            await run(remote, "", RunConfig(policy=allow_all))

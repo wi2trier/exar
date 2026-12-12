@@ -1,11 +1,11 @@
-from exar.policy import EffectPolicy, Rules, Strictest
+from exar.policy import Effect, Rules, Strictest
 from exar.typing import Action
 
 
 def test_strictest() -> None:
     policy = Strictest(
         policies=(
-            EffectPolicy(write="allow"),
+            Effect(write="allow"),
             Rules(by_name={"mail": "deny"}, default="ask"),
         )
     )

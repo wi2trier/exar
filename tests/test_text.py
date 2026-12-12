@@ -1,6 +1,15 @@
+from xml.etree import ElementTree
+
 import pytest
 
-from exar.text import LineClip, decode, fit_window, tagged, truncate_middle
+from exar.text import (
+    LineClip,
+    decode,
+    fit_window,
+    parse_xml,
+    tagged,
+    truncate_middle,
+)
 
 GERMAN = "Benutzer = Jörg Müller\nBeschreibung = Übersicht der Geschäftsprozesse\n"
 
@@ -86,3 +95,10 @@ def test_fit_window_measures_lines_as_clipped() -> None:
 
     assert window.end == 2
     assert window.hints() == []
+
+
+def test_parse_xml_refuses_a_dtd() -> None:
+    assert parse_xml(b"<a/>").tag == "a"
+
+    with pytest.raises(ElementTree.ParseError):
+        parse_xml(b'<!DOCTYPE a [<!ENTITY x "y">]><a>&x;</a>')

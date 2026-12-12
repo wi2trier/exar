@@ -1,15 +1,18 @@
 from collections.abc import Sequence
+from pathlib import Path
 
 import pytest
+from pydantic import TypeAdapter, ValidationError
 
 from exar import otel
-from exar.agents import FunctionAgent, Limits, RunConfig, call, run
-from exar.errors import Refused
-from exar.policy import EffectPolicy, Rules, allow_all
+from exar.agents import call, run_sync
+from exar.errors import Refused, UnknownName
+from exar.policy import Effect, Rules, allow_all
 from exar.tools import effect
-from exar.typing import Action, Verdict
+from exar.typing import Action, RunConfig, Verdict
 from exar.workflows import (
     Attempt,
+    Bpmn,
     Chain,
     EvaluateOptimize,
     Grounded,
@@ -19,64 +22,62 @@ from exar.workflows import (
 )
 
 
-def classify(x: int) -> str:
+async def classify(x: int) -> str:
     return "even" if x % 2 == 0 else "odd"
 
 
 @effect("read")
-def half(x: int) -> int:
+async def half(x: int) -> int:
     return x // 2
 
 
-def triple(x: int) -> int:
+async def triple(x: int) -> int:
     return 3 * x + 1
 
 
-def total(xs: Sequence[int]) -> int:
+async def total(xs: Sequence[int]) -> int:
     return sum(xs)
 
 
-def improve(draft: Attempt[None, int] | None) -> int:
+async def improve(draft: Attempt[None, int] | None) -> int:
     return draft.output + 1 if draft is not None else 1
 
 
-def judge(attempt: Attempt[None, int]) -> Verdict:
+async def judge(attempt: Attempt[None, int]) -> Verdict:
     return Verdict(score=attempt.output / 10, passed=attempt.output >= 3)
 
 
-def search(query: str) -> list[str]:
+async def search(query: str) -> list[str]:
     return [f"doc about {query}"]
 
 
-def answer(grounded: Grounded[str, list[str]]) -> str:
+async def answer(grounded: Grounded[str, list[str]]) -> str:
     return f"{grounded['query']}: {grounded['context'][0]}"
 
 
-HALF, TRIPLE = FunctionAgent(func=half), FunctionAgent(func=triple)
+HALF, TRIPLE = half, triple
 
 
 def test_workflows() -> None:
-    route = Route(
-        classifier=FunctionAgent(func=classify), routes={"even": HALF, "odd": TRIPLE}
-    )
+    route = Route(classifier=classify, routes={"even": HALF, "odd": TRIPLE})
 
-    assert [run(route, x, RunConfig(policy=allow_all)).output for x in (4, 3)] == [
+    assert [run_sync(route, x, RunConfig(policy=allow_all)).output for x in (4, 3)] == [
         2,
         10,
     ]
     assert (
-        run(
-            Chain(agents=[Parallel(agents=[HALF, TRIPLE]), FunctionAgent(func=total)]),
+        run_sync(
+            Chain(agents=[Parallel(agents=[HALF, TRIPLE]), total]),
             4,
             RunConfig(policy=allow_all),
         ).output
         == 15
     )
     assert (
-        run(
+        run_sync(
             EvaluateOptimize(
-                generator=FunctionAgent(func=improve),
-                evaluator=FunctionAgent(func=judge),
+                generator=improve,
+                evaluator=judge,
                 max_rounds=5,
             ),
             None,
@@ -85,10 +86,8 @@ def test_workflows() -> None:
         == 3
     )
     assert (
-        run(
-            Rag(
-                retrieve=FunctionAgent(func=search), generate=FunctionAgent(func=answer)
-            ),
+        run_sync(
+            Rag(retrieve=search, generate=answer),
             "cbr",
             RunConfig(policy=allow_all),
         ).output
@@ -98,7 +97,7 @@ def test_workflows() -> None:
 
 def test_nested_trace_policy_and_limits() -> None:
     pipeline = Chain(agents=[HALF, Chain(agents=[TRIPLE])])
-    trace = run(pipeline, 8, RunConfig(policy=allow_all))
+    trace = run_sync(pipeline, 8, RunConfig(policy=allow_all))
     [first, nested] = trace.root.children
 
     assert trace.output == 13
@@ -114,10 +113,10 @@ def test_nested_trace_policy_and_limits() -> None:
     )
 
     with pytest.raises(Refused, match="maximum depth"):
-        run(pipeline, 8, RunConfig(policy=allow_all, limits=Limits(max_depth=1)))
+        run_sync(pipeline, 8, RunConfig(policy=allow_all, max_depth=1))
 
     with pytest.raises(Refused, match="denied agent 'triple'"):
-        run(pipeline, 8, RunConfig(policy=Rules(by_name={"triple": "ask"})))
+        run_sync(pipeline, 8, RunConfig(policy=Rules(by_name={"triple": "ask"})))
 
     asked: list[Action] = []
 
@@ -128,8 +127,8 @@ def test_nested_trace_policy_and_limits() -> None:
 
     # Undeclared effects fail closed: the policy asks about `triple`, but not about `half` or the workflows.
     assert (
-        run(
-            pipeline, 8, RunConfig(policy=EffectPolicy(execute="ask"), approve=approve)
+        run_sync(
+            pipeline, 8, RunConfig(policy=Effect(execute="ask"), approve=approve)
         ).output
         == 13
     )
@@ -137,7 +136,8 @@ def test_nested_trace_policy_and_limits() -> None:
 
 
 async def test_an_invocation_outside_a_run_decides_nothing_below_it() -> None:
-    leaf = FunctionAgent(func=len)
+    async def leaf(x: str) -> int:
+        return len(x)
 
     assert await call(leaf, "abc") == 3
 
@@ -146,12 +146,12 @@ async def test_an_invocation_outside_a_run_decides_nothing_below_it() -> None:
 
 
 def test_parallel_raises_the_first_failure() -> None:
-    def boom(x: int) -> int:
+    async def boom(x: int) -> int:
         raise KeyError(x)
 
     with pytest.raises(KeyError):
-        run(
-            Parallel(agents=[HALF, FunctionAgent(func=boom)]),
+        run_sync(
+            Parallel(agents=[HALF, boom]),
             4,
             RunConfig(policy=allow_all),
         )
@@ -160,7 +160,37 @@ def test_parallel_raises_the_first_failure() -> None:
 def test_evaluate_optimize_needs_a_round() -> None:
     with pytest.raises(ValueError, match="max_rounds"):
         EvaluateOptimize(
-            generator=FunctionAgent(func=improve),
-            evaluator=FunctionAgent(func=judge),
+            generator=improve,
+            evaluator=judge,
             max_rounds=0,
         )
+
+
+def test_bpmn_check_reads_only_the_selected_process(tmp_path: Path) -> None:
+    file = tmp_path / "flow.bpmn"
+    file.write_text(
+        '<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL">'
+        '<process id="a"><startEvent id="a0"/><task id="a1" name="half"/><endEvent id="a2"/>'
+        '<sequenceFlow id="af0" sourceRef="a0" targetRef="a1"/>'
+        '<sequenceFlow id="af1" sourceRef="a1" targetRef="a2"/></process>'
+        '<process id="b"><startEvent id="b0"/><task id="b1" name="later"/><endEvent id="b2"/>'
+        '<sequenceFlow id="bf0" sourceRef="b0" targetRef="b1"/>'
+        '<sequenceFlow id="bf1" sourceRef="b1" targetRef="b2"/></process>'
+        "</definitions>"
+    )
+
+    Bpmn(file=file, process="a", agents={"half": HALF}).check(["later"])
+
+    with pytest.raises(UnknownName, match="later"):
+        Bpmn(file=file, process="b", agents={"half": HALF}).check(["later"])
+
+
+def test_chain_resolves_agent_names_from_the_validation_context() -> None:
+    chain = TypeAdapter(Chain[int, int]).validate_python(
+        {"agents": ["half", "half"]}, context={"agents": {"half": HALF}}
+    )
+
+    assert run_sync(chain, 8, RunConfig(policy=allow_all)).output == 2
+
+    with pytest.raises(ValidationError, match="half"):
+        TypeAdapter(Chain[int, int]).validate_python({"agents": ["half"]})

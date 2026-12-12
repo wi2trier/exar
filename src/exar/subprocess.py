@@ -1,59 +1,41 @@
-"""The subprocess runner and the typed async wrappers of the command line tools `rg` and `jq` that share it.
+"""The subprocess runner.
 
 `run` stops a child at the time, CPU, memory, file size, and output of its `ProcessLimits`,
 and `require` checks that a binary is installed, so a tool that needs one fails when it is built and not on every call.
-The wrappers raise a `CommandFailed` the model can read for every failure of their binary.
 """
 
-import asyncio
-import base64
 import contextlib
 import functools
 import json
-import logging
 import os
-import re
 import shutil
 import signal
+import subprocess
 import sys
 from collections.abc import Callable, Container, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from itertools import batched
+from functools import lru_cache
 from pathlib import Path
-from typing import Literal
 
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    JsonValue,
-    RootModel,
-    TypeAdapter,
-    ValidationError,
-)
+import anyio
+from anyio.abc import ByteReceiveStream, ByteSendStream, Process
+from pydantic import JsonValue
 
-from .helpers import shield_to_completion
-from .text import decode, os_reason
+from ._shared.aio import gather, shielded, task_group
 
 __all__ = [
-    "CommandFailed",
+    "DEFAULT_LIMITS",
     "OutputTooLarge",
     "ProcessLimits",
-    "RgLine",
-    "RgMatch",
     "SubprocessError",
     "SubprocessResult",
-    "jq_filter",
     "require",
-    "rg_count",
-    "rg_search",
     "run",
     "sanitized_env",
 ]
 
-logger = logging.getLogger(__name__)
 
-
-@functools.cache
+@lru_cache(maxsize=64)
 def require(binary: str, /) -> str:
     """The path of an installed binary, looked up once per process unless it is missing.
 
@@ -125,11 +107,11 @@ class ProcessLimits:
         return ["/bin/sh", "-c", script, "sh", *args]
 
 
-_DEFAULT_LIMITS = ProcessLimits()
+DEFAULT_LIMITS = ProcessLimits()
 """The limits of a call that names none, shared since they are frozen."""
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SubprocessResult:
     """Captured output of a completed subprocess."""
 
@@ -138,23 +120,14 @@ class SubprocessResult:
     returncode: int
 
     @property
-    def stdout_text(self) -> str:
-        """Decode stdout as UTF-8."""
-        return self.stdout.decode("utf-8", errors="replace")
-
-    @property
     def stderr_text(self) -> str:
         """Decode stderr as UTF-8."""
         return self.stderr.decode("utf-8", errors="replace")
 
-    def stdout_json[T](self, type_: type[T]) -> T:
-        """Parse stdout as JSON and validate it against *type_*."""
-        return TypeAdapter(type_).validate_json(self.stdout)
-
     def stdout_ndjson(self) -> Iterator[JsonValue]:
         """Parse stdout as newline-delimited JSON (one object per line).
 
-        Split on the raw bytes rather than :attr:`stdout_text`: a large result
+        Split on the raw bytes rather than on decoded text: a large result
         set would otherwise be copied twice at full size, and ``str`` splits on
         more separators than JSON treats as line breaks.
         """
@@ -177,19 +150,10 @@ class SubprocessError(Exception):
         )
 
 
-class CommandFailed(Exception):
-    """Raised by the wrappers of a command line tool when it fails, worded for the model.
-
-    Its own type, so a caller turns only this into a retry,
-    never a bug that surfaces as some other error.
-    """
-
-
 class OutputTooLarge(Exception):
     """Raised when a subprocess writes more than `ProcessLimits.output` bytes, after it is killed."""
 
     def __init__(self, limit: int) -> None:
-        self.limit = limit
         super().__init__(f"output exceeds {limit} bytes")
 
 
@@ -198,7 +162,7 @@ _STDERR_BYTES = 64 * 1024
 """Bytes of standard error kept, the rest is read and dropped so the child never blocks on it."""
 
 
-def _kill(proc: asyncio.subprocess.Process, *, group: bool) -> None:
+def _kill(proc: Process, *, group: bool) -> None:
     """Kill a child, with the process group it leads if *group*, so its own children die too.
 
     The group is killed even once the child exited, since a child of its own may still hold its output,
@@ -212,25 +176,22 @@ def _kill(proc: asyncio.subprocess.Process, *, group: bool) -> None:
             proc.kill()
 
 
-async def _feed(stream: asyncio.StreamWriter | None, data: bytes | None) -> None:
+async def _feed(stream: ByteSendStream | None, data: bytes | None) -> None:
     """Write *data* to the child and close its input, which a child that stopped reading may refuse."""
     if stream is None:
         return
 
     try:
-        if data:
-            stream.write(data)
-            await stream.drain()
+        async with stream:
+            if data:
+                await stream.send(data)
 
-        stream.close()
-        await stream.wait_closed()
-
-    except BrokenPipeError, ConnectionResetError:
+    except anyio.BrokenResourceError, BrokenPipeError, ConnectionResetError:
         pass
 
 
 async def _collect(
-    stream: asyncio.StreamReader | None,
+    stream: ByteReceiveStream | None,
     limit: int | None,
     *,
     overflow: Callable[[], None] | None = None,
@@ -246,7 +207,7 @@ async def _collect(
     buffer = bytearray()
     overflowed = False
 
-    while chunk := await stream.read(_CHUNK):
+    async for chunk in stream:
         kept = chunk if limit is None else chunk[: max(limit - len(buffer), 0)]
         buffer += kept
 
@@ -266,9 +227,8 @@ async def run(
     stdin: bytes | None = None,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
-    check: bool = True,
     allowed_returncodes: Container[int] = (),
-    limits: ProcessLimits = _DEFAULT_LIMITS,
+    limits: ProcessLimits = DEFAULT_LIMITS,
     own_group: bool = True,
 ) -> SubprocessResult:
     """Run a CLI command asynchronously and capture its output.
@@ -283,9 +243,8 @@ async def run(
         stdin: Bytes to pipe to stdin.
         cwd: Working directory.
         env: Environment of the child, the server's own when ``None``.
-        check: Raise SubprocessError on unexpected return code.
-        allowed_returncodes: Additional return codes besides 0 that are
-            acceptable (e.g., rg returns 1 for "no matches").
+        allowed_returncodes: Return codes besides 0 that are acceptable,
+            such as 1 of rg for "no matches".
         limits: Time, CPU, memory, and output the child may use.
         own_group: Whether the child leads a process group of its own, killed with its children.
             Otherwise it joins the group of the caller and is killed alone,
@@ -295,14 +254,11 @@ async def run(
     Raises:
         TimeoutError: If the child outlives `limits.timeout`, after it is killed.
         OutputTooLarge: If it writes more than `limits.output` bytes, after it is killed.
+        SubprocessError: If it exits with a code other than 0 and those of `allowed_returncodes`.
     """
-    proc = await asyncio.create_subprocess_exec(
-        *limits.command([str(a) for a in args]),
-        stdin=asyncio.subprocess.PIPE
-        if stdin is not None
-        else asyncio.subprocess.DEVNULL,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
+    proc = await anyio.open_process(
+        limits.command([str(a) for a in args]),
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
         cwd=cwd,
         env=env,
         # Not `process_group`, which uvloop rejects.
@@ -310,20 +266,23 @@ async def run(
     )
 
     try:
-        async with asyncio.timeout(limits.timeout):
-            (stdout, overflowed), (stderr, _), _ = await asyncio.gather(
-                _collect(
-                    proc.stdout,
-                    limits.output,
-                    overflow=lambda: _kill(proc, group=own_group),
-                ),
-                _collect(proc.stderr, _STDERR_BYTES),
-                _feed(proc.stdin, stdin),
-            )
-            returncode = await proc.wait()
+        with anyio.fail_after(limits.timeout):
+            async with task_group() as group:
+                group.start_soon(_feed, proc.stdin, stdin)
+                (stdout, overflowed), (stderr, _) = await gather(
+                    lambda collect: collect(),
+                    [
+                        functools.partial(
+                            _collect,
+                            proc.stdout,
+                            limits.output,
+                            overflow=lambda: _kill(proc, group=own_group),
+                        ),
+                        functools.partial(_collect, proc.stderr, _STDERR_BYTES),
+                    ],
+                )
 
-        if overflowed and limits.output is not None:
-            raise OutputTooLarge(limits.output)
+            returncode = await proc.wait()
 
     except BaseException:
         # Never leave the child running when the await is interrupted.
@@ -331,416 +290,20 @@ async def run(
         # and reaping it to completion, even through a further cancel,
         # keeps it from lingering as a zombie with its pipes still open.
         _kill(proc, group=own_group)
-        await shield_to_completion(proc.wait())
+        _ = await shielded(proc.wait())
 
         raise
 
+    # The group was killed on overflow and the child is reaped, so its id may name another group by now.
+    if overflowed and limits.output is not None:
+        raise OutputTooLarge(limits.output)
+
     result = SubprocessResult(stdout=stdout, stderr=stderr, returncode=returncode)
 
-    if check and returncode != 0 and returncode not in allowed_returncodes:
+    if returncode != 0 and returncode not in allowed_returncodes:
         raise SubprocessError(result)
 
     return result
-
-
-@dataclass(slots=True, frozen=True)
-class RgLine:
-    """A single line in a match block with its match/context classification."""
-
-    line_number: int
-    text: str
-    is_match: bool
-    match_start: int | None = None
-    """Character offset of the first match in *text*, ``None`` for context."""
-
-
-@dataclass(slots=True, frozen=True)
-class RgMatch:
-    """A match block from ripgrep, at least one matching line plus any
-    surrounding context lines that ripgrep grouped with it."""
-
-    # Relative to the search root, which is where ripgrep was run.
-    path: str
-    lines: tuple[RgLine, ...]
-
-
-def _decode(raw: bytes) -> str | None:
-    """Bytes ripgrep reported as text, ``None`` where they are not text at all."""
-    decoded = decode(raw)
-    return decoded.text if decoded is not None else None
-
-
-class _RgText(BaseModel):
-    """ripgrep's "arbitrary data" object, in either form it is emitted in.
-
-    ripgrep fills in ``text`` only for valid UTF-8 and falls back to base64
-    ``bytes`` for everything else, such as a line out of a Latin-1 file or a
-    filename the filesystem never validated.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    text: str | None = None
-    bytes: str | None = None
-
-    def decode(self) -> str | None:
-        """Return the value as text, decoding the base64 fallback.
-
-        The fallback goes through the shared decoder, so legacy Western
-        content reads back as text instead of being lost.  ``None`` means
-        neither form was filled in, or the bytes are not text at all.
-        """
-        if self.text is not None:
-            return self.text
-        if self.bytes is None:
-            return None
-
-        try:
-            raw = base64.b64decode(self.bytes)
-        except ValueError:
-            return None
-
-        return _decode(raw)
-
-
-class _RgSubmatch(BaseModel):
-    """Where one match sits in its line, as a byte offset."""
-
-    model_config = ConfigDict(frozen=True)
-
-    start: int
-
-
-class _RgLineData(BaseModel):
-    """The payload of a ``match`` or ``context`` event."""
-
-    model_config = ConfigDict(frozen=True)
-
-    path: _RgText
-    lines: _RgText
-    line_number: int
-    submatches: tuple[_RgSubmatch, ...] = ()
-
-    def match_start(self) -> int | None:
-        """The first match's offset in characters rather than ripgrep's bytes.
-
-        ``None`` for a context line, and for a line ripgrep could only hand
-        over as bytes, whose decoded characters no longer line up with them.
-        """
-        if not self.submatches or self.lines.text is None:
-            return None
-
-        start = self.submatches[0].start
-
-        if self.lines.text.isascii():
-            return start
-
-        return len(self.lines.text.encode()[:start].decode(errors="ignore"))
-
-
-class _RgLineEvent(BaseModel):
-    """An event carrying one matching or surrounding line."""
-
-    model_config = ConfigDict(frozen=True)
-
-    type: Literal["match", "context"]
-    data: _RgLineData
-
-
-class _RgBoundaryEvent(BaseModel):
-    """An event that only delimits blocks, whose payload is of no interest."""
-
-    model_config = ConfigDict(frozen=True)
-
-    type: Literal["begin", "end", "context_separator", "summary"]
-
-
-class _RgEvent(RootModel[_RgLineEvent | _RgBoundaryEvent]):
-    """Either kind of event, by its `type`."""
-
-
-def _parse_event(raw: JsonValue) -> _RgLineEvent | _RgBoundaryEvent | None:
-    """Validate one decoded JSON line into a typed event.
-
-    ``None`` for anything this wrapper does not model, which the caller
-    skips: an event a future ripgrep adds, or a record whose payload does not
-    fit, costs that line rather than every result of the search.
-    """
-    try:
-        return _RgEvent.model_validate(raw).root
-    except ValidationError:
-        return None
-
-
-_FILES_PER_RUN = 1_000
-"""Most files one search names, which keeps its command line far below ``ARG_MAX``."""
-
-
-def _matching(*, case_sensitive: bool, literal: bool) -> list[str]:
-    """The flags that decide how the pattern matches."""
-    args: list[str] = []
-
-    if not case_sensitive:
-        args.append("--ignore-case")
-
-    if literal:
-        args.append("--fixed-strings")
-
-    return args
-
-
-async def rg_count(
-    pattern: str,
-    root: Path,
-    *,
-    glob: str | None = None,
-    case_sensitive: bool = False,
-    literal: bool = False,
-    exclude_dirs: tuple[str, ...] = (),
-    limits: ProcessLimits = _DEFAULT_LIMITS,
-) -> dict[str, int]:
-    """Count the matching lines of every file below *root*, by path relative to it.
-
-    ripgrep runs with *root* as its working directory rather than being
-    handed it as an argument, because that is what anchors a glob: ripgrep
-    matches a glob carrying a slash against the path relative to the working
-    directory, so ``reports/*.txt`` passed beside an absolute root was tested
-    against ``/…/workspace/user:x/reports/note.txt`` and could never match,
-    while a slashless ``*.md`` matched by basename and appeared to work.  The
-    reported paths come back relative to *root* for the same reason.
-
-    Args:
-        pattern: Regex pattern to search for.
-        root: Directory to search, which is also what every glob and every
-            reported path is relative to.
-        glob: Only search files matching this glob, either by basename
-            (``"*.md"``) or anchored at *root* (``"reports/*.txt"``).
-        case_sensitive: When ``False`` (the default), search
-            case-insensitively.  When ``True``, match case exactly.
-        literal: When ``True``, treat *pattern* as a fixed string rather
-            than a regular expression.
-        exclude_dirs: Directory names to skip anywhere in the tree
-            (e.g. ``("node_modules", ".git")``).
-        limits: Time, CPU, memory, and output ripgrep may use.
-
-    Raises:
-        CommandFailed: If ripgrep fails, mostly on a pattern it cannot parse,
-            or its output exceeds the limit.
-    """
-    args: list[str | Path] = [
-        "rg",
-        "--no-config",
-        "--count",
-        "--null",
-        *_matching(case_sensitive=case_sensitive, literal=literal),
-    ]
-
-    if glob:
-        args.extend(["--glob", glob])
-
-    for excluded in exclude_dirs:
-        args.extend(["--glob", f"!**/{excluded}/**"])
-
-    args.extend(["--", pattern, "."])
-
-    # rg exits 1 when there are no matches, which is no error, and 2 for a file
-    # it could not read as well as for a pattern it could not parse, which only
-    # the former survives with counts.  An explicitly given target is searched
-    # whatever the ignore files say, and `.` is as explicit as an absolute path,
-    # so a workspace under an ignored directory (`data/` in the dev tree) stays searchable.
-    try:
-        result = await run(
-            args,
-            allowed_returncodes=(1, 2),
-            cwd=root,
-            env=sanitized_env(),
-            limits=limits,
-        )
-
-    except OutputTooLarge as exc:
-        raise CommandFailed(
-            f"rg failed: {exc}, narrow the pattern or the glob"
-        ) from exc
-
-    except (SubprocessError, TimeoutError, OSError) as exc:
-        raise CommandFailed(_failure("rg", exc)) from exc
-
-    if result.returncode == 2:
-        if not result.stdout:
-            raise CommandFailed(f"rg failed: {result.stderr_text.strip()}")
-
-        logger.warning(
-            "rg skipped files below %s: %s", root, result.stderr_text.strip()
-        )
-
-    counts: dict[str, int] = {}
-
-    # `--null` ends a path with NUL and a count with a newline, which a path may hold too,
-    # so the output is read as `path NUL count NL` pairs rather than as lines.
-    raw, *fields = result.stdout.split(b"\0")
-
-    for field in fields:
-        count, _, following = field.partition(b"\n")
-
-        # `.` is the target, so every path arrives spelled `./<relative>`.
-        if (path := _decode(raw)) is not None:
-            counts[path.removeprefix("./")] = int(count)
-
-        raw = following
-
-    return counts
-
-
-def _block(path: str | None, lines: list[RgLine]) -> Iterator[RgMatch]:
-    """The block of *lines* under *path*, or none before the first line."""
-    if lines and path is not None:
-        yield RgMatch(path=path, lines=tuple(lines))
-
-
-def _blocks(result: SubprocessResult, *, context_lines: int) -> Iterator[RgMatch]:
-    """The match blocks of one ``--json`` run."""
-    block_lines: list[RgLine] = []
-    block_path: str | None = None
-
-    for raw in result.stdout_ndjson():
-        event = _parse_event(raw)
-
-        if not isinstance(event, _RgLineEvent):
-            if event is None:
-                logger.debug("Skipping unmodelled ripgrep event: %r", raw)
-
-            yield from _block(block_path, block_lines)
-            block_lines = []
-            block_path = None
-            continue
-
-        line_path = event.data.path.decode()
-        text = event.data.lines.decode()
-
-        if line_path is None or text is None:
-            logger.debug("Skipping undecodable ripgrep line: %r", raw)
-            continue
-
-        is_match = event.type == "match"
-
-        # Without --context, consecutive matches have no separator,
-        # so flush the previous block before starting a new one.
-        if is_match and context_lines == 0:
-            yield from _block(block_path, block_lines)
-            block_lines = []
-
-        block_path = line_path
-        block_lines.append(
-            RgLine(
-                line_number=event.data.line_number,
-                # Strip the terminator in both spellings: a CRLF source would
-                # otherwise carry a carriage return into every formatted line.
-                text=text.rstrip("\r\n"),
-                is_match=is_match,
-                match_start=event.data.match_start(),
-            )
-        )
-
-    yield from _block(block_path, block_lines)
-
-
-def _failure(binary: str, error: SubprocessError | TimeoutError | OSError, /) -> str:
-    """Why a run of a binary failed, as the model reads it.
-
-    Examples:
-        >>> _failure("jq", TimeoutError())
-        'jq failed: timed out'
-    """
-    match error:
-        case SubprocessError():
-            return f"{binary} failed: {error.result.stderr_text.strip()}"
-
-        case TimeoutError():
-            return f"{binary} failed: timed out"
-
-        case OSError():
-            return f"{binary} failed: {os_reason(error)}"
-
-
-async def rg_search(
-    pattern: str,
-    root: Path,
-    files: Sequence[str],
-    *,
-    context_lines: int = 0,
-    max_count: int | None = None,
-    case_sensitive: bool = False,
-    literal: bool = False,
-    limits: ProcessLimits = _DEFAULT_LIMITS,
-) -> list[RgMatch]:
-    """Search the *files* below *root* for *pattern* using ripgrep.
-
-    The files are named rather than walked, since :func:`rg_count` already
-    found which ones match, so a caller reads the lines of only those it shows.
-    They are searched in parallel and come back in no particular order.
-
-    Args:
-        pattern: Regex pattern to search for.
-        root: Directory the *files* and every reported path are relative to.
-        files: The files to search.
-        context_lines: Number of context lines before and after each match.
-        max_count: Most matching lines to report per file, all for ``None``.
-        case_sensitive: When ``False`` (the default), search
-            case-insensitively.  When ``True``, match case exactly.
-        literal: When ``True``, treat *pattern* as a fixed string rather
-            than a regular expression.
-        limits: Time, CPU, memory, and output each run of ripgrep may use.
-
-    Returns:
-        Match blocks parsed from ripgrep's JSON output, each path relative to
-        *root*.  Each block contains one or more lines, and ``is_match``
-        distinguishes matching lines from surrounding context.
-
-    Raises:
-        CommandFailed: If ripgrep cannot run, fails, times out, or its output exceeds the limit.
-    """
-    args: list[str | Path] = [
-        "rg",
-        "--no-config",
-        "--json",
-        *_matching(case_sensitive=case_sensitive, literal=literal),
-    ]
-
-    if context_lines > 0:
-        args.extend(["--context", str(context_lines)])
-
-    if max_count is not None:
-        args.extend(["--max-count", str(max_count)])
-
-    # rg exits 2 for a file it could not read, here one that vanished since
-    # it was counted, which costs that file's lines alone.
-    try:
-        results = await asyncio.gather(
-            *(
-                run(
-                    [*args, "--", pattern, *batch],
-                    allowed_returncodes=(1, 2),
-                    cwd=root,
-                    env=sanitized_env(),
-                    limits=limits,
-                )
-                for batch in batched(files, _FILES_PER_RUN)
-            )
-        )
-
-    except OutputTooLarge as exc:
-        raise CommandFailed(
-            f"rg failed: {exc}, narrow the pattern or show fewer lines"
-        ) from exc
-
-    except (SubprocessError, TimeoutError, OSError) as exc:
-        raise CommandFailed(_failure("rg", exc)) from exc
-
-    return [
-        block
-        for result in results
-        for block in _blocks(result, context_lines=context_lines)
-    ]
 
 
 def sanitized_env(*names: str) -> dict[str, str]:
@@ -757,54 +320,3 @@ def sanitized_env(*names: str) -> dict[str, str]:
         for name in ("PATH", *names)
         if (value := os.environ.get(name)) is not None
     }
-
-
-# A module directive is jq's only way to read a file, and an absolute
-# ``search`` path reaches any one on disk.  Directives are bare top-level
-# keywords, so a field (``.include``), a variable, or a string never matches.
-_MODULE_DIRECTIVE = re.compile(r'(?<![\w.$"])(?:import|include)(?!\w)')
-
-
-async def jq_filter(
-    filter_expr: str, document: str, *, limits: ProcessLimits = _DEFAULT_LIMITS
-) -> list[JsonValue]:
-    """Run a jq filter against a JSON *document*.
-
-    The document is passed as the text it was read as rather than as a parsed
-    object: jq parses it either way, so decoding it here only to re-encode it
-    would hold a large file in memory twice and move a malformed-JSON error out
-    of jq's message and into a traceback of our own.
-
-    The filter sees the document alone: module directives are refused, and jq
-    runs without the server's environment, which ``$ENV`` would otherwise expose.
-
-    Args:
-        filter_expr: A jq filter expression (e.g. ``".[] | .name"``).
-        document: JSON text to filter.
-        limits: Time, CPU, memory, and output jq may use.
-
-    Returns:
-        List of parsed JSON values produced by the filter.
-
-    Raises:
-        CommandFailed: If the document or the jq expression is invalid, or jq
-            cannot run, fails, times out, or its output exceeds the limit.
-    """
-    if _MODULE_DIRECTIVE.search(filter_expr):
-        raise CommandFailed("jq failed: import and include are not available")
-
-    try:
-        result = await run(
-            ["jq", "-c", "--", filter_expr],
-            stdin=document.encode("utf-8"),
-            env=sanitized_env(),
-            limits=limits,
-        )
-    except OutputTooLarge as exc:
-        raise CommandFailed(f"jq failed: {exc}, narrow the filter") from exc
-
-    # jq exits 2 for usage errors, 3 for compile errors, and 5 on bad input.
-    except (SubprocessError, TimeoutError, OSError) as exc:
-        raise CommandFailed(_failure("jq", exc)) from exc
-
-    return list(result.stdout_ndjson())

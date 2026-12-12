@@ -1,14 +1,15 @@
 """Running agents on tasks and recording every nested invocation into a trace.
 
-An agent is anything async-callable from a task to its output, see `exar.typing.Agent`.
-`run` and `run_async` run a root agent under a `RunConfig`, a policy, an approver of the host, limits, and a redaction,
+An agent is any coroutine function or object with an async call that is called with a task and returns its output, see `exar.typing.Agent`,
+and a `Workflow` is an agent that invokes other agents, recorded as an `invoke_workflow` span.
+`run` and its synchronous twin `run_sync` run a root agent under an `exar.typing.RunConfig`, a policy, an approver of the host, limits, and a redaction,
 and return the `exar.typing.Trace` of the run, captured from OpenTelemetry, see `exar.otel`.
 `session` is the run of an agent that the host drives, such as a streamed run of an agent framework,
 whose output the host sets.
-Agents invoke other agents with `call`, or `traced` for the trace of the invocation,
-which checks the invocation against the policy and the limits of the run
-and opens an `invoke_agent` or `invoke_workflow` span below the current one.
-Only a trace that is read records its spans in memory: `run`, `run_async`, `session`, and `traced` record them
+Agents invoke other agents with `call`, or with `invocation` for the trace of the invocation,
+which check the invocation against the policy and the limits of the run
+and open an `invoke_agent` or `invoke_workflow` span below the current one.
+Only a trace that is read records its spans in memory: `run`, `session`, and `invocation` with `record` record them
 once per trace at the outermost invocation that wants them, and the trace of a nested invocation is its part of them,
 while `call` and a `session` without `record` only emit them to the tracer provider.
 The spans of agent frameworks, such as the model calls and tool executions of pydantic-ai,
@@ -22,108 +23,100 @@ if the content capturing mode asks for it, and an error as the status and `error
 An invocation consumed what the model calls below it consumed, nested invocations included,
 which framework adapters count as each call returns (`spend`), such as `exar.pydantic_ai.CountUsage`,
 independently of the spans, so sampling and content settings change nothing about it.
-exar sets it as `exar.usage.*` on the span of the invocation (`exar.otel.Usage.attributes`) and checks `Limits.max_cost` against it.
-`decide`, `approve`, and `depth` answer the policy questions of framework adapters with the policy and the approver of the run.
+exar sets it as `exar.usage.*` on the span of the invocation (`exar.otel.usage_attributes`) and checks `exar.typing.RunConfig.max_cost` against it.
+`policy_decision`, `approval`, and `depth` answer the policy questions of framework adapters with the policy and the approver of the run,
+and `spent` tells what the model calls below the running invocation consumed so far.
 Outside a run there is no policy, so an agent invoked there runs, but nothing below it is decided on.
 
 Examples:
     >>> from exar.policy import allow_all
-    >>> double = FunctionAgent(func=lambda x: 2 * x)
-    >>> trace = run(double, 21, RunConfig(policy=allow_all))
+    >>> from exar.typing import RunConfig
+    >>> async def double(x: int) -> int:
+    ...     return 2 * x
+    >>> trace = run_sync(double, 21, RunConfig(policy=allow_all))
     >>> from exar.otel import agent_name, operation
     >>> trace.output, agent_name(trace.root), operation(trace.root)
-    (42, '<lambda>', 'invoke_agent')
+    (42, 'double', 'invoke_agent')
 """
 
-import asyncio
-import functools
-import typing
-from collections.abc import AsyncGenerator, Callable
+from abc import ABC
+from collections.abc import AsyncGenerator
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from typing import ClassVar
 
 from opentelemetry.util.genai.types import InputMessage, OutputMessage, Text
 from pydantic import JsonValue
 from pydantic_core import to_jsonable_python
 
-from ._effect import declared, effect_of
-from .errors import AgentFailed, Refused
-from .helpers import get_name
-from .otel import NAME, SCOPE, Capture, Operation, Usage, capture, handler, tree, watch
+from ._shared import aio
+from .errors import Refused
+from .helpers import effect_of, get_name
+from .otel import NAME, SCOPE, Capture, capture, handler, tree, usage_attributes
 from .policy import authorize
-from .schema import serializable
+from .schema import Derived
 from .text import as_text
 from .typing import (
     Action,
     Agent,
-    Approve,
     Decision,
     Effect,
-    Policy,
+    Failed,
+    Operation,
     Redact,
+    RunConfig,
     Span,
     Trace,
+    Usage,
 )
 
 __all__ = [
-    "FunctionAgent",
     "Invocation",
-    "Limits",
-    "RunConfig",
-    "approve",
+    "Workflow",
+    "approval",
     "call",
-    "decide",
     "depth",
-    "name_of",
-    "operation_of",
+    "invocation",
+    "policy_decision",
     "run",
-    "run_async",
+    "run_sync",
     "session",
     "spend",
-    "traced",
-    "usage",
+    "spent",
 ]
 
 
-@serializable
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Limits:
-    """Bounds of a run.
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Workflow[I, O](Agent[I, O], ABC):
+    """An agent that invokes other agents with `call`, recorded as an `invoke_workflow` span by its class variable `operation`.
+
+    Any agent that declares that operation is recorded as a workflow.
+    Its effect is what it changes itself while each agent it invokes is checked on its own:
+    `"read"` for a workflow that only invokes agents, `"write"` for one that changes something itself, such as `exar.experience.CbrCycle`.
 
     Args:
-        max_depth: Deepest nesting of agent invocations, 1 for the agents the root agent invokes.
-        max_cost: Total `cost` of the model calls of the run, as `spend` counts them,
-            beyond which no further agent is invoked.
-            It counts only the calls pydantic-ai or the span prices, so it never refuses a model without a price,
-            such as a self-hosted one, which `max_depth` and the limits of the framework bound instead.
+        name: Its name in a spec, which `exar.spec.Spec` derives from its key and serialized forms of other workflows refer to it by,
+            the name of its class otherwise, see `exar.helpers.get_name`.
     """
 
-    max_depth: int = 5
-    max_cost: float | None = None
+    operation: ClassVar[Operation] = "invoke_workflow"
+    effect: ClassVar[Effect] = "read"
+    name: Derived[str | None] = None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RunConfig:
-    """How a host runs agents: what it allows, who approves, and the bounds of a run.
-
-    Args:
-        policy: Checks the invocations of agents and, through framework adapters, the tool calls,
-            required so that a host never runs without one, `exar.policy.allow_all` allows everything.
-        approve: Answers the actions the policy asks about, which are refused without it.
-        limits: Bounds of the run.
-        redact: Rewrites every span record before it joins a trace of the run, see `exar.otel`.
-    """
-
-    policy: Policy
-    approve: Approve | None = None
-    limits: Limits = Limits()
-    redact: Redact | None = None
+def _no_policy(action: Action, /) -> Decision:
+    """The policy outside a run, which has none to decide with."""
+    raise RuntimeError(
+        f"No policy decides on {action.kind} {action.name!r} outside a run, see `run` and `session`"
+    )
 
 
 @dataclass(slots=True, kw_only=True)
 class _Run:
+    """A run: its config and what the model calls of all its invocations consumed."""
+
     config: RunConfig
     spent: Usage = field(default_factory=Usage)
 
@@ -149,14 +142,14 @@ def depth() -> int:
     """The nesting depth of the running agent invocation, 0 for the root agent and outside a run."""
     frame = _FRAME.get()
 
-    return 0 if frame is None else max(frame.depth, 0)
+    return 0 if frame is None else frame.depth
 
 
-def usage() -> Usage:
+def spent() -> Usage:
     """What the model calls below the running agent invocation consumed so far, nothing outside a run.
 
     Examples:
-        >>> usage()
+        >>> spent()
         Usage(input_tokens=0, output_tokens=0, cache_read_input_tokens=0, cache_write_input_tokens=0, reasoning_output_tokens=0, requests=0, cost=None)
     """
     frame = _FRAME.get()
@@ -172,13 +165,13 @@ def spend(usage: Usage, /) -> None:
     Outside a run it counts nothing.
 
     Examples:
-        >>> import asyncio
         >>> from exar.policy import allow_all
+        >>> from exar.typing import RunConfig
         >>> async def chat(task: str) -> str:
         ...     spend(Usage(input_tokens=3, requests=1))
         ...     return task
         >>> from exar.otel import usage
-        >>> usage(run(chat, "Hi", RunConfig(policy=allow_all)).root).input_tokens
+        >>> usage(run_sync(chat, "Hi", RunConfig(policy=allow_all)).root).input_tokens
         3
     """
     frame = _FRAME.get()
@@ -186,28 +179,21 @@ def spend(usage: Usage, /) -> None:
     while frame is not None:
         frame.usage += usage
 
-        # The frame of a run itself, see `session`, which a run nested in another one has too.
-        if frame.depth < 0:
+        # The invocation that starts a run counts for the run, a run nested in another one included.
+        if frame.parent is None or frame.parent.run is not frame.run:
             frame.run.spent += usage
 
         frame = frame.parent
 
 
-def _no_policy(action: Action, /) -> Decision:
-    """The policy outside a run, which has none to decide with."""
-    raise RuntimeError(
-        f"No policy decides on {action.kind} {action.name!r} outside a run, see `run` and `session`"
-    )
-
-
-def decide(action: Action, /) -> Decision:
+def policy_decision(action: Action, /) -> Decision:
     """The decision of the policy of the current run.
 
     Raises:
         RuntimeError: Outside a run, which has no policy.
 
     Examples:
-        >>> decide(Action(kind="tool", name="rm", effect="execute"))
+        >>> policy_decision(Action(kind="tool", name="rm", effect="execute"))
         Traceback (most recent call last):
         RuntimeError: No policy decides on tool 'rm' outside a run, see `run` and `session`
     """
@@ -216,7 +202,7 @@ def decide(action: Action, /) -> Decision:
     return (_no_policy if frame is None else frame.run.config.policy)(action)
 
 
-async def approve(action: Action, /) -> bool:
+async def approval(action: Action, /) -> bool:
     """Asks the approver of the current run, False if it has none."""
     frame = _FRAME.get()
 
@@ -226,45 +212,15 @@ async def approve(action: Action, /) -> bool:
     return await frame.run.config.approve(action)
 
 
-def name_of(agent: object, /) -> str:
-    """The name of an agent, its `name` attribute or else `exar.helpers.get_name`.
-
-    Examples:
-        >>> name_of(FunctionAgent(func=len))
-        'len'
-    """
-    name = getattr(agent, "name", None)
-
-    return name if isinstance(name, str) else get_name(agent)
-
-
-_OPERATIONS: tuple[Operation, ...] = typing.get_args(Operation.__value__)
-
-
-def operation_of(agent: object, /) -> Operation:
-    """Whether an agent is invoked as an agent or a workflow, its `operation` attribute or else `"invoke_agent"`.
-
-    Raises:
-        ValueError: If the declared operation is unknown.
-
-    Examples:
-        >>> operation_of(FunctionAgent(func=len))
-        'invoke_agent'
-    """
-    return declared(
-        getattr(agent, "operation", "invoke_agent"), _OPERATIONS, "operation", agent
-    )
-
-
 async def _check(run: _Run, action: Action) -> None:
     config = run.config
 
-    if action.depth > config.limits.max_depth:
+    if action.depth > config.max_depth:
         raise Refused(
-            f"Invoking {action.name!r} exceeds the maximum depth of {config.limits.max_depth}"
+            f"Invoking {action.name!r} exceeds the maximum depth of {config.max_depth}"
         )
 
-    maximum, cost = config.limits.max_cost, run.spent.cost
+    maximum, cost = config.max_cost, run.spent.cost
 
     if maximum is not None and cost is not None and cost >= maximum:
         raise Refused(f"The cost of {cost} reached the maximum of {maximum}")
@@ -272,94 +228,85 @@ async def _check(run: _Run, action: Action) -> None:
     await authorize(config.policy(action), action, config.approve)
 
 
+@dataclass(slots=True, frozen=True, kw_only=True)
+class _Ended:
+    """What an invocation leaves behind when it ends, which its trace is built from on demand."""
+
+    span_id: int
+    trace_id: str
+    recorded: Capture | None
+    redact: Redact | None
+    fallback: Span
+
+    def root(self) -> Span:
+        # A span that a sampler dropped or nothing recorded is the root alone, with its usage.
+        spans = () if self.recorded is None else self.recorded.spans
+
+        return tree(spans, self.span_id, self.redact) or self.fallback
+
+
 @dataclass(slots=True, kw_only=True)
 class Invocation[I, O]:
-    """An agent invocation while it runs, which the host completes in a `session` by setting its `output`.
+    """An agent invocation while it runs, which the host completes by setting its `output`.
 
     Args:
         task: The task.
     """
 
     task: I
-    _output: tuple[O] | None = field(default=None, init=False, repr=False)
-    _ended: Callable[[], tuple[Span, str]] | None = field(
-        default=None, init=False, repr=False
-    )
+    output: O = field(init=False, repr=False)
+    error: Failed | None = field(default=None, init=False)
+    _ended: _Ended | None = field(default=None, init=False, repr=False)
 
-    @property
-    def output(self) -> O:
-        """The output, which the host sets before the invocation ends.
-
-        Raises:
-            RuntimeError: If it is not set.
-        """
-        if self._output is None:
-            raise RuntimeError("The invocation has no output")
-
-        return self._output[0]
-
-    @output.setter
-    def output(self, output: O) -> None:
-        self._output = (output,)
-
-    @property
-    def trace(self) -> Trace[I, O]:
-        """The trace of the invocation once it ended, built from the recorded spans on first access.
-
-        Raises:
-            RuntimeError: If the invocation has not ended or has no output.
-        """
-        root, id = self._spans()
-
-        return Trace(task=self.task, output=self.output, root=root, id=id)
-
-    @property
-    def failed(self) -> Trace[I, None]:
-        """The trace of the invocation once it ended without an output, whose spans record the error."""
-        root, id = self._spans()
-
-        return Trace(task=self.task, output=None, root=root, id=id)
-
-    def _spans(self) -> tuple[Span, str]:
+    def _end(self) -> _Ended:
         if self._ended is None:
             raise RuntimeError("The invocation has not ended")
 
-        return self._ended()
+        return self._ended
+
+    @property
+    def trace(self) -> Trace[I, O]:
+        """The trace of the invocation once it ended, built from the recorded spans.
+
+        Raises:
+            RuntimeError: If the invocation has not ended.
+            AttributeError: If its output was never set.
+        """
+        ended = self._end()
+
+        return Trace(
+            task=self.task, output=self.output, root=ended.root(), id=ended.trace_id
+        )
+
+    @property
+    def failed(self) -> Trace[I, Failed] | None:
+        """The trace of the invocation once it ended with an error, whose output is `Failed` and whose spans record the error.
+
+        It is `None` for an invocation that did not fail, and for one that was refused before it opened.
+
+        Raises:
+            RuntimeError: If the invocation opened and has not ended.
+        """
+        if self.error is None or self._ended is None:
+            return None
+
+        ended = self._ended
+
+        return Trace(
+            task=self.task, output=self.error, root=ended.root(), id=ended.trace_id
+        )
 
 
 @asynccontextmanager
-async def _invoke[I, O](
+async def _open[I, O](
     invocation: Invocation[I, O],
+    frame: _Frame,
     name: str,
     operation: Operation,
-    effect: Effect,
+    *,
     record: bool,
 ) -> AsyncGenerator[Invocation[I, O]]:
-    """Opens an invocation below the current one, checked against the policy and limits below the root.
-
-    Its trace is available once the block ended, also if the block raised.
-
-    With `record`, it records the spans of its trace unless an enclosing invocation records them already.
-    """
-    parent = _FRAME.get() or _Frame(
-        run=_Run(config=RunConfig(policy=_no_policy)), depth=-1
-    )
-    frame = _Frame(
-        run=parent.run, depth=parent.depth + 1, parent=parent, recorded=parent.recorded
-    )
-
-    if frame.depth > 0:
-        await _check(
-            frame.run,
-            Action(
-                kind="agent",
-                name=name,
-                effect=effect,
-                depth=frame.depth,
-                details=to_jsonable_python(invocation.task, fallback=str),
-            ),
-        )
-
+    """Opens the span of an invocation in a frame and ends it with the usage of what ran below it."""
     telemetry = handler()
     started = datetime.now(UTC)
     token = _FRAME.set(frame)
@@ -372,8 +319,7 @@ async def _invoke[I, O](
             else telemetry.invoke_local_agent(agent_name=name) as genai,
         ):
             if record and frame.recorded is None:
-                frame.recorded = stack.enter_context(capture())
-                watch(frame.recorded, genai.span)
+                frame.recorded = stack.enter_context(capture(genai.span))
 
             if genai.should_capture_content:
                 genai.input_messages = [
@@ -389,108 +335,114 @@ async def _invoke[I, O](
                             role="assistant", parts=[Text(as_text(invocation.output))]
                         )
                     ]
+            except BaseException as error:
+                invocation.error = Failed.of(error)
+
+                raise
             finally:
-                genai.attributes.update(frame.usage.attributes())
-                context = genai.span.get_span_context()
-                identity: dict[str, JsonValue] = {
+                attributes: dict[str, JsonValue] = {
                     "gen_ai.operation.name": operation,
                     NAME[operation]: name,
+                    **usage_attributes(frame.usage),
                 }
-                attributes = identity | frame.usage.attributes()
-                recorded = frame.recorded
-                ended = datetime.now(UTC)
-
-                # Built only for the callers that read the trace, most read the output only.
-                @functools.cache
-                def spans() -> tuple[Span, str]:
-                    # A span that a sampler dropped or nothing recorded is the root alone, with its usage.
-                    found = () if recorded is None else recorded.spans
-                    root = tree(
-                        found, context.span_id, frame.run.config.redact
-                    ) or Span(
+                genai.attributes.update(usage_attributes(frame.usage))
+                context = genai.span.get_span_context()
+                invocation._ended = _Ended(
+                    span_id=context.span_id,
+                    trace_id=f"{context.trace_id:032x}",
+                    recorded=frame.recorded,
+                    redact=frame.run.config.redact,
+                    fallback=Span(
                         name=f"{operation} {name}",
                         scope=SCOPE,
                         span_id=f"{context.span_id:016x}",
                         start=started,
-                        end=ended,
+                        end=datetime.now(UTC),
                         attributes=attributes,
-                    )
-
-                    return root, f"{context.trace_id:032x}"
-
-                invocation._ended = spans
+                    ),
+                )
     finally:
         _FRAME.reset(token)
 
 
-async def traced[I, O](
-    agent: Agent[I, O], task: I, /, *, name: str | None = None
-) -> Trace[I, O]:
-    """Invokes an agent below the current one and returns the trace of the invocation.
+def _operation(agent: object, /) -> Operation:
+    """The operation an agent declares, such as a `Workflow`, `invoke_agent` otherwise."""
+    declared = getattr(agent, "operation", None)
+
+    return "invoke_workflow" if declared == "invoke_workflow" else "invoke_agent"
+
+
+@asynccontextmanager
+async def invocation[I, O](
+    agent: Agent[I, O], task: I, /, *, name: str | None = None, record: bool = False
+) -> AsyncGenerator[Invocation[I, O]]:
+    """Opens the invocation of an agent below the current one, in which the caller runs the agent and sets the output.
 
     Below the root of a run, the invocation is checked against the limits and the policy of the run,
-    as an action with the effect of the agent (`exar.tools.effect_of`) and its task as JSON as details.
-    The trace holds the spans below the invocation, which it records unless an enclosing invocation does.
+    as an action with the effect of the agent (`exar.helpers.effect_of`) and its task as JSON as details.
+    The agent is recorded as a workflow if it declares so, as a `Workflow` does.
     Outside a run, the agent is the root of an invocation without a policy, below which nothing is decided on.
-    An agent with the class attribute `operation = "invoke_workflow"`, such as a workflow, is recorded as one (`operation_of`).
+    If the block raises, the invocation is recorded as failed, see `Invocation.failed`.
+    Most callers want `call` instead.
 
     Args:
-        agent: The agent.
+        agent: The agent, which names the invocation and which the policy decides on.
         task: The task.
-        name: Name of the invocation, see `name_of` for the default.
+        name: Name of the invocation, the name of the agent by default.
+        record: Whether its trace holds the spans below it, recorded in memory unless an enclosing invocation records them.
 
     Raises:
         exar.errors.Refused: If a limit, the policy, or the approver refuses the invocation.
-        exar.errors.AgentFailed: If the agent raises, with its partial trace and the error as its cause.
-            Refusals and cancellation pass through unchanged, and so does every error of `call`.
         RuntimeError: If it is below an invocation outside a run, which has no policy.
     """
-    invocation = Invocation[I, O](task=task)
+    opened = Invocation[I, O](task=task)
+    parent = _FRAME.get()
+    invoked = name or get_name(agent)
 
-    try:
-        await _invoked(invocation, agent, name, record=True)
-    except Refused:
-        raise
-    except Exception as error:
-        # Raised before the invocation opened, such as by a refusing check, nothing ran to trace.
-        if invocation._ended is None:
-            raise
+    if parent is None:
+        frame = _Frame(run=_Run(config=RunConfig(policy=_no_policy)), depth=0)
+    else:
+        frame = _Frame(
+            run=parent.run,
+            depth=parent.depth + 1,
+            parent=parent,
+            recorded=parent.recorded,
+        )
 
-        raise AgentFailed(invocation.failed) from error
+        await _check(
+            frame.run,
+            Action(
+                kind="agent",
+                name=invoked,
+                effect=effect_of(agent),
+                depth=frame.depth,
+                details=to_jsonable_python(task, fallback=str),
+            ),
+        )
 
-    return invocation.trace
-
-
-async def _invoked[I, O](
-    invocation: Invocation[I, O], agent: Agent[I, O], name: str | None, *, record: bool
-) -> None:
-    async with _invoke(
-        invocation,
-        name or name_of(agent),
-        operation_of(agent),
-        effect_of(agent),
-        record,
-    ):
-        invocation.output = await agent(invocation.task)
+    async with _open(opened, frame, invoked, _operation(agent), record=record):
+        yield opened
 
 
 async def call[I, O](agent: Agent[I, O], task: I, /, *, name: str | None = None) -> O:
-    """Invokes an agent below the current one and returns its output, see `traced`, recording no spans in memory.
+    """Invokes an agent below the current one and returns its output, see `invocation`, recording no spans in memory.
 
     Examples:
         >>> from exar.policy import allow_all
-        >>> increment = FunctionAgent(func=lambda y: y + 1)
+        >>> from exar.typing import RunConfig
+        >>> async def increment(y: int) -> int:
+        ...     return y + 1
         >>> async def twice(x: int) -> int:
         ...     return await call(increment, await call(increment, x))
-        >>> trace = run(twice, 1, RunConfig(policy=allow_all))
+        >>> trace = run_sync(twice, 1, RunConfig(policy=allow_all))
         >>> from exar.otel import agents
         >>> trace.output, agents(trace.root)
-        (3, ('twice', '<lambda>'))
+        (3, ('twice', 'increment'))
     """
-    invocation = Invocation[I, O](task=task)
-    await _invoked(invocation, agent, name, record=False)
+    async with invocation(agent, task, name=name) as opened:
+        opened.output = await agent(task)
 
-    return invocation.output
+    return opened.output
 
 
 @asynccontextmanager
@@ -505,7 +457,7 @@ async def session[I, O](
 ) -> AsyncGenerator[Invocation[I, O]]:
     """Runs an agent that the host drives, such as a streamed run of an agent framework, and traces it.
 
-    The block is the root invocation of a run under a config, like `run_async`:
+    The block is the root invocation of a run under a config, like `run`:
     agents invoked with `call` inside it are checked and recorded below it,
     and the spans of agent frameworks nest below it.
     The host sets the output of the invocation, and its trace is complete once the block ends,
@@ -523,6 +475,7 @@ async def session[I, O](
     Examples:
         >>> import asyncio
         >>> from exar.policy import allow_all
+        >>> from exar.typing import RunConfig
         >>> async def stream(prompt: str) -> Trace[str, str]:
         ...     async with session(prompt, RunConfig(policy=allow_all), name="chat") as turn:
         ...         turn.output = "".join(chunk for chunk in ("Hel", "lo"))
@@ -531,27 +484,21 @@ async def session[I, O](
         >>> trace.output, trace.root.name
         ('Hello', 'invoke_agent chat')
     """
-    run = _Run(config=config)
-    outer = _FRAME.get()
-    token = _FRAME.set(
-        _Frame(
-            run=run,
-            depth=-1,
-            parent=outer,
-            recorded=None if outer is None else outer.recorded,
-        )
+    parent = _FRAME.get()
+    frame = _Frame(
+        run=_Run(config=config),
+        depth=0,
+        parent=parent,
+        recorded=None if parent is None else parent.recorded,
     )
 
-    try:
-        invocation = Invocation[I, O](task=task)
-
-        async with _invoke(invocation, name, operation, "execute", record):
-            yield invocation
-    finally:
-        _FRAME.reset(token)
+    async with _open(
+        Invocation[I, O](task=task), frame, name, operation, record=record
+    ) as invocation:
+        yield invocation
 
 
-async def run_async[I, O](
+async def run[I, O](
     agent: Agent[I, O],
     task: I,
     config: RunConfig,
@@ -565,20 +512,20 @@ async def run_async[I, O](
         agent: The root agent.
         task: The task.
         config: The policy, approver, limits, and redaction of the run.
-        name: Name of the root invocation, see `name_of` for the default.
+        name: Name of the root invocation, the name of the agent by default.
 
     Raises:
         exar.errors.Refused: If a limit, the policy, or the approver refuses an invocation the agent depends on.
     """
     async with session(
-        task, config, name=name or name_of(agent), operation=operation_of(agent)
-    ) as invocation:
-        invocation.output = await agent(task)
+        task, config, name=name or get_name(agent), operation=_operation(agent)
+    ) as opened:
+        opened.output = await agent(task)
 
-    return invocation.trace
+    return opened.trace
 
 
-def run[I, O](
+def run_sync[I, O](
     agent: Agent[I, O],
     task: I,
     config: RunConfig,
@@ -586,37 +533,9 @@ def run[I, O](
     *,
     name: str | None = None,
 ) -> Trace[I, O]:
-    """Runs an agent on a task with `asyncio.run` around `run_async`.
+    """Runs an agent on a task from synchronous code, see `run`.
 
     Raises:
-        RuntimeError: If an event loop runs in the current thread, use `run_async` there.
+        RuntimeError: If an event loop runs in the current thread, use `run` there.
     """
-    return asyncio.run(run_async(agent, task, config, name=name))
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FunctionAgent[I, O]:
-    """Adapts a synchronous function of the task into an agent, such as a rule or a cbrkit phase.
-
-    The function runs in a worker thread so it never blocks other agents.
-    Its effect is the one the function declares, see `exar.tools.effect`.
-    An async function of the task is an agent already.
-
-    Args:
-        func: Function of the task.
-    """
-
-    func: Callable[[I], O]
-
-    @property
-    def name(self) -> str:
-        """The name of the function."""
-        return get_name(self.func)
-
-    @property
-    def effect(self) -> Effect:
-        """The effect of the function."""
-        return effect_of(self.func)
-
-    async def __call__(self, task: I, /) -> O:
-        return await asyncio.to_thread(self.func, task)
+    return aio.run_sync(run(agent, task, config, name=name))

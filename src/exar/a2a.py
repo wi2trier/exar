@@ -1,6 +1,6 @@
 """Connects exar agents over the Agent2Agent protocol (A2A).
 
-`app` serves an exar agent to A2A clients as an ASGI app, each A2A task one run of `exar.agents.run_async`
+`app` serves an exar agent to A2A clients as an ASGI app, each A2A task one run of `exar.agents.run`
 owned by the principal its `Authenticate` hook names, which every request needs,
 and `A2aAgent` invokes a remote A2A agent like a local one.
 Text parts map to text content, a single part of media type `application/json` to its value,
@@ -12,18 +12,21 @@ an action of a served run that the policy asks about becomes a status message
 with the `exar.typing.Action` as data and the metadata key `exar/ask`,
 and the client continues the task with `{"approved": true}` or `false` as data,
 which counts only from the principal that owns the task.
-`A2aAgent` asks the approver of its own run (`exar.agents.approve`) and answers such requests within its invocation.
+`A2aAgent` asks the approver of its own run (`exar.agents.approval`) and answers such requests within its invocation.
 """
 
 import asyncio
 import json
 import logging
+import math
 from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from contextvars import Context
-from dataclasses import dataclass, field, replace
-from typing import Any, Final, Literal, override
+from copy import replace
+from dataclasses import dataclass, field
+from typing import Final, Protocol, cast, override
 
+import anyio
 import httpx
 from a2a.auth.user import UnauthenticatedUser, User
 from a2a.client import A2ACardResolver, ClientCallContext, ClientConfig, create_client
@@ -48,35 +51,41 @@ from a2a.types import (
     StreamResponse,
     TaskState,
 )
+from anyio.streams.memory import MemoryObjectReceiveStream
 from google.protobuf.json_format import MessageToDict
-from pydantic import TypeAdapter, ValidationError
+from google.protobuf.message import Message
+from pydantic import JsonValue, TypeAdapter, ValidationError
 from pydantic_core import to_json
 from starlette.applications import Starlette
 from starlette.requests import Request
 
-from .agents import RunConfig, approve, run_async, spend
+from .agents import approval, run, spend
 from .errors import AgentError, Refused
 from .helpers import new_id
-from .otel import Usage, usage
-from .text import TEXT
-from .typing import Action, Agent, Effect, Trace
+from .otel import usage
+from .typing import Action, Agent, Effect, RunConfig, Trace, Usage
 
 __all__ = ["A2aAgent", "Authenticate", "app"]
 
 _ASK: Final = "exar/ask"
 """Metadata key of the status message of an `input-required` task that asks to approve an action."""
 
+_TEXT = TypeAdapter(str)
 _ACTION = TypeAdapter(Action)
 _USAGE = TypeAdapter(Usage)
+_METADATA = TypeAdapter(dict[str, JsonValue])
 _PAUSED = (TaskState.TASK_STATE_INPUT_REQUIRED, TaskState.TASK_STATE_AUTH_REQUIRED)
 
 _logger = logging.getLogger(__name__)
 
-type Authenticate = Callable[[Request], str | None]
-"""The principal a request authenticates, such as the subject of its verified token, `None` if it authenticates none."""
+
+class Authenticate(Protocol):
+    """The principal a request authenticates, such as the subject of its verified token, `None` if it authenticates none."""
+
+    def __call__(self, request: Request, /) -> str | None: ...
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True)
 class _Principal(User):
     name: str
 
@@ -91,7 +100,7 @@ class _Principal(User):
         return self.name
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True)
 class _Authenticated(DefaultServerCallContextBuilder):
     authenticate: Authenticate
 
@@ -139,11 +148,30 @@ def _content(parts: Sequence[Part]) -> object:
             return [*texts, *data]
 
 
-type _Event = (
-    tuple[Literal["ask"], Action, asyncio.Future[bool]]
-    | tuple[Literal["done"], Trace[Any, Any]]
-    | tuple[Literal["failed"], BaseException]
-)
+def _metadata(struct: Message, /) -> dict[str, JsonValue]:
+    """The entries of a protobuf struct as the JSON they stand for."""
+    return _METADATA.validate_python(MessageToDict(struct))
+
+
+@dataclass(slots=True, frozen=True)
+class _Ask:
+    """A run that waits for the client to approve an action."""
+
+    action: Action
+    answer: asyncio.Future[bool]
+
+
+@dataclass(slots=True, frozen=True)
+class _Done:
+    trace: Trace[object, object]
+
+
+@dataclass(slots=True, frozen=True)
+class _Failed:
+    error: BaseException
+
+
+type _Event = _Ask | _Done | _Failed
 
 
 @dataclass(slots=True, kw_only=True)
@@ -151,11 +179,11 @@ class _Pending:
     """A run of a task that waits for the client to approve an action."""
 
     run: asyncio.Task[None]
-    events: asyncio.Queue[_Event]
+    events: MemoryObjectReceiveStream[_Event]
     answer: asyncio.Future[bool] | None = None
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class _Executor[I, O](AgentExecutor):
     agent: Agent[I, O]
     config: RunConfig
@@ -167,14 +195,14 @@ class _Executor[I, O](AgentExecutor):
     )
 
     def _start(self, key: tuple[str, str], task: I) -> _Pending:
-        events: asyncio.Queue[_Event] = asyncio.Queue()
+        events, received = anyio.create_memory_object_stream[_Event](math.inf)
 
         async def ask(action: Action) -> bool:
             answer = asyncio.get_running_loop().create_future()
-            events.put_nowait(("ask", action, answer))
+            events.send_nowait(_Ask(action, answer))
 
             try:
-                async with asyncio.timeout(self.wait):
+                with anyio.fail_after(self.wait):
                     return await answer
             except TimeoutError:
                 self.pending.pop(key, None)
@@ -182,22 +210,22 @@ class _Executor[I, O](AgentExecutor):
 
         async def solve() -> None:
             try:
-                trace = await run_async(
-                    self.agent, task, replace(self.config, approve=ask)
-                )
+                trace = await run(self.agent, task, replace(self.config, approve=ask))
 
                 if self.on_trace is not None:
                     self.on_trace(trace)
             except Exception as error:  # noqa: BLE001
-                events.put_nowait(("failed", error))
+                events.send_nowait(_Failed(error))
             else:
-                events.put_nowait(("done", trace))
+                events.send_nowait(_Done(trace))
 
-        # A served task is a run of its own, also when the server shares the context of a caller, such as in tests.
+        # A served task is a run of its own, also when the server shares the context of a caller, such as in tests,
+        # and a task of no task group, since it outlives the request that starts it.
         return _Pending(
-            run=asyncio.create_task(solve(), context=Context()), events=events
+            run=asyncio.create_task(solve(), context=Context()), events=received
         )
 
+    @override
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
         owner = _owner(context)
         message, task_id, context_id = (
@@ -236,13 +264,16 @@ class _Executor[I, O](AgentExecutor):
                 return
 
             pending = self.pending[key] = self._start(key, task)
-        elif pending.answer is not None and not pending.answer.done():
+        elif pending.answer is None or pending.answer.done():
+            raise ValueError("The task awaits no answer")
+        else:
             pending.answer.set_result(
                 isinstance(content, dict) and content.get("approved") is True
             )
+            pending.answer = None
 
-        match await pending.events.get():
-            case ("ask", action, answer):
+        match await pending.events.receive():
+            case _Ask(action, answer):
                 pending.answer = answer
                 await updater.requires_input(
                     updater.new_agent_message(
@@ -250,7 +281,7 @@ class _Executor[I, O](AgentExecutor):
                         metadata={_ASK: True},
                     )
                 )
-            case ("done", trace):
+            case _Done(trace):
                 self.pending.pop(key, None)
                 await updater.add_artifact(
                     _parts(trace.output),
@@ -260,10 +291,11 @@ class _Executor[I, O](AgentExecutor):
                     },
                 )
                 await updater.complete()
-            case ("failed", error):
+            case _Failed(error):
                 self.pending.pop(key, None)
                 await updater.failed(updater.new_agent_message(_parts(_failure(error))))
 
+    @override
     async def cancel(self, context: RequestContext, event_queue: EventQueue) -> None:
         owner = _owner(context)
         task_id, context_id = context.task_id, context.context_id
@@ -341,11 +373,11 @@ def app[I, O](
     )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class A2aAgent[I = str, O = str]:
+@dataclass(slots=True, frozen=True, kw_only=True)
+class A2aAgent[I = str, O = str](Agent[I, O]):
     """A remote A2A agent, each invocation a task in a new A2A context, whose result is validated as its output.
 
-    A request of the remote agent to approve an action goes to the approver of the run (`exar.agents.approve`),
+    A request of the remote agent to approve an action goes to the approver of the run (`exar.agents.approval`),
     and the answer continues the remote task within the invocation.
     A task that needs other input fails the invocation with the remote agent's question.
     The requests go only to the interfaces of the agent card at the origin of `url`,
@@ -357,7 +389,7 @@ class A2aAgent[I = str, O = str]:
         name: Name of the agent in traces.
         effect: What the remote agent may change, which policies check when a workflow invokes it.
         url: Base URL of the remote agent, where its agent card is served.
-        output: Validates the result of the remote agent, as text by default.
+        output: Validates the result of the remote agent, none for text.
         timeout: Seconds to wait for the remote agent to finish a task.
         http: Client for the requests, such as one with authentication headers.
         approvals: Approvals the remote agent may ask for within one invocation.
@@ -366,7 +398,7 @@ class A2aAgent[I = str, O = str]:
     name: str
     effect: Effect = "execute"
     url: str
-    output: TypeAdapter[O] = TEXT
+    output: TypeAdapter[O] | None = None
     timeout: float = 600
     http: httpx.AsyncClient | None = None
     approvals: int = 100
@@ -397,6 +429,13 @@ class A2aAgent[I = str, O = str]:
 
         return card
 
+    def _validate(self, content: object, /) -> O:
+        if self.output is None:
+            return cast(O, _TEXT.validate_python(content))
+
+        return self.output.validate_python(content)
+
+    @override
     async def __call__(self, task: I, /) -> O:
         if task == "":
             raise AgentError("An A2A task cannot be an empty text")
@@ -428,7 +467,7 @@ class A2aAgent[I = str, O = str]:
             response = await send(task, None)
             asked = 0
 
-            while MessageToDict(response.task.status.message.metadata).get(_ASK):
+            while _metadata(response.task.status.message.metadata).get(_ASK):
                 if (asked := asked + 1) > self.approvals:
                     raise AgentError(
                         f"The remote agent asked for more than {self.approvals} approvals"
@@ -439,11 +478,11 @@ class A2aAgent[I = str, O = str]:
                 )
                 # Asking pauses the remote task, which the answer continues.
                 response = await send(
-                    {"approved": await approve(action)}, response.task.id
+                    {"approved": await approval(action)}, response.task.id
                 )
 
         if response.HasField("message"):
-            return self.output.validate_python(_content(response.message.parts))
+            return self._validate(_content(response.message.parts))
 
         state, status = response.task.status.state, response.task.status.message
 
@@ -452,12 +491,10 @@ class A2aAgent[I = str, O = str]:
                 artifacts = response.task.artifacts
 
                 for artifact in artifacts:
-                    if (
-                        usage := MessageToDict(artifact.metadata).get("usage")
-                    ) is not None:
+                    if (usage := _metadata(artifact.metadata).get("usage")) is not None:
                         spend(_USAGE.validate_python(usage))
 
-                return self.output.validate_python(
+                return self._validate(
                     _content(
                         [part for artifact in artifacts for part in artifact.parts]
                     )

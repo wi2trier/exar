@@ -1,215 +1,143 @@
 """An application described as plain data in a JSON file and built into objects by name.
 
-A `Spec` covers the parts exar owns: a policy, memories, tools, limits, BPMN processes by file with their outputs and error field,
-and workflows over agents, processes, and other workflows, which they name.
-A `case_base` tool (`exar.tools.case_base.CaseBase`) references the sidecar of a cbrkit case base, the specification of cbrkit,
+A `Spec` covers the parts exar owns: a policy, memories, tools, limits,
+and workflows (`exar.workflows.WORKFLOWS`, including BPMN processes by file as `exar.workflows.Bpmn`, and `exar.experience.CYCLES`)
+over agents, experiences, and other workflows, which they name.
+The workflows are the dataclasses of Python code themselves, whose agent fields are names that validation resolves
+from the context that `load` provides, so a spec holds workflows over the agents of the host, built in dependency order.
+A `case_base` tool (`exar.tools.case_base.CaseBase`) references the sidecar of a cbrkit case base, the specification of cbrkit, and exposes its `cbrkit.system.System` as tools (`exar.cbrkit.case_base_tools`),
 and both files follow the same format: JSON with a `version`, an optional `$schema`, and classes named by their `kind`.
-Agents are configured natively in their frameworks and passed to `build` by name, never named by the file.
+Agents are configured natively in their frameworks and passed to `load` by name, never named by the file.
 `Spec.model_json_schema()` is the JSON Schema of the file, and `load` reads it.
-The tools are a list of `ToolKind`, and importing this module needs no extra but `pydantic-ai`.
+The tools are a list of `exar.tools.TOOLS`, and importing this module needs no extra.
 A tool that needs another extra, `cbrkit`, `http`, `sql`, or `web`, raises `exar.errors.MissingExtra` naming it when it is built,
 as do processes without the `bpmn` extra, so a spec only needs the extras of what it lists.
 The engines, clients, and sessions that tools name are the host's and `load` binds them by name.
 Plain Python construction of the objects stays the primary way to compose an application, see the README.
 
 Examples:
-    >>> from exar.agents import FunctionAgent, run
+    >>> from exar.agents import run_sync
+    >>> async def add(x: int) -> int:
+    ...     return x + 1
+    >>> async def double(x: int) -> int:
+    ...     return 2 * x
     >>> spec = Spec.model_validate(
     ...     {
     ...         "policy": {"kind": "effect", "execute": "allow"},
     ...         "workflows": {"pipeline": {"kind": "chain", "agents": ["add", "double"]}},
-    ...         "limits": {"max_depth": 2},
-    ...     }
+    ...         "max_depth": 2,
+    ...     },
+    ...     context={"agents": {"add": add, "double": double}},
     ... )
-    >>> app = build(spec, {"add": FunctionAgent(func=lambda x: x + 1), "double": FunctionAgent(func=lambda x: 2 * x)})
-    >>> run(app.workflows["pipeline"], 1, app.config).output
+    >>> app = build(spec)
+    >>> run_sync(app.workflows["pipeline"], 1, app.config).output
     4
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from copy import replace
 from dataclasses import dataclass
-from graphlib import CycleError, TopologicalSorter
+from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Protocol
 
-from pydantic import ConfigDict, Field
+from pydantic import (
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    WrapValidator,
+)
 
-from ._lazy import extra_hint
-from .agents import Limits, RunConfig
-from .memory import MemoryKind
-from .policy import EffectPolicy, PolicyKind
+from .agents import Workflow
+from .errors import UnknownName
+from .experience import CYCLES
+from .memory import AnyMemory
+from .policy import AnyPolicy, Effect
 from .schema import Model
-from .tools.case_base import CaseBase
-from .tools.files import Grep, Jq, Ls, Read
-from .tools.http import OpenApi
-from .tools.media import View
-from .tools.sql import Engine, HostEngine, Sql
-from .tools.table import Table
-from .tools.web import Client, HostClient, HostSession, WebFetch, WebSearch, WebSession
-from .typing import Agent, Memory, Tool
-from .workflows import Chain, EvaluateOptimize, Parallel, Rag, Route
+from .tools import TOOLS
+from .tools.sql import Engine, HostEngine
+from .tools.web import Client, HostClient, HostSession, WebSession
+from .typing import Agent, Experience, Memory, RunConfig, Tool
+from .workflows import WORKFLOWS, Bpmn
 
-__all__ = [
-    "App",
-    "ChainSpec",
-    "EvaluateOptimizeSpec",
-    "ParallelSpec",
-    "ProcessSpec",
-    "RagSpec",
-    "RouteSpec",
-    "Spec",
-    "ToolKind",
-    "WorkflowSpec",
-    "build",
-    "load",
-]
-
-type ToolKind = Annotated[
-    Read
-    | Ls
-    | Grep
-    | Jq
-    | View
-    | Table
-    | WebFetch
-    | WebSearch
-    | Sql
-    | OpenApi
-    | CaseBase,
-    Field(discriminator="kind"),
-]
-"""The configurable tools, whose host-bound names `load` binds."""
+__all__ = ["App", "Spec", "build", "load"]
 
 
-class _AgentsSpec(Model):
-    """A workflow over a list of agents."""
+class _Tools(Protocol):
+    """A configured tool class, which offers one or more tools."""
 
-    agents: Sequence[str]
-
-    def refs(self) -> Sequence[str]:
-        """The names it refers to."""
-        return self.agents
+    def tools(self) -> Sequence[Tool]: ...
 
 
-class ChainSpec(_AgentsSpec):
-    """A `exar.workflows.Chain`.
+_WORKFLOWS = WORKFLOWS | CYCLES
+"""The workflows of a spec, which refer to agents, experiences, and other workflows by name."""
 
-    Args:
-        agents: Names of the agents in order.
-    """
-
-    kind: Literal["chain"] = "chain"
-
-    def build(self, named: Mapping[str, Agent[Any, Any]]) -> Agent[Any, Any]:
-        """The workflow over the named agents."""
-        return Chain(agents=[named[name] for name in self.agents])
+_WORKFLOW = TypeAdapter[Workflow[Any, Any]](Annotated[Workflow[Any, Any], _WORKFLOWS])
 
 
-class ParallelSpec(_AgentsSpec):
-    """A `exar.workflows.Parallel`.
-
-    Args:
-        agents: Names of the agents to run.
-    """
-
-    kind: Literal["parallel"] = "parallel"
-
-    def build(self, named: Mapping[str, Agent[Any, Any]]) -> Agent[Any, Any]:
-        """The workflow over the named agents."""
-        return Parallel(agents=[named[name] for name in self.agents])
-
-
-class RouteSpec(Model):
-    """A `exar.workflows.Route`.
-
-    Args:
-        classifier: Name of the agent that returns a label.
-        routes: Names of the handling agents by label.
-    """
-
-    kind: Literal["route"] = "route"
-    classifier: str
-    routes: Mapping[str, str]
-
-    def refs(self) -> Sequence[str]:
-        """The names it refers to."""
-        return [self.classifier, *self.routes.values()]
-
-    def build(self, named: Mapping[str, Agent[Any, Any]]) -> Agent[Any, Any]:
-        """The workflow over the named agents."""
-        return Route(
-            classifier=named[self.classifier],
-            routes={label: named[name] for label, name in self.routes.items()},
+def _awaits(error: ValueError) -> bool:
+    """Whether a workflow failed for a name that nothing built so far answers to, a validation error wrapping that or the error itself."""
+    if isinstance(error, ValidationError):
+        return any(
+            isinstance(detail.get("ctx", {}).get("error"), UnknownName)
+            for detail in error.errors()
         )
 
+    return isinstance(error, UnknownName)
 
-class EvaluateOptimizeSpec(Model):
-    """A `exar.workflows.EvaluateOptimize`.
 
-    Args:
-        generator: Name of the generating agent.
-        evaluator: Name of the evaluating agent.
-        max_rounds: Most generations.
+def _in_order(
+    workflows: object, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+) -> Mapping[str, Agent[Any, Any]]:
+    """Validates the workflows in dependency order: a workflow whose names are not known yet waits for the ones that are built.
+
+    The names resolve from the agents of the context and the workflows built before,
+    and each workflow is named by its key, so serialized forms of the workflows that hold it refer to it by that name.
     """
+    if not isinstance(workflows, Mapping):
+        return handler(workflows)
 
-    kind: Literal["evaluate_optimize"] = "evaluate_optimize"
-    generator: str
-    evaluator: str
-    max_rounds: int = 3
+    context: dict[str, Any] = dict(info.context or {})
+    agents: dict[str, Agent[Any, Any]] = dict(context.get("agents", {}))
+    context["agents"] = agents
 
-    def refs(self) -> Sequence[str]:
-        """The names it refers to."""
-        return [self.generator, self.evaluator]
+    if duplicates := sorted(agents.keys() & workflows.keys()):
+        raise ValueError(f"Names used more than once: {', '.join(duplicates)}")
 
-    def build(self, named: Mapping[str, Agent[Any, Any]]) -> Agent[Any, Any]:
-        """The workflow over the named agents."""
-        return EvaluateOptimize(
-            generator=named[self.generator],
-            evaluator=named[self.evaluator],
-            **self.model_dump(include={"max_rounds"}, exclude_unset=True),
-        )
+    pending: dict[str, object] = dict(workflows)
 
+    while pending:
+        failures: dict[str, ValueError] = {}
 
-class RagSpec(Model):
-    """A `exar.workflows.Rag`.
+        for name, entry in pending.items():
+            try:
+                workflow = replace(
+                    _WORKFLOW.validate_python(entry, context=context), name=name
+                )
 
-    Args:
-        retrieve: Name of the agent that retrieves context.
-        generate: Name of the agent that answers the grounded query.
-    """
+                if isinstance(workflow, Bpmn):
+                    workflow = replace(workflow, agents=dict(agents))
+                    workflow.check(pending.keys())
+            except ValueError as error:
+                if not _awaits(error):
+                    raise
 
-    kind: Literal["rag"] = "rag"
-    retrieve: str
-    generate: str
+                failures[name] = error
+            else:
+                agents[name] = workflow
 
-    def refs(self) -> Sequence[str]:
-        """The names it refers to."""
-        return [self.retrieve, self.generate]
+        if len(failures) == len(pending):
+            raise ValueError(
+                "Workflows refer to unknown names or form a cycle: "
+                + "; ".join(f"{name}: {error}" for name, error in failures.items())
+            )
 
-    def build(self, named: Mapping[str, Agent[Any, Any]]) -> Agent[Any, Any]:
-        """The workflow over the named agents."""
-        return Rag(retrieve=named[self.retrieve], generate=named[self.generate])
+        pending = {name: pending[name] for name in failures}
 
-
-class ProcessSpec(Model):
-    """A BPMN process of a spec, see `exar.bpmn.BpmnProcess`, whose defaults apply to the fields left out.
-
-    Args:
-        file: The BPMN file, a relative path resolves against the working directory.
-        error_field: The field of the state that error boundary events store errors in.
-        outputs: The fields of the state that plain results update, by the id of the task or catch event.
-    """
-
-    file: Path
-    error_field: str | None = None
-    outputs: Mapping[str, str] = {}
-
-
-type WorkflowSpec = Annotated[
-    ChainSpec | ParallelSpec | RouteSpec | EvaluateOptimizeSpec | RagSpec,
-    Field(discriminator="kind"),
-]
-"""The workflows of a spec, which `exar.experience.CbrCycle` and `ProcessReuse` are not part of since they hold an experience."""
+    return {name: agents[name] for name in workflows}
 
 
 class Spec(Model):
@@ -219,12 +147,13 @@ class Spec(Model):
         version: Version of the spec format, which exar reads it by.
         schema_ref: URI of the JSON Schema that editors validate the spec with,
             stored as `$schema` and kept as given.
-        policy: Checks the agent invocations of a run.
+        policy: Checks the agent invocations of a run, a configurable one or any `exar.typing.Policy` of Python code.
         memories: Memories by name, which the host hands to its agents, such as by `exar.memory.memory_tools`.
         tools: The tools, which `build` turns into functions.
-        limits: Bounds of a run.
-        processes: BPMN processes by name, whose tasks invoke the agents of the host by name.
-        workflows: Workflows by name, which refer to agents, processes, and other workflows by name.
+        max_depth: Deepest nesting of agent invocations of a run, see `exar.typing.RunConfig`.
+        max_cost: Total cost in US dollars of the model calls of a run, see `exar.typing.RunConfig`.
+        workflows: Workflows by name, which refer to agents, experiences, and other workflows by name,
+            and which validation needs the agents and experiences of the host in its context for, see `load`.
     """
 
     model_config = ConfigDict(serialize_by_alias=True)
@@ -233,31 +162,32 @@ class Spec(Model):
     schema_ref: str | None = Field(
         default=None, alias="$schema", exclude_if=lambda value: value is None
     )
-    policy: PolicyKind = EffectPolicy()
-    memories: Mapping[str, MemoryKind] = {}
-    tools: Sequence[ToolKind] = ()
-    limits: Limits = Limits()
-    processes: Mapping[str, ProcessSpec] = {}
-    workflows: Mapping[str, WorkflowSpec] = {}
+    policy: AnyPolicy = Field(default_factory=Effect)
+    memories: Mapping[str, AnyMemory] = {}
+    tools: Sequence[Annotated[_Tools, TOOLS]] = ()
+    max_depth: int = 5
+    max_cost: Decimal | None = None
+    workflows: Annotated[
+        Mapping[str, Annotated[Workflow[Any, Any], _WORKFLOWS]],
+        WrapValidator(_in_order),
+    ] = {}
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class App:
     """The objects of a built `Spec`.
 
     Args:
         config: The policy and limits of a run, which the host also passes to the surfaces it serves,
-            and completes with its approver, such as by `dataclasses.replace`.
+            and completes with its approver, such as by `copy.replace`.
         memories: Memories by name.
-        tools: The functions of the tools (their `tools()`), in order.
-        processes: BPMN processes by name, `exar.bpmn.BpmnProcess` agents.
-        workflows: Workflows by name.
+        tools: The functions of the tools, in order.
+        workflows: The agents of the workflows by name, bound to the agents and experiences of the host.
     """
 
     config: RunConfig
     memories: Mapping[str, Memory[Any, Any]]
     tools: tuple[Tool, ...]
-    processes: Mapping[str, Agent[Any, Any]]
     workflows: Mapping[str, Agent[Any, Any]]
 
 
@@ -265,85 +195,48 @@ def load(
     path: Path,
     /,
     *,
-    engines: Mapping[str, Callable[[], Engine]] = {},
-    clients: Mapping[str, Callable[[], Client]] = {},
-    sessions: Mapping[str, Callable[[], WebSession]] = {},
+    agents: Mapping[str, Agent[Any, Any]] | None = None,
+    experiences: Mapping[str, Experience[Any, Any, Any]] | None = None,
+    engines: Mapping[str, Callable[[], Engine]] | None = None,
+    clients: Mapping[str, Callable[[], Client]] | None = None,
+    sessions: Mapping[str, Callable[[], WebSession]] | None = None,
 ) -> Spec:
-    """Reads a spec from a JSON file.
+    """Reads a spec from a JSON file over what the host owns.
 
-    The tools name what the host owns, which this binds to the functions of the host by name,
-    a name without a function fails when its tool is used with `exar.errors.Unbound`.
+    The workflows are built in dependency order over the agents and experiences,
+    and the tools name engines, clients, and sessions, which this binds to the functions of the host by name,
+    a tool fails when it is used with `exar.errors.Unbound` if its mapping is not given.
 
     Args:
         path: The file.
+        agents: The agents the workflows name.
+        experiences: The experiences the workflows name.
         engines: Database engines for the `engine` of `Sql` tools.
         clients: HTTP clients for the `client` of `OpenApi`, `WebFetch`, and `WebSearch` tools.
         sessions: Web sessions for the `session` of `WebFetch` and `WebSearch` tools.
+
+    Raises:
+        pydantic.ValidationError: If the file is no valid spec, a workflow names an unknown agent or experience,
+            workflows form a cycle, or a name is used more than once.
+        exar.errors.Unbound: If a tool names an engine, client, or session that a given mapping lacks.
     """
-    context = {HostEngine: engines, HostClient: clients, HostSession: sessions}
+    hosted = {HostEngine: engines, HostClient: clients, HostSession: sessions}
+    context = {
+        "agents": agents or {},
+        "experiences": experiences or {},
+        **{cls: funcs for cls, funcs in hosted.items() if funcs is not None},
+    }
 
     return Spec.model_validate_json(path.read_bytes(), context=context)
 
 
-def _processes(
-    specs: Mapping[str, ProcessSpec], agents: Mapping[str, Agent[Any, Any]]
-) -> dict[str, Agent[Any, Any]]:
-    """The BPMN processes of files over the agents, which need the `bpmn` extra."""
-    with extra_hint("The processes of a spec", "bpmn"):
-        from cbrkit.model.graph import from_bpmn, parse_bpmn
-
-        from .bpmn import BpmnProcess
-
-    return {
-        name: BpmnProcess(
-            graph=from_bpmn(parse_bpmn(spec.file.read_bytes())),
-            agents=agents,
-            **spec.model_dump(exclude={"file"}, exclude_unset=True),
-        )
-        for name, spec in specs.items()
-    }
-
-
-def build(spec: Spec, agents: Mapping[str, Agent[Any, Any]], /) -> App:
-    """Builds the objects of a spec over the agents of the host, in two phases.
-
-    Processes are built over the agents first,
-    then workflows in dependency order over the agents, the processes, and the workflows built before them.
-
-    Raises:
-        ValueError: If a name is used more than once, a workflow refers to an unknown name or forms a cycle,
-            or a process has problems, see `exar.bpmn.validate`.
-        exar.errors.MissingExtra: If the spec lists processes without the `bpmn` extra.
-    """
-    names = [*agents, *spec.processes, *spec.workflows]
-
-    if duplicates := sorted({name for name in names if names.count(name) > 1}):
-        raise ValueError(f"Names used more than once: {', '.join(duplicates)}")
-
-    processes = _processes(spec.processes, agents) if spec.processes else {}
-    named: dict[str, Agent[Any, Any]] = {**agents, **processes}
-    refs = {name: workflow.refs() for name, workflow in spec.workflows.items()}
-
-    if unknown := sorted(
-        {ref for names in refs.values() for ref in names} - named.keys() - refs.keys()
-    ):
-        raise ValueError(f"Workflows refer to unknown names: {', '.join(unknown)}")
-
-    try:
-        order = tuple(TopologicalSorter(refs).static_order())
-    except CycleError as error:
-        raise ValueError(
-            f"Workflows form a cycle: {' -> '.join(error.args[1])}"
-        ) from error
-
-    for name in order:
-        if name in spec.workflows:
-            named[name] = spec.workflows[name].build(named)
-
+def build(spec: Spec, /) -> App:
+    """Builds the objects of a spec: its config, memories, the tools of its configured classes, and workflows."""
     return App(
-        config=RunConfig(policy=spec.policy, limits=spec.limits),
+        config=RunConfig(
+            policy=spec.policy, max_depth=spec.max_depth, max_cost=spec.max_cost
+        ),
         memories=spec.memories,
-        tools=tuple(function for tool in spec.tools for function in tool.tools()),
-        processes=processes,
-        workflows={name: named[name] for name in spec.workflows},
+        tools=tuple(built for tool in spec.tools for built in tool.tools()),
+        workflows=spec.workflows,
     )

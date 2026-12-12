@@ -6,11 +6,12 @@ exar never replaces the tracer provider of the host, such as the one of Logfire.
 with the processor of exar added once, so the spans of a run reach the exporters of the host as well.
 Without such a provider, it is a dedicated SDK provider of exar that is never registered globally,
 so a host may still configure its own provider later, and exar picks it up for the following runs.
-Spans that a head sampler drops are never recorded, so they are missing from the captured trace too,
+Spans that a head sampler of the provider drops are never recorded, so they are missing from the captured trace too,
 and with them the steps of the trajectories of `exar.experience`.
 exar relies on the spans on purpose, as the GenAI conventions are the same across agent frameworks,
-so `provider` logs a warning once for an SDK provider whose sampler does not record every root span.
-Sampling belongs in the collector instead, such as its tail sampling, after exar recorded the spans.
+so sampling belongs in the collector instead, such as its tail sampling, after exar recorded the spans.
+A provider is only recognized by accepting span processors (`add_span_processor`),
+so a wrapper that does not, such as one that only proxies the tracer, gets the dedicated provider of exar.
 exar records spans in memory only for the traces a caller reads, see `exar.agents`.
 
 Message content follows the upstream settings only: pydantic-ai records it unless its `InstrumentationSettings`
@@ -30,61 +31,58 @@ Usage is not read from the spans while a run runs, framework adapters count it a
 see `exar.agents.spend`, so neither sampling nor the content settings change what a run spent.
 """
 
-import logging
 import threading
 import weakref
 from collections import defaultdict
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from decimal import Decimal
-from typing import Literal, Protocol, runtime_checkable
+from types import MappingProxyType
+from typing import Literal, Protocol, override, runtime_checkable
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
-from opentelemetry.sdk.trace.sampling import Sampler
 from opentelemetry.trace import StatusCode
 from opentelemetry.util.genai.handler import TelemetryHandler
 from opentelemetry.util.genai.types import (
     InputMessage,
+    MessagePart,
     OutputMessage,
     SystemInstructionPart,
 )
 from pydantic import ConfigDict, TypeAdapter
 from pydantic_core import from_json, to_json
 
-from .typing import JsonEntry, Redact, Span
+from .typing import JsonEntry, Redact, Span, Usage
 
 __all__ = [
-    "MODEL_CALLS",
     "NAME",
     "SCOPE",
     "Capture",
-    "Operation",
-    "Usage",
+    "Node",
     "agent_name",
     "agents",
     "attribute",
     "capture",
     "error_type",
+    "first_text",
     "handler",
     "input_messages",
     "invoked",
     "operation",
     "output_messages",
+    "parse_parts",
     "provider",
     "system_instructions",
     "tool_call_arguments",
-    "tool_call_result",
     "tool_name",
     "tree",
     "usage",
-    "watch",
+    "usage_attributes",
     "workflow_name",
 ]
-
-_logger = logging.getLogger(__name__)
 
 SCOPE = "exar"
 """Name of the instrumentation scope of the spans that exar opens."""
@@ -99,8 +97,8 @@ class _Processing(Protocol):
 class Capture:
     """The spans recorded for a trace while a `capture` block runs."""
 
+    trace_id: int
     spans: list[ReadableSpan] = field(default_factory=list[ReadableSpan])
-    trace_id: int | None = None
 
 
 class _Recorder(SpanProcessor):
@@ -110,22 +108,19 @@ class _Recorder(SpanProcessor):
         self._lock = threading.Lock()
         self._captures: defaultdict[int, list[Capture]] = defaultdict(list)
 
-    def watch(self, capture: Capture, trace_id: int) -> None:
+    def watch(self, capture: Capture) -> None:
         with self._lock:
-            capture.trace_id = trace_id
-            self._captures[trace_id].append(capture)
+            self._captures[capture.trace_id].append(capture)
 
     def forget(self, capture: Capture) -> None:
         with self._lock:
-            if capture.trace_id is None:
-                return
-
             captures = self._captures[capture.trace_id]
             captures.remove(capture)
 
             if not captures:
                 del self._captures[capture.trace_id]
 
+    @override
     def on_end(self, span: ReadableSpan) -> None:
         if span.context is None:
             return
@@ -138,6 +133,7 @@ class _Recorder(SpanProcessor):
 _RECORDER = _Recorder()
 _OWN = TracerProvider()
 _ATTACHED: weakref.WeakSet[_Processing] = weakref.WeakSet()
+_ATTACH = threading.Lock()
 
 
 def provider() -> trace.TracerProvider:
@@ -152,42 +148,12 @@ def provider() -> trace.TracerProvider:
     if not isinstance(current, _Processing):
         current = _OWN
 
-    if current not in _ATTACHED:
-        current.add_span_processor(_RECORDER)
-        _ATTACHED.add(current)
-
-        sdk = _sdk_provider(current)
-
-        if sdk is not None and not _records_all(sdk.sampler):
-            _logger.warning(
-                "The sampler %s of the tracer provider drops spans, which removes steps from the traces "
-                "and experience of exar, sample in the collector instead, such as by tail sampling.",
-                sdk.sampler.get_description(),
-            )
+    with _ATTACH:
+        if current not in _ATTACHED:
+            current.add_span_processor(_RECORDER)
+            _ATTACHED.add(current)
 
     return current
-
-
-def _sdk_provider(provider: object) -> TracerProvider | None:
-    """The SDK provider a provider is or proxies through its `provider`, as Logfire's does, None for another one."""
-    while not isinstance(provider, TracerProvider):
-        provider = getattr(provider, "provider", None)
-
-        if provider is None:
-            return None
-
-    return provider
-
-
-def _records_all(sampler: Sampler) -> bool:
-    """Whether a sampler records every root span, probed with the one trace id that only a ratio of one samples.
-
-    Examples:
-        >>> from opentelemetry.sdk.trace.sampling import ALWAYS_ON, DEFAULT_ON, TraceIdRatioBased
-        >>> [_records_all(sampler) for sampler in (ALWAYS_ON, DEFAULT_ON, TraceIdRatioBased(0.99))]
-        [True, True, False]
-    """
-    return sampler.should_sample(None, (1 << 128) - 1, "probe").decision.is_recording()
 
 
 def handler() -> TelemetryHandler:
@@ -198,17 +164,19 @@ def handler() -> TelemetryHandler:
 
 
 @contextmanager
-def capture() -> Generator[Capture]:
-    """Records the spans that end in a trace while the block runs, once `watch` named the trace.
+def capture(span: trace.Span, /) -> Generator[Capture]:
+    """Records the spans that end in the trace of a span while the block runs.
 
     Examples:
-        >>> with capture() as recorded:
-        ...     with handler().workflow("work") as invocation:
-        ...         watch(recorded, invocation.span)
+        >>> with handler().workflow("work") as invocation:
+        ...     with capture(invocation.span) as recorded:
+        ...         with handler().workflow("step"):
+        ...             pass
         >>> [span.name for span in recorded.spans]
-        ['invoke_workflow work']
+        ['invoke_workflow step']
     """
-    recorded = Capture()
+    recorded = Capture(trace_id=span.get_span_context().trace_id)
+    _RECORDER.watch(recorded)
 
     try:
         yield recorded
@@ -216,16 +184,13 @@ def capture() -> Generator[Capture]:
         _RECORDER.forget(recorded)
 
 
-def watch(recorded: Capture, span: trace.Span, /) -> None:
-    """Records the spans of the trace of a span into a capture."""
-    _RECORDER.watch(recorded, span.get_span_context().trace_id)
-
-
-_STATUS: dict[StatusCode, Literal["unset", "ok", "error"]] = {
-    StatusCode.UNSET: "unset",
-    StatusCode.OK: "ok",
-    StatusCode.ERROR: "error",
-}
+_STATUS: Mapping[StatusCode, Literal["unset", "ok", "error"]] = MappingProxyType(
+    {
+        StatusCode.UNSET: "unset",
+        StatusCode.OK: "ok",
+        StatusCode.ERROR: "error",
+    }
+)
 
 
 def _time(nanoseconds: int | None) -> datetime:
@@ -288,14 +253,13 @@ def tree(
     return None if root is None else record(root, span_id)
 
 
-type Operation = Literal["invoke_agent", "invoke_workflow"]
-"""The `gen_ai.operation.name` of the spans exar opens for the agents it invokes."""
-
-NAME: Mapping[str, str] = {
-    "invoke_agent": "gen_ai.agent.name",
-    "invoke_workflow": "gen_ai.workflow.name",
-}
-"""The attribute naming what a span of an `Operation` invokes, by the GenAI conventions."""
+NAME: Mapping[str, str] = MappingProxyType(
+    {
+        "invoke_agent": "gen_ai.agent.name",
+        "invoke_workflow": "gen_ai.workflow.name",
+    }
+)
+"""The attribute naming what a span of an `exar.typing.Operation` invokes, by the GenAI conventions."""
 
 MODEL_CALLS = frozenset({"chat", "text_completion", "generate_content", "embeddings"})
 """The `gen_ai.operation.name` of the model calls of the GenAI conventions, the spans whose usage counts.
@@ -305,138 +269,102 @@ and an invocation consumes what the model calls below it consumed.
 """
 
 _BYTES = ConfigDict(val_json_bytes="base64", ser_json_bytes="base64")
+_PARTS = TypeAdapter(list[MessagePart], config=_BYTES)
 _INPUT = TypeAdapter(list[InputMessage], config=_BYTES)
 _OUTPUT = TypeAdapter(list[OutputMessage], config=_BYTES)
 _SYSTEM = TypeAdapter(list[SystemInstructionPart], config=_BYTES)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Usage:
-    """Resources consumed, by the `gen_ai.usage.*` attributes of the GenAI conventions.
+def usage_attributes(usage: Usage, /) -> dict[str, int | float]:
+    """The usage as the attributes `exar.usage.*` of an invocation span, nothing without model calls.
 
-    The cost adds up the priced model calls, as pydantic-ai adds it up,
-    so a call of unknown cost adds nothing to it, and it is `None` while no call is priced,
-    which keeps an unknown cost distinct from a free one.
-
-    Args:
-        input_tokens: `input_tokens`, including the cached tokens.
-        output_tokens: `output_tokens`.
-        cache_read_input_tokens: `cache_read.input_tokens`.
-        cache_write_input_tokens: `cache_write.input_tokens`, or `cache_creation.input_tokens` as pydantic-ai writes it.
-        reasoning_output_tokens: `reasoning.output_tokens`.
-        requests: Model calls.
-        cost: Price in US dollars of the priced model calls, `None` if none is priced.
+    They mirror `gen_ai.usage.*` in a namespace of their own,
+    since backends that add up `gen_ai.usage.*` over the spans of a trace would count them twice.
+    The counts leave out zeros, and the cost is left out only while unknown, see `usage`.
 
     Examples:
-        >>> Usage(input_tokens=3, requests=1, cost=Decimal("0.5")) + Usage(input_tokens=2, requests=1)
-        Usage(input_tokens=5, output_tokens=0, cache_read_input_tokens=0, cache_write_input_tokens=0, reasoning_output_tokens=0, requests=2, cost=Decimal('0.5'))
-        >>> (Usage(requests=1) + Usage(requests=1)).cost is None
+        >>> usage_attributes(Usage(input_tokens=3, cache_write_input_tokens=1, requests=1, cost=Decimal("0.5")))
+        {'exar.usage.input_tokens': 3, 'exar.usage.cache_write.input_tokens': 1, 'exar.usage.requests': 1, 'exar.usage.cost': 0.5}
+    """
+    if not usage.requests:
+        return {}
+
+    values: dict[str, int | float] = {
+        f"exar.usage.{key}": count
+        for name, key in _COUNTED.items()
+        if (count := getattr(usage, name))
+    }
+
+    if usage.cost is not None:
+        values["exar.usage.cost"] = float(usage.cost)
+
+    return values
+
+
+def _counted(attributes: Mapping[str, object], /) -> Usage | None:
+    """The usage an invocation span counted (`usage_attributes`), `None` if it counted no model call.
+
+    Examples:
+        >>> _counted({"exar.usage.input_tokens": 3, "exar.usage.requests": 1})
+        Usage(input_tokens=3, output_tokens=0, cache_read_input_tokens=0, cache_write_input_tokens=0, reasoning_output_tokens=0, requests=1, cost=None)
+        >>> _counted({"gen_ai.usage.input_tokens": 3}) is None
         True
     """
+    if "exar.usage.requests" not in attributes:
+        return None
 
-    input_tokens: int = 0
-    output_tokens: int = 0
-    cache_read_input_tokens: int = 0
-    cache_write_input_tokens: int = 0
-    reasoning_output_tokens: int = 0
-    requests: int = 0
-    cost: Decimal | None = None
-
-    def __add__(self, other: Usage, /) -> Usage:
-        counts = {name: getattr(self, name) + getattr(other, name) for name in _COUNTED}
-        costs = [cost for cost in (self.cost, other.cost) if cost is not None]
-
-        return Usage(**counts, cost=sum(costs, Decimal(0)) if costs else None)
-
-    def attributes(self) -> dict[str, int | float]:
-        """The usage as the attributes `exar.usage.*` of an invocation span, nothing without model calls.
-
-        They mirror `gen_ai.usage.*` in a namespace of their own,
-        since backends that add up `gen_ai.usage.*` over the spans of a trace would count them twice.
-        The counts leave out zeros, and the cost is left out only while unknown, see `counted`.
-
-        Examples:
-            >>> Usage(input_tokens=3, cache_write_input_tokens=1, requests=1, cost=Decimal("0.5")).attributes()
-            {'exar.usage.input_tokens': 3, 'exar.usage.cache_write.input_tokens': 1, 'exar.usage.requests': 1, 'exar.usage.cost': 0.5}
-        """
-        if not self.requests:
-            return {}
-
-        values: dict[str, int | float] = {
-            f"exar.usage.{key}": getattr(self, name)
-            for name, key in _COUNTED.items()
-            if getattr(self, name)
-        }
-
-        if self.cost is not None:
-            values["exar.usage.cost"] = float(self.cost)
-
-        return values
-
-    @classmethod
-    def counted[V](cls, attributes: Mapping[str, V], /) -> Usage | None:
-        """The usage an invocation span counted (`attributes`), `None` if it counted no model call.
-
-        Examples:
-            >>> Usage.counted({"exar.usage.input_tokens": 3, "exar.usage.requests": 1})
-            Usage(input_tokens=3, output_tokens=0, cache_read_input_tokens=0, cache_write_input_tokens=0, reasoning_output_tokens=0, requests=1, cost=None)
-            >>> Usage.counted({"gen_ai.usage.input_tokens": 3}) is None
-            True
-        """
-        if "exar.usage.requests" not in attributes:
-            return None
-
-        counts = {
+    return Usage(
+        **{
             name: _int(attributes.get(f"exar.usage.{key}"))
             for name, key in _COUNTED.items()
-        }
+        },
+        cost=_decimal(attributes.get("exar.usage.cost")),
+    )
 
-        return cls(**counts, cost=_decimal(attributes.get("exar.usage.cost")))
 
-    @classmethod
-    def of[V](cls, attributes: Mapping[str, V], /) -> Usage:
-        """The usage of a span by its attributes, nothing unless it is a model call (`MODEL_CALLS`).
+def _called(attributes: Mapping[str, object], /) -> Usage:
+    """The usage of a span by its attributes, nothing unless it is a model call.
 
-        The cost is the attribute `operation.cost`, as pydantic-ai and Logfire write it.
-        Without it, the cost is unknown.
+    The cost is the attribute `operation.cost`, as pydantic-ai and Logfire write it.
+    Without it, the cost is unknown.
 
-        Examples:
-            >>> Usage.of({"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 3, "operation.cost": 0.5})
-            Usage(input_tokens=3, output_tokens=0, cache_read_input_tokens=0, cache_write_input_tokens=0, reasoning_output_tokens=0, requests=1, cost=Decimal('0.5'))
-            >>> Usage.of({"gen_ai.operation.name": "invoke_agent", "gen_ai.usage.input_tokens": 3}).input_tokens
-            0
-        """
-        if attributes.get("gen_ai.operation.name") not in MODEL_CALLS:
-            return cls()
+    Examples:
+        >>> _called({"gen_ai.operation.name": "chat", "gen_ai.usage.input_tokens": 3, "operation.cost": 0.5})
+        Usage(input_tokens=3, output_tokens=0, cache_read_input_tokens=0, cache_write_input_tokens=0, reasoning_output_tokens=0, requests=1, cost=Decimal('0.5'))
+        >>> _called({"gen_ai.operation.name": "invoke_agent", "gen_ai.usage.input_tokens": 3}).input_tokens
+        0
+    """
+    if attributes.get("gen_ai.operation.name") not in MODEL_CALLS:
+        return Usage()
 
-        def count(keys: tuple[str, ...]) -> int:
-            return next(
-                (
-                    n
-                    for key in keys
-                    if (n := _int(attributes.get(f"gen_ai.usage.{key}")))
-                ),
-                0,
-            )
-
-        return replace(
-            cls(requests=1, cost=_decimal(attributes.get("operation.cost"))),
-            **{name: count(keys) for name, keys in _KEYS.items()},
+    def count(key: str) -> int:
+        return next(
+            (
+                n
+                for name in (key, _ALIASES.get(key, key))
+                if (n := _int(attributes.get(f"gen_ai.usage.{name}")))
+            ),
+            0,
         )
 
+    return Usage(
+        **{name: count(key) for name, key in _COUNTED.items() if name != "requests"},
+        requests=1,
+        cost=_decimal(attributes.get("operation.cost")),
+    )
 
-_KEYS = {
-    "input_tokens": ("input_tokens",),
-    "output_tokens": ("output_tokens",),
-    "cache_read_input_tokens": ("cache_read.input_tokens",),
-    "cache_write_input_tokens": (
-        "cache_write.input_tokens",
-        "cache_creation.input_tokens",
-    ),
-    "reasoning_output_tokens": ("reasoning.output_tokens",),
-}
 
-_COUNTED = {name: keys[0] for name, keys in _KEYS.items()} | {"requests": "requests"}
+_COUNTED = MappingProxyType(
+    {
+        field.name: field.metadata["attribute"]
+        for field in fields(Usage)
+        if "attribute" in field.metadata
+    }
+)
+"""The fields of a `Usage` that count, by the suffix of their attributes `exar.usage.*` and `gen_ai.usage.*`."""
+
+_ALIASES = MappingProxyType({"cache_write.input_tokens": "cache_creation.input_tokens"})
+"""Other names that model providers write an attribute of `gen_ai.usage.*` under, as pydantic-ai does."""
 
 
 def _number(value: object) -> int | float | None:
@@ -479,6 +407,37 @@ def _conform(messages: JsonEntry) -> JsonEntry:
                 part["response"] = part.pop("result", None)
 
     return messages
+
+
+class Node(Protocol):
+    """A span or a node of a pydantic-evals span tree, which the functions of exar read the attributes and children of."""
+
+    @property
+    def attributes(self) -> Mapping[str, object]: ...
+
+    @property
+    def children(self) -> Sequence[Node]: ...
+
+
+def first_text(node: Node, key: str, /) -> tuple[Node, str] | None:
+    """The first node, the given one or below it depth first, that holds a string under an attribute, and the string.
+
+    Examples:
+        >>> from datetime import datetime
+        >>> now = datetime.now()
+        >>> leaf = Span(name="b", span_id="2", start=now, end=now, attributes={"key": "x"})
+        >>> root = Span(name="a", span_id="1", start=now, end=now, children=(leaf,))
+        >>> first_text(root, "key") == (leaf, "x"), first_text(root, "other")
+        (True, None)
+    """
+    if isinstance(value := node.attributes.get(key), str):
+        return node, value
+
+    for child in node.children:
+        if (found := first_text(child, key)) is not None:
+            return found
+
+    return None
 
 
 def _text(span: Span, key: str) -> str | None:
@@ -537,9 +496,9 @@ def tool_call_arguments(span: Span, /) -> JsonEntry:
     return attribute(span, "gen_ai.tool.call.arguments")
 
 
-def tool_call_result(span: Span, /) -> JsonEntry:
-    """`gen_ai.tool.call.result`, parsed."""
-    return attribute(span, "gen_ai.tool.call.result")
+def parse_parts(data: bytes | str, /) -> list[MessagePart]:
+    """The message parts of a JSON array as the spans record them, with binary data as base64."""
+    return _PARTS.validate_json(data)
 
 
 def input_messages(span: Span, /) -> list[InputMessage]:
@@ -564,15 +523,15 @@ def system_instructions(span: Span, /) -> list[SystemInstructionPart]:
 
 
 def usage(span: Span, /) -> Usage:
-    """What the model calls of a span and every span below it consumed, see `Usage.of`.
+    """What the model calls of a span and every span below it consumed, see `_called`.
 
-    It is the usage an invocation counted (`Usage.counted`), else that of a model call itself
+    It is the usage an invocation counted (`_counted`), else that of a model call itself
     and of every span below it.
     """
-    if (counted := Usage.counted(span.attributes)) is not None:
+    if (counted := _counted(span.attributes)) is not None:
         return counted
 
-    return sum((usage(child) for child in span.children), Usage.of(span.attributes))
+    return sum((usage(child) for child in span.children), _called(span.attributes))
 
 
 def agents(span: Span, /) -> tuple[str, ...]:
