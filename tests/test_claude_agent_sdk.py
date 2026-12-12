@@ -6,14 +6,13 @@ from claude_agent_sdk import (
 from mcp import Client
 from mcp.types import ImageContent, TextContent
 from pydantic import TypeAdapter
-from pydantic_ai import BinaryContent
 
-from exar.agents import RunConfig, run_async
+from exar import policy
+from exar.agents import run
 from exar.claude_agent_sdk import ClaudeAgent, can_use_tool, tools
-from exar.policy import EffectPolicy
-from exar.tools import Retry, effect
-from exar.tools.batch import tool_return
-from exar.typing import Action, Effect
+from exar.errors import Retry
+from exar.tools import effect
+from exar.typing import Action, Effect, File, RunConfig, ToolResult
 
 
 async def search(query: str, limit: int = 10) -> str:
@@ -33,8 +32,10 @@ async def save(text: str) -> str:
 @effect("read")
 async def look(name: str) -> object:
     """Looks at a file."""
-    return tool_return(
-        {"name": name}, "seen", [BinaryContent(b"png", media_type="image/png")]
+    return ToolResult(
+        data={"name": name},
+        text="seen",
+        files=(File(name="a", media_type="image/png", data=b"png"),),
     )
 
 
@@ -62,7 +63,8 @@ async def test_tools_serve_schema_and_retry() -> None:
 
 
 async def test_claude_agent_serves_its_tools_with_their_effects() -> None:
-    options = ClaudeAgent(name="claude", servers={"notes": [search, save]})._options
+    agent = ClaudeAgent(name="claude", servers={"notes": [search, save]})
+    options = agent.session_options()
 
     assert isinstance(options.mcp_servers, dict) and set(options.mcp_servers) == {
         "notes"
@@ -71,7 +73,7 @@ async def test_claude_agent_serves_its_tools_with_their_effects() -> None:
     assert options.output_format is None
     assert ClaudeAgent(
         name="claude", output=TypeAdapter(list[int])
-    )._options.output_format == {
+    ).session_options().output_format == {
         "type": "json_schema",
         "schema": {"type": "array", "items": {"type": "integer"}},
     }
@@ -84,8 +86,8 @@ async def test_claude_agent_serves_its_tools_with_their_effects() -> None:
             for name in ("search", "save")
         ]
 
-    trace = await run_async(
-        decisions, None, RunConfig(policy=EffectPolicy(write="deny", execute="allow"))
+    trace = await run(
+        decisions, None, RunConfig(policy=policy.Effect(write="deny", execute="allow"))
     )
 
     assert [type(decision) for decision in trace.output] == [
@@ -112,10 +114,10 @@ async def test_can_use_tool_maps_the_policy_of_the_run() -> None:
             for name in ("search", "save", "Bash", "drop")
         ]
 
-    trace = await run_async(
+    trace = await run(
         decisions,
         None,
-        RunConfig(policy=EffectPolicy(write="ask", execute="deny"), approve=approve),
+        RunConfig(policy=policy.Effect(write="ask", execute="deny"), approve=approve),
     )
 
     assert [type(decision) for decision in trace.output] == [

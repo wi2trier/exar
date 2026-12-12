@@ -1,7 +1,7 @@
-import asyncio
 from collections.abc import AsyncIterator
 from types import NoneType
 
+import anyio
 import pytest
 from fastmcp import FastMCP
 from mcp import MCPError
@@ -18,7 +18,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 
-from exar.mcp_client import McpClient
+from exar.pydantic_ai.mcp_client import McpClient
 
 
 def _app() -> FastMCP:
@@ -53,7 +53,7 @@ async def connected() -> AsyncIterator[McpClient[None]]:
 
     async with client.supervised():
         while client.tools is None:
-            await asyncio.sleep(0.01)
+            await anyio.sleep(0.01)
 
         yield client
 
@@ -154,13 +154,13 @@ async def test_a_server_is_asked_for_its_tools_again() -> None:
 
     async with client.supervised():
         while client.tools is None:
-            await asyncio.sleep(0.01)
+            await anyio.sleep(0.01)
 
         @app.tool
         def merge(key: str) -> str:
             """Merge two records."""
             return f"merged {key}"
 
-        async with asyncio.timeout(5):
+        with anyio.fail_after(5):
             while "merge" not in (client.tools or {}):
-                await asyncio.sleep(0.01)
+                await anyio.sleep(0.01)

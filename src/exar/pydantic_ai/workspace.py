@@ -13,7 +13,7 @@ import posixpath
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, override
 
 from opentelemetry import trace
 from pydantic_ai import AgentRunResult, RunContext
@@ -137,9 +137,10 @@ class RecordWorkspace[D](AbstractCapability[D]):
     max_file_bytes: int = 100_000
     max_total_bytes: int = 1_000_000
 
+    @override
     async def wrap_run(
         self, ctx: RunContext[D], *, handler: WrapRunHandler
-    ) -> AgentRunResult[Any]:
+    ) -> AgentRunResult[Any]:  # as the base declares it
         """Compares the files of the workspace before and after the run, which may fail."""
         workspace = ctx.workspace
 

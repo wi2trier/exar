@@ -4,6 +4,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import anyio
 import pytest
 from cbrkit.indexable import InMemory
 from cbrkit.sim.strings import WordCoverage
@@ -38,18 +39,19 @@ from pydantic_ai.settings import ModelSettings
 from pydantic_ai.usage import RequestUsage, RunUsage
 
 from exar import otel
-from exar.agents import FunctionAgent, RunConfig, call, decide, run_async, usage
-from exar.experience import CHANGES, FileChanges, Files, Retained, StorageExperience
-from exar.otel import Usage
-from exar.policy import EffectPolicy, allow_all
+from exar.agents import call, policy_decision, run, spent
+from exar.errors import Retry
+from exar.experience import CHANGES, FileChanges, Files, StorageExperience
+from exar.policy import Effect, allow_all
 from exar.pydantic_ai import (
     CountUsage,
     DeclaredEffects,
     EffectGate,
+    ExperienceNote,
+    ExperienceTool,
     PydanticAiAgent,
     Read,
     RecordWorkspace,
-    RetrieveExperience,
     ToolNote,
     instrumentation,
     latest_read,
@@ -65,8 +67,17 @@ from exar.pydantic_ai.compaction import (
     is_compaction,
 )
 from exar.text import as_text
-from exar.tools import Retry, effect
-from exar.typing import Action, Decision, Policy, Trace, Verdict
+from exar.tools import effect
+from exar.typing import (
+    Action,
+    Assessment,
+    Decision,
+    Policy,
+    RunConfig,
+    Trace,
+    Usage,
+    Verdict,
+)
 from exar.workflows import Chain
 
 Agent.instrument_all(instrumentation())
@@ -133,7 +144,7 @@ async def test_traces_the_run_in_a_workflow() -> None:
         toolsets=[toolset([search])],
     )
     researcher = PydanticAiAgent(run=agent.run, name="researcher", effect="read")
-    trace = await run_async(
+    trace = await run(
         Chain[str, str](agents=[researcher]), "go", RunConfig(policy=allow_all)
     )
     tools = [span for span in trace.walk() if otel.operation(span) == "execute_tool"]
@@ -171,7 +182,7 @@ async def test_records_only_the_share_of_a_run_on_a_shared_usage() -> None:
         ),
         name="looker",
     )
-    trace = await run_async(agent, ["Look at", "this"], RunConfig(policy=allow_all))
+    trace = await run(agent, ["Look at", "this"], RunConfig(policy=allow_all))
     [chat] = [span for span in trace.walk() if otel.operation(span) == "chat"]
     [invocation] = [span for span in trace.walk() if otel.attribute(span, "metadata")]
 
@@ -214,9 +225,9 @@ async def test_usage_counts_every_request_of_nested_and_failed_runs() -> None:
         with pytest.raises(ValueError, match="broken"):
             await call(PydanticAiAgent(run=failing().run, name="failing"), task)
 
-        return usage()
+        return spent()
 
-    trace = await run_async(host, "go", RunConfig(policy=allow_all))
+    trace = await run(host, "go", RunConfig(policy=allow_all))
     [led, failed] = trace.root.children
     chats = [span for span in led.walk() if otel.operation(span) == "chat"]
 
@@ -255,8 +266,8 @@ async def test_traced_events_nests_the_run_and_passes_errors(
         return "done"
 
     greeted, failed = (
-        await run_async(host, greeter, RunConfig(policy=allow_all)),
-        await run_async(host, failing(), RunConfig(policy=allow_all)),
+        await run(host, greeter, RunConfig(policy=allow_all)),
+        await run(host, failing(), RunConfig(policy=allow_all)),
     )
     [chat] = greeted.root.children
     [broken] = failed.root.children
@@ -280,10 +291,10 @@ async def test_traced_events_nests_the_run_and_passes_errors(
     )
 
     traces: list[Trace[str, str]] = []
-    run = greeter.run_stream_events("go")
+    events = greeter.run_stream_events("go")
 
     async for _ in traced_events(
-        run, "go", RunConfig(policy=allow_all), name="chat", on_trace=traces.append
+        events, "go", RunConfig(policy=allow_all), name="chat", on_trace=traces.append
     ):
         pass
 
@@ -309,11 +320,11 @@ async def test_traced_events_keeps_the_run_out_of_the_consumer() -> None:
     # Outside the run there is no policy, and the consumer fails between events.
     with pytest.raises(RuntimeError, match="No policy"):
         async for _ in events:
-            decide(Action(kind="tool", name="probe", effect="read"))
+            policy_decision(Action(kind="tool", name="probe", effect="read"))
 
     del events
     gc.collect()
-    await asyncio.sleep(0.1)
+    await anyio.sleep(0.1)
 
     assert not errors
 
@@ -330,10 +341,10 @@ async def test_effect_gate_hides_and_pauses() -> None:
         ],
         capabilities=[EffectGate()],
     )
-    trace = await run_async(
+    trace = await run(
         PydanticAiAgent(run=agent.run, name="agent"),
         "go",
-        RunConfig(policy=EffectPolicy(write="ask", execute="deny")),
+        RunConfig(policy=Effect(write="ask", execute="deny")),
     )
     [chat] = [span for span in trace.walk() if otel.operation(span) == "chat"]
     offered = otel.attribute(chat, "gen_ai.tool.definitions")
@@ -360,7 +371,7 @@ async def test_declared_effects_reach_the_gate() -> None:
         FunctionModel(respond),
         toolsets=[FunctionToolset([Tool[object](mail)])],
         capabilities=[
-            EffectGate(lambda _: EffectPolicy(execute="deny")),
+            EffectGate(lambda _: Effect(execute="deny")),
             DeclaredEffects({"mail": "read"}),
         ],
     )
@@ -623,16 +634,20 @@ async def test_summary_called_a_tool_is_asked_again_without_tools() -> None:
     assert noted == []
 
 
+async def four(task: str) -> str:
+    return "4"
+
+
 @pytest.mark.parametrize(("text", "hinted"), [(["Add 2 and 3"], True), ([], False)])
-async def test_retrieve_experience_multimodal(text: list[str], hinted: bool) -> None:
-    cases = StorageExperience[int, str, str](storage=InMemory(), measure=WordCoverage())
-    trace = await run_async(
-        FunctionAgent(func=lambda task: "4"), "Add 2 and 2", RunConfig(policy=allow_all)
+async def test_experience_note_multimodal(text: list[str], hinted: bool) -> None:
+    cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+    trace = await run(four, "Add 2 and 2", RunConfig(policy=allow_all))
+    await cases.retain(
+        [Assessment(trace=trace, verdict=Verdict(score=1.0, passed=True))]
     )
-    await cases.retain([Retained(trace=trace, verdict=Verdict(score=1.0, passed=True))])
     agent = Agent(
         TestModel(),
-        capabilities=[RetrieveExperience(experience=cases, task=prompt_text)],
+        capabilities=[ExperienceNote(experience=cases, task=prompt_text)],
     )
     result = await agent.run([*text, ImageUrl("https://example.com/sum.png")])
     messages = result.all_messages()
@@ -654,17 +669,15 @@ def test_prompts_render_media_as_placeholders() -> None:
     )
 
 
-async def test_retrieve_experience_tool() -> None:
-    cases = StorageExperience[int, str, str](storage=InMemory(), measure=WordCoverage())
-    trace = await run_async(
-        FunctionAgent(func=lambda task: "4"), "Add 2 and 2", RunConfig(policy=allow_all)
+async def test_experience_tool() -> None:
+    cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+    trace = await run(four, "Add 2 and 2", RunConfig(policy=allow_all))
+    await cases.retain(
+        [Assessment(trace=trace, verdict=Verdict(score=1.0, passed=True))]
     )
-    await cases.retain([Retained(trace=trace, verdict=Verdict(score=1.0, passed=True))])
     agent = Agent(
         TestModel(call_tools=["retrieve_experience"]),
-        capabilities=[
-            RetrieveExperience(experience=cases, task=prompt_text, mode="tool")
-        ],
+        capabilities=[ExperienceTool(experience=cases, task=prompt_text)],
     )
     messages = (await agent.run("Add 2 and 3")).all_messages()
     [result] = [
@@ -730,7 +743,7 @@ async def test_record_workspace(tmp_path: Path) -> None:
     async def solve(task: str) -> str:
         return (await agent.run(task)).output
 
-    trace = await run_async(solve, "Sum", RunConfig(policy=allow_all))
+    trace = await run(solve, "Sum", RunConfig(policy=allow_all))
     changes = FileChanges.of(trace)
 
     assert [span.name for span in trace.walk() if CHANGES in span.attributes] == [
@@ -742,5 +755,6 @@ async def test_record_workspace(tmp_path: Path) -> None:
         ("solve.py", "added", "print(4)\n"),
     ]
     assert '<file path="solve.py" change="added">' in await Files()(
-        [Retained(trace=trace, verdict=Verdict(score=1.0, passed=True))], "Sum"
+        [Assessment(trace=trace, verdict=Verdict(score=1.0, passed=True))],
+        "Sum",
     )

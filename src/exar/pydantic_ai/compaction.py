@@ -31,7 +31,6 @@ replay the whole history of a later run, so `CompactionWindow` sends only the wi
 It is a workaround until pydantic-ai issue #7289 is resolved.
 """
 
-import asyncio
 from collections.abc import (
     AsyncGenerator,
     Awaitable,
@@ -40,9 +39,11 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field, replace
+from copy import replace
+from dataclasses import dataclass, field
 from typing import Any, NamedTuple, override
 
+import anyio
 from pydantic_ai import RunContext
 from pydantic_ai.capabilities import (
     TRANSIENT_MODEL_ERRORS,
@@ -73,7 +74,12 @@ from pydantic_ai.messages import (
     UserPromptPart,
     post_compaction_window,
 )
-from pydantic_ai.models import Model, ModelRequestContext, ModelRequestParameters
+from pydantic_ai.models import (
+    Model,
+    ModelRequestContext,
+    ModelRequestParameters,
+    StreamedResponse,
+)
 from pydantic_ai.models.wrapper import WrapperModel
 from pydantic_ai.settings import ModelSettings, merge_model_settings
 from pydantic_ai.usage import RequestUsage
@@ -84,7 +90,6 @@ __all__ = [
     "COMPACTION",
     "COMPACT_PROMPT",
     "CompactionWindow",
-    "Overflow",
     "SummaryCompaction",
     "SummaryRetries",
     "compaction_cut",
@@ -135,11 +140,13 @@ PROMPT_RESERVE_TOKENS = 1024
 """What a refused summary sheds on top of its output cap, covering the prompt and counting drift."""
 MAX_ATTEMPTS = 3
 """Prefixes to offer before giving up, more would mean the reported counts bear no relation to the provider's."""
+MAX_REQUEST_ATTEMPTS = 3
+"""Times a summary request is sent before a transient error of the model is raised."""
+MAX_RETRY_DELAY = 30.0
+"""The longest wait in seconds before a retry, a provider asking for longer is not waited for."""
 COMPACTION = "compaction"
 """The handler a summary is recorded under, on `CompactionRecord.handler`."""
 
-type Overflow = Callable[[Exception, Sequence[ModelMessage]], bool]
-"""Whether an error of a request, with the messages it ended on, means the request did not fit."""
 
 # llama.cpp rejects an oversized prompt with this error type.
 LLAMACPP_OVERFLOW_TYPE = "exceed_context_size_error"
@@ -313,7 +320,6 @@ async def _summarize(
     /,
     *,
     max_tokens: int = SUMMARY_MAX_TOKENS,
-    is_overflow: Overflow = is_context_overflow,
 ) -> str:
     """Summarizes a conversation, summarizing what an overflowing summary shed after it until it covers everything.
 
@@ -324,23 +330,18 @@ async def _summarize(
         ask: Asks for the summary as the next turn of a prefix of the conversation,
             raising `_SummaryFailed` with the response it ended on where it was cut for length.
         max_tokens: Output cap of the summary.
-        is_overflow: Whether an error of `ask`, with the messages its run ended on, means the request did not fit.
 
     Raises:
         Exception: The error of the last attempt, or of any attempt that did not overflow.
     """
-    summary, covered = await _summarize_prefix(
-        messages, ask, max_tokens=max_tokens, is_overflow=is_overflow
-    )
+    summary, covered = await _summarize_prefix(messages, ask, max_tokens=max_tokens)
 
     while covered < len(messages):
         rest = [
             ModelRequest(parts=[CompactionPart(content=summary)]),
             *messages[covered:],
         ]
-        summary, more = await _summarize_prefix(
-            rest, ask, max_tokens=max_tokens, is_overflow=is_overflow
-        )
+        summary, more = await _summarize_prefix(rest, ask, max_tokens=max_tokens)
         # The summary heading the rest is no message of the conversation.
         covered += more - 1
 
@@ -353,7 +354,6 @@ async def _summarize_prefix(
     /,
     *,
     max_tokens: int,
-    is_overflow: Overflow,
 ) -> tuple[str, int]:
     """The summary of the longest prefix of *messages* that fits, shedding from their tail while it overflows, and its length."""
     *retries, final = _plan(messages, max_tokens)
@@ -362,11 +362,11 @@ async def _summarize_prefix(
         try:
             return await ask(messages[:cut]), cut
         except _SummaryFailed as failed:
-            if not is_overflow(failed.error, failed.messages):
+            if not is_context_overflow(failed.error, failed.messages):
                 raise failed.error from None
-        # Any error can mean an overflow, which `is_overflow` decides.
+        # Any error can mean an overflow, which `is_context_overflow` decides.
         except Exception as error:
-            if not is_overflow(error, ()):
+            if not is_context_overflow(error, ()):
                 raise
 
     try:
@@ -556,21 +556,18 @@ def place_compactions(
     return placed
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SummaryRetries:
-    """How a summary request retries an error, like the `RetryOnModelErrors` of pydantic-ai does for a run.
+    """Which errors a summary request retries, like the `RetryOnModelErrors` of pydantic-ai does for a run.
 
-    It waits as long as the error asks, or one second doubling for each retry, and gives up on a longer wait than `max_delay`.
+    It waits as long as the error asks, or one second doubling for each retry,
+    sends at most `MAX_REQUEST_ATTEMPTS` times, and gives up on a longer wait than `MAX_RETRY_DELAY`.
 
     Args:
         retry_on: The errors to retry.
-        max_attempts: How often a request is attempted, the first attempt included.
-        max_delay: The longest wait before a retry, in seconds.
     """
 
     retry_on: tuple[type[ModelAPIError], ...] = TRANSIENT_MODEL_ERRORS
-    max_attempts: int = 3
-    max_delay: float = 30.0
 
 
 def _compact_prompt[D](ctx: RunContext[D], /) -> str:
@@ -600,7 +597,6 @@ class SummaryCompaction[D](AbstractCapability[D]):
     Args:
         prompt: Renders the request for the summary from the run, in the language of its conversation.
         model_settings: Settings of the summary on top of the conversation's, which leave the cached prefix intact.
-        is_overflow: Whether an error of a summary, with the messages it ended on, means its request did not fit.
         retries: How a summary request retries an error.
     """
 
@@ -610,7 +606,6 @@ class SummaryCompaction[D](AbstractCapability[D]):
             max_tokens=SUMMARY_MAX_TOKENS, thinking=False
         )
     )
-    is_overflow: Overflow = is_context_overflow
     retries: SummaryRetries = field(default_factory=SummaryRetries)
 
     @override
@@ -637,7 +632,6 @@ class SummaryCompaction[D](AbstractCapability[D]):
             messages[:cut],
             ask,
             max_tokens=(settings or {}).get("max_tokens", SUMMARY_MAX_TOKENS),
-            is_overflow=self.is_overflow,
         )
         part = CompactionPart(content=summary)
         head = ModelRequest(parts=[part])
@@ -703,21 +697,21 @@ async def _request(
     retries: SummaryRetries,
 ) -> ModelResponse:
     """The response of *model*, asked again after an error as *retries* allow."""
-    for attempt in range(1, retries.max_attempts):
+    for attempt in range(1, MAX_REQUEST_ATTEMPTS):
         try:
             return await model.request(messages, settings, parameters)
         except retries.retry_on as error:
             delay = (
-                min(2 ** (attempt - 1), retries.max_delay)
+                min(2 ** (attempt - 1), MAX_RETRY_DELAY)
                 if error.retry_after is None
                 else error.retry_after
             )
 
             # A provider asking for a longer wait would hold the conversation that long.
-            if delay > retries.max_delay:
+            if delay > MAX_RETRY_DELAY:
                 raise
 
-            await asyncio.sleep(delay)
+            await anyio.sleep(delay)
 
     return await model.request(messages, settings, parameters)
 
@@ -746,8 +740,8 @@ class _OverflowModel(WrapperModel):
         messages: list[ModelMessage],
         model_settings: ModelSettings | None,
         model_request_parameters: ModelRequestParameters,
-        run_context: RunContext[Any] | None = None,
-    ) -> AsyncGenerator[Any]:
+        run_context: RunContext[Any] | None = None,  # as the base declares it
+    ) -> AsyncGenerator[StreamedResponse]:
         try:
             async with super().request_stream(
                 messages, model_settings, model_request_parameters, run_context
@@ -764,6 +758,7 @@ class CompactionWindow[D](AbstractCapability[D]):
     A workaround until pydantic-ai honors compaction boundaries for every adapter (issue #7289).
     """
 
+    @override
     async def before_model_request(
         self, ctx: RunContext[D], request_context: ModelRequestContext
     ) -> ModelRequestContext:

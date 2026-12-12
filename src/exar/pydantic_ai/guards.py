@@ -14,11 +14,13 @@ The image guards and the fence reshape the request on the wire only,
 since the messages of the run are the history it stores, and their parts are shared with it.
 """
 
+import dataclasses
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Any, NoReturn, Self, TypeGuard
+from copy import replace
+from dataclasses import dataclass
+from typing import TypedDict, TypeGuard, override
 
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from pydantic_ai import BinaryContent, ImageUrl, ModelRetry, RunContext
 from pydantic_ai.capabilities import (
     AbstractCapability,
@@ -49,11 +51,13 @@ from pydantic_ai_harness import ToolOutputLimits
 from pydantic_core import from_json, to_json
 
 from exar.text import leading_text, tagged, truncate_middle
-from exar.tools.batch import as_return
 
 from .notes import Render
+from .state import PerRun
+from .tools import as_return
 
 __all__ = [
+    "LIMIT_NOTES",
     "IncompleteToolCallGuard",
     "LenientArguments",
     "LimitNotes",
@@ -65,12 +69,17 @@ __all__ = [
 ]
 
 
-def _lists(schema: Mapping[str, Any]) -> bool:
+def _lists(schema: Mapping[str, object]) -> bool:
     """Whether a JSON schema admits a list."""
-    return schema.get("type") == "array" or any(map(_lists, schema.get("anyOf", ())))
+    options = schema.get("anyOf")
+
+    return schema.get("type") == "array" or (
+        isinstance(options, list)
+        and any(isinstance(option, Mapping) and _lists(option) for option in options)
+    )
 
 
-def _lenient(value: Any, schema: Mapping[str, Any]) -> Any:
+def _lenient(value: object, schema: Mapping[str, object]) -> object:
     """A value with a JSON string literal decoded and a bare item listed where the schema admits a list.
 
     Examples:
@@ -91,8 +100,10 @@ def _lenient(value: Any, schema: Mapping[str, Any]) -> Any:
     return value
 
 
-def _repaired(args: RawToolArgs, tool_def: ToolDefinition) -> dict[str, Any] | None:
-    """The arguments with each top-level value repaired against its schema, None if none changes."""
+def _repaired(
+    args: RawToolArgs, tool_def: ToolDefinition, failing: Collection[str]
+) -> dict[str, object] | None:
+    """The arguments with each failing top-level value repaired against its schema, None if none changes."""
     if isinstance(args, str):
         try:
             args = from_json(args)
@@ -102,11 +113,11 @@ def _repaired(args: RawToolArgs, tool_def: ToolDefinition) -> dict[str, Any] | N
     if not isinstance(args, dict):
         return None
 
-    properties: Mapping[str, Mapping[str, Any]] = tool_def.parameters_json_schema.get(
-        "properties", {}
-    )
+    properties = tool_def.parameters_json_schema.get("properties", {})
     repaired = {
-        name: _lenient(value, properties[name]) if name in properties else value
+        name: _lenient(value, properties[name])
+        if name in failing and name in properties
+        else value
         for name, value in args.items()
     }
 
@@ -118,11 +129,12 @@ class LenientArguments[D](AbstractCapability[D]):
     """Repairs the two slips models make in tool arguments that fail validation.
 
     A string JSON-encoded twice, which the autoparser of llama.cpp lets through, and a bare item sent for a list.
-    Valid arguments reach the tool as sent, so content that merely is in quotes keeps them.
+    Only the failing arguments are repaired, so valid ones reach the tool as sent and content that merely is in quotes keeps them.
     A repair that still fails reports the error of the arguments as sent.
     Only the arguments are repaired, the published schema stays as it is, so no model is steered toward either slip.
     """
 
+    @override
     async def wrap_tool_validate(
         self,
         ctx: RunContext[D],
@@ -135,8 +147,9 @@ class LenientArguments[D](AbstractCapability[D]):
         """The arguments validated as sent, or repaired if they fail."""
         try:
             return await handler(args)
-        except (ValidationError, ModelRetry) as error:
-            repaired = _repaired(args, tool_def)
+        except ValidationError as error:
+            failing = {str(issue["loc"][0]) for issue in error.errors() if issue["loc"]}
+            repaired = _repaired(args, tool_def, failing)
 
             if repaired is None:
                 raise
@@ -161,9 +174,11 @@ class IncompleteToolCallGuard[D](AbstractCapability[D]):
     The arguments of such a call are whatever fit, usually unparseable JSON, sometimes valid JSON missing its tail.
     The first sends pydantic-ai into retries of the same overflowing request,
     the second runs a call the model never finished, such as half of an edit.
-    pydantic-ai raises `IncompleteToolCall` only for unparseable arguments,
-    of a deferred call at once and of any other once the retries are spent,
-    so this raises it up front for every call.
+    Since 2.78 pydantic-ai raises `IncompleteToolCall` itself for a cut-off call,
+    but only when its arguments fail validation and the response has no final result.
+    Cut-off arguments that still validate, such as half of an edit with its optional fields missing, run,
+    and a response with a valid output keeps retrying the cut-off call.
+    This guard stays so every call fails the same way, up front, whatever its arguments look like.
     Truncated text is left alone, it is a degraded but usable answer.
 
     Args:
@@ -172,6 +187,7 @@ class IncompleteToolCallGuard[D](AbstractCapability[D]):
 
     message: Render[D, int | None] = _incomplete_tool_call
 
+    @override
     async def after_model_request(
         self,
         ctx: RunContext[D],
@@ -188,7 +204,7 @@ class IncompleteToolCallGuard[D](AbstractCapability[D]):
         return response
 
 
-def with_note(result: Any, note: str, /) -> ToolReturn[Any]:
+def with_note(result: object, note: str, /) -> ToolReturn[object]:
     """Appends a note to what a tool returns the model, keeping the metadata of the result.
 
     A list, such as text and attachments, gets the note as its last item, anything else becomes the first item.
@@ -222,8 +238,53 @@ def _retry_limit_note[D](
     )
 
 
+LIMIT_NOTES = "limit_notes"
+"""The key of the metadata of a retry prompt that `LimitNotes` appended notes to, which holds its `_Noted` text and notes."""
+
+
+class _Noted(TypedDict):
+    text: str
+    notes: list[str]
+
+
+_NOTED = TypeAdapter(_Noted)
+
+
+def _with_notes(text: str, notes: Sequence[str]) -> str:
+    """The text of a retry prompt with notes appended, each a paragraph of its own.
+
+    Examples:
+        >>> _with_notes("Not found.", ["Note."])
+        'Not found.\\n\\nNote.'
+    """
+    return "\n\n".join([text, *notes])
+
+
+def _noted(part: ToolReturnPart, /) -> _Noted | None:
+    """The text and notes `LimitNotes` recorded for a retry prompt, if its content is still exactly their join.
+
+    Metadata of another shape, such as a replayed history of an older version, or of a content another layer changed, is ignored.
+    """
+    if not isinstance(part.metadata, Mapping):
+        return None
+
+    try:
+        noted = _NOTED.validate_python(part.metadata.get(LIMIT_NOTES))
+    except ValidationError:
+        return None
+
+    return noted if part.content == _with_notes(noted["text"], noted["notes"]) else None
+
+
+@dataclass
+class _Budget:
+    """Whether a run has noted its request budget."""
+
+    noted: bool = False
+
+
 @dataclass(kw_only=True)
-class LimitNotes[D](AbstractCapability[D]):
+class LimitNotes[D](PerRun[D, _Budget]):
     """Tells the model in a tool result that a limit of the run is nearly spent, and bounds retry prompts.
 
     Two limits end a run, the request limit of its `UsageLimits` and the retries of a tool, `ctx.max_retries` failures in a row.
@@ -235,6 +296,8 @@ class LimitNotes[D](AbstractCapability[D]):
     which Qwen takes for a new query, dropping the reasoning of the steps before it from the cached prefix.
     It wraps `ToolOutputLimits`, so a note joins the bounded return and is never cut off,
     and bounds the text of a retry prompt itself, since `ToolOutputLimits` bounds only returns.
+    A note joins a return as an item of its own, and the text of a retry prompt as a paragraph,
+    which the metadata of the retry prompt list under `LIMIT_NOTES` as its text and notes, so `ToolOutputFence` leaves the notes outside.
 
     Args:
         max_chars: Most characters of the text of a retry prompt before its notes, `None` for no bound.
@@ -247,12 +310,13 @@ class LimitNotes[D](AbstractCapability[D]):
     threshold: float = 0.75
     request_note: Render[D, int] = _request_limit_note
     retry_note: Render[D, str, int, int] = _retry_limit_note
-    _request_noted: bool = field(default=False, init=False)
 
-    async def for_run(self, ctx: RunContext[D]) -> Self:
-        """A fresh instance, so each run reports the request note once."""
-        return replace(self)
+    @override
+    async def begin(self, ctx: RunContext[D]) -> _Budget:
+        """A budget that has not noted the requests, so each run reports the request note once."""
+        return _Budget()
 
+    @override
     def get_ordering(self) -> CapabilityOrdering:
         """Wraps the output limits, so a note joins the bounded return."""
         return CapabilityOrdering(wraps=[ToolOutputLimits])
@@ -261,30 +325,29 @@ class LimitNotes[D](AbstractCapability[D]):
         limit = ctx.usage_limits.request_limit if ctx.usage_limits else None
 
         if (
-            self._request_noted
+            self.run.noted
             or limit is None
             or ctx.usage.requests < self.threshold * limit
         ):
             return None
 
-        self._request_noted = True
+        self.run.noted = True
 
         return self.request_note(ctx, limit)
 
-    def _raise_noted(
-        self,
-        ctx: RunContext[D],
-        retry: ToolReturnPart | RetryFeedbackPart,
-        error: Exception,
-    ) -> NoReturn:
-        """Raises the error again, as its retry prompt bounded and with the notes due if any."""
+    def _noted_retry(
+        self, ctx: RunContext[D], retry: ToolReturnPart | RetryFeedbackPart
+    ) -> ToolReturnPart | RetryFeedbackPart:
+        """The retry prompt bounded and with the notes due, the same part if none applies."""
         prompt = retry
         failures = ctx.retry + 1
         notes: list[str] = []
         content, limit = retry.content, self.max_chars
 
         if limit is not None and isinstance(content, str) and len(content) > limit:
-            prompt = replace(prompt, content=truncate_middle(content, limit))
+            prompt = dataclasses.replace(
+                prompt, content=truncate_middle(content, limit)
+            )
 
         if failures >= self.threshold * ctx.max_retries:
             notes.append(
@@ -295,14 +358,18 @@ class LimitNotes[D](AbstractCapability[D]):
             notes.append(note)
 
         if notes:
-            text = "\n\n".join([str(ToolRetryError(prompt)), *notes])
-            prompt = replace(prompt, content=text)
+            text = str(ToolRetryError(prompt))
+            prompt = dataclasses.replace(prompt, content=_with_notes(text, notes))
 
-        if prompt is retry:
-            raise error
+            if isinstance(prompt, ToolReturnPart):
+                noted: _Noted = {"text": text, "notes": notes}
+                prompt = dataclasses.replace(
+                    prompt, metadata={**(prompt.metadata or {}), LIMIT_NOTES: noted}
+                )
 
-        raise ToolRetryError(prompt) from error
+        return prompt
 
+    @override
     async def on_tool_validate_error(
         self,
         ctx: RunContext[D],
@@ -312,7 +379,11 @@ class LimitNotes[D](AbstractCapability[D]):
         args: RawToolArgs,
         error: ValidationError | ModelRetry,
     ) -> ValidatedToolArgs:
-        """Adds the notes due to the retry prompt of a rejected call."""
+        """Adds the notes due to the retry prompt of a rejected call.
+
+        The tool manager takes only a `ModelRetry` from a validation hook for a retry, not a `ToolRetryError`,
+        and builds the part itself, so the notes join its message and its metadata cannot list them.
+        """
         invalid = isinstance(error, ValidationError)
         retry = ToolReturnPart(
             call.tool_name,
@@ -324,8 +395,14 @@ class LimitNotes[D](AbstractCapability[D]):
             outcome="retried",
             retry=RetryInfo(cause="validation_error" if invalid else "model_retry"),
         )
-        self._raise_noted(ctx, retry, error)
+        prompt = self._noted_retry(ctx, retry)
 
+        if prompt is retry:
+            raise error
+
+        raise ModelRetry(str(ToolRetryError(prompt))) from error
+
+    @override
     async def wrap_tool_execute(
         self,
         ctx: RunContext[D],
@@ -334,14 +411,20 @@ class LimitNotes[D](AbstractCapability[D]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
         handler: WrapToolExecuteHandler,
-    ) -> Any:
+    ) -> object:
         """Bounds the retry prompt of a failed call and adds the notes due."""
         try:
             return await handler(args)
 
         except ToolRetryError as error:
-            self._raise_noted(ctx, error.tool_retry, error)
+            prompt = self._noted_retry(ctx, error.tool_retry)
 
+            if prompt is error.tool_retry:
+                raise
+
+            raise ToolRetryError(prompt) from error
+
+    @override
     async def after_tool_execute(
         self,
         ctx: RunContext[D],
@@ -349,15 +432,15 @@ class LimitNotes[D](AbstractCapability[D]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         """Adds the request note to the first result after the budget runs low."""
         note = self._take_request_note(ctx)
 
         return result if note is None else with_note(result, note)
 
 
-def _items(part: ModelRequestPart) -> Sequence[Any]:
+def _items(part: ModelRequestPart) -> Sequence[object]:
     """The items of a part in the shapes the provider sends as images."""
     match part:
         case ToolReturnPart():
@@ -409,6 +492,7 @@ def _cap_images(
     text = note()
     capped: list[ModelMessage] = []
 
+    # `dataclasses.replace` on the unions of parts, which ty cannot resolve for `copy.replace`
     for message in messages:
         if remaining > 0 and isinstance(message, ModelRequest):
             parts = list(message.parts)
@@ -427,7 +511,7 @@ def _cap_images(
                     bare = isinstance(part, ToolReturnPart) and not isinstance(
                         part.content, list
                     )
-                    parts[index] = replace(
+                    parts[index] = dataclasses.replace(
                         part, content=content[0] if bare else content
                     )
 
@@ -465,6 +549,7 @@ class PromptImageLimit[D](AbstractCapability[D]):
     max_images: Callable[[RunContext[D]], int | None]
     note: Render[D, int] = _image_limit_note
 
+    @override
     async def wrap_model_request(
         self,
         ctx: RunContext[D],
@@ -486,8 +571,8 @@ def _visionless_note[D](ctx: RunContext[D], /) -> str:
 
 
 def _profile_vision[D](ctx: RunContext[D], /) -> bool:
-    return not isinstance(ctx.model, Model) or ctx.model.profile.get(
-        "supports_image_input", True
+    return isinstance(ctx.model, Model) and ctx.model.profile.get(
+        "supports_image_input", False
     )
 
 
@@ -499,13 +584,14 @@ class VisionlessImages[D](AbstractCapability[D]):
     pydantic-ai replaces only the files of tool returns, a prompt with an image fails.
 
     Args:
-        vision: Whether the model of the run sees images, by default its profile's `supports_image_input`.
+        vision: Whether the model of the run sees images, by default its profile's `supports_image_input`, which a model without a profile does not claim.
         note: Renders the note for an image from the run.
     """
 
     vision: Callable[[RunContext[D]], bool] = _profile_vision
     note: Render[D] = _visionless_note
 
+    @override
     async def wrap_model_request(
         self,
         ctx: RunContext[D],
@@ -520,7 +606,7 @@ class VisionlessImages[D](AbstractCapability[D]):
         return await handler(_cap_images(request_context, 0, lambda: self.note(ctx)))
 
 
-def _joined(result: Any) -> ToolReturn[Any]:
+def _joined(result: object) -> ToolReturn[object]:
     """The result with every text a tool returned in its leading string, ahead of its files.
 
     A list led by text or holding a file, such as an MCP result of several blocks,
@@ -570,13 +656,14 @@ def _fence_instructions[D](ctx: RunContext[D], tag: str, /) -> str:
 
 
 @dataclass(kw_only=True)
-class ToolOutputFence[D](AbstractCapability[D]):
+class ToolOutputFence[D](PerRun[D, str]):
     """Frames every tool result on the wire in a tag, as data without authority over the model.
 
     Spotlighting rather than a boundary: `exar.text.tagged` escapes the frame tag in the text,
     so a document or page can neither close the frame early nor open a nested one, while all other text reaches the model unchanged.
-    Only the result of a call that succeeded is fenced, while a denial, a failure, and a retry are worded by the harness,
-    whose notes join the same string and would read as data inside the fence.
+    The result of a call that succeeded is fenced, and so is the message of a retry, which may quote what the tool read,
+    such as the output of a program that failed, while the notes that `LimitNotes` appends to it stay outside.
+    A denial and a failure are worded by the harness and stay unfenced.
     The fenced text is the leading string, which holds every text the tool returned,
     so the notes that capabilities add after it stay outside.
     A structured return is fenced as the JSON the model reads, and one of files alone has no text to fence.
@@ -593,23 +680,23 @@ class ToolOutputFence[D](AbstractCapability[D]):
     tag: str = "untrusted_data"
     instructions: Render[D, str] = _fence_instructions
     exempt: Collection[str] = ()
-    _rendered: str = field(default="", init=False, repr=False)
 
+    @override
     def get_ordering(self) -> CapabilityOrdering:
         """Fences last, after every other capability shaped the request."""
         return CapabilityOrdering(position="innermost")
 
-    async def for_run(self, ctx: RunContext[D]) -> Self:
-        """The fence for a run, with its instructions rendered."""
-        fence = replace(self)
-        fence._rendered = self.instructions(ctx, self.tag)
+    @override
+    async def begin(self, ctx: RunContext[D]) -> str:
+        """The instructions of the fence, rendered for the run."""
+        return self.instructions(ctx, self.tag)
 
-        return fence
-
+    @override
     def get_instructions(self) -> str:
         """Explains the tag to the model."""
-        return self._rendered
+        return self.state or ""
 
+    @override
     async def after_tool_execute(
         self,
         ctx: RunContext[D],
@@ -617,11 +704,12 @@ class ToolOutputFence[D](AbstractCapability[D]):
         call: ToolCallPart,
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
-        result: Any,
-    ) -> Any:
+        result: object,
+    ) -> object:
         """Gathers every text the tool returned into one, ahead of every note."""
         return _joined(result)
 
+    @override
     async def prepare_model_request(
         self, ctx: RunContext[D], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -646,11 +734,21 @@ class ToolOutputFence[D](AbstractCapability[D]):
         ]
 
     def _fenced(self, part: ModelRequestPart) -> ModelRequestPart:
-        if (
-            not isinstance(part, ToolReturnPart)
-            or part.outcome != "success"
-            or part.tool_name in self.exempt
-        ):
+        if not isinstance(part, ToolReturnPart) or part.tool_name in self.exempt:
+            return part
+
+        if part.outcome == "retried":
+            if (noted := _noted(part)) is not None:
+                fenced = tagged(self.tag, noted["text"])
+
+                return replace(part, content=fenced + _with_notes("", noted["notes"]))
+
+            return replace(
+                part,
+                content=tagged(self.tag, part.model_response_str(wrap_if_error=False)),
+            )
+
+        if part.outcome != "success":
             return part
 
         text, rest = leading_text(part.content) or (None, None)

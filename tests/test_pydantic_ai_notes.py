@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from pydantic_ai import Agent, RunContext
 from pydantic_ai.messages import (
@@ -9,11 +9,21 @@ from pydantic_ai.messages import (
     ModelResponse,
     TextPart,
     ToolReturnPart,
+    UserContent,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
 
-from exar.pydantic_ai import Read, RunNote, ToolNote, latest_read
+from exar.pydantic_ai import (
+    ExperienceNote,
+    ExperienceTool,
+    Read,
+    RunNote,
+    ToolNote,
+    latest_read,
+)
 from exar.pydantic_ai.compaction import compaction_window, is_compaction
+from exar.typing import Assessment, Edit, Experience, Failed, Hit
 
 
 def _reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -122,3 +132,68 @@ def test_a_rewriting_run_note_is_fixed_text_ahead_of_instruction_callables() -> 
         [("tools a", False), ("callable", True)],
         [("tools b", False), ("callable", True)],
     ]
+
+
+def test_a_run_keeps_its_state_off_the_shared_capability() -> None:
+    sent: list[str | None] = []
+
+    def reply(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(
+            "".join(
+                part.content
+                for part in info.model_request_parameters.instruction_parts or []
+            )
+        )
+
+        return _reply(messages, info)
+
+    note = RunNote[str](render=lambda ctx: f"for {ctx.deps}", on_change="rewrite")
+    agent = Agent(FunctionModel(reply), deps_type=str, capabilities=[note])
+    asyncio.run(agent.run("hi", deps="a"))
+    asyncio.run(agent.run("hi", deps="b"))
+
+    assert sent == ["for a", "for b"]
+    assert note.state is None
+
+
+class _Cases(Experience[int, str, str]):
+    async def retrieve(
+        self, task: str, /, *, limit: int = 3, passed: bool = False
+    ) -> Sequence[Hit[int, Assessment[str, str | Failed]]]:
+        return []
+
+    async def retain(
+        self, assessments: Sequence[Assessment[str, str | Failed]], /
+    ) -> Sequence[Edit[int, Assessment[str, str | Failed]]]:
+        raise NotImplementedError
+
+    async def forget(
+        self, select: Callable[[Assessment[str, str | Failed]], bool], /, *, reason: str
+    ) -> Sequence[Edit[int, Assessment[str, str | Failed]]]:
+        raise NotImplementedError
+
+
+async def _hint(runs: Sequence[Assessment[str, str | Failed]], task: str, /) -> str:
+    return f"hint for {task}"
+
+
+def _task(prompt: str | Sequence[UserContent]) -> str | None:
+    return prompt if isinstance(prompt, str) else None
+
+
+def test_experience_reaches_the_run_as_a_read_or_as_a_tool() -> None:
+    note = ExperienceNote[None, str, str](experience=_Cases(), task=_task, hints=_hint)
+    tool = ExperienceTool[None, str, str](experience=_Cases(), task=_task, hints=_hint)
+    noting = Agent(TestModel(), deps_type=type(None), capabilities=[note])
+    calling = Agent(
+        TestModel(call_tools=["retrieve_experience"]),
+        deps_type=type(None),
+        capabilities=[tool],
+    )
+    noted = asyncio.run(noting.run("sum")).all_messages()
+    called = asyncio.run(calling.run("sum")).all_messages()
+    read = latest_read(noted, "retrieve_experience")
+
+    assert read == "hint for sum"
+    assert "hint for" in str([m.parts for m in called])
+    assert note.state is None

@@ -7,8 +7,9 @@ when it last connected, with its instructions then, and only a notice before it 
 A call while the connection is down fails at once with that notice, and one the connection fails returns a failed result,
 so an outage changes neither the tools nor the instructions of a run, which keeps its cached prefix, and fails no turn.
 
+It needs the `mcp` extra besides the `pydantic-ai` extra, so `exar.pydantic_ai` does not import it.
 Every tool declares the effect the host derives its offering and approval from (`exar.pydantic_ai.EFFECT`):
-the one `effects` names for it, else what the hints of a `trusted` server say (`exar.mcp.annotated_effect`),
+the one `effects` names for it, else what the hints of a `trusted` server say (`exar.mcp.hinted_effect`),
 or `execute` when it is not trusted.
 The server's tool list is asked for again every `refresh_seconds`, since not every server announces a change.
 
@@ -19,13 +20,13 @@ Examples:
     True
 """
 
-import asyncio
 import logging
 from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, NoReturn, Self
+from typing import Any, NoReturn, Self, override
 
+import anyio
 from mcp import MCPError
 from mcp import types as mcp_types
 from mcp.types import CONNECTION_CLOSED
@@ -36,11 +37,11 @@ from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 
-from .mcp import annotated_effect
-from .pydantic_ai import EFFECT
-from .text import truncate_line
-from .tools.batch import as_return
-from .typing import Effect
+from .._mcp_content import hinted_effect
+from .._shared.aio import task_group
+from ..text import truncate_line
+from ..typing import Effect
+from .tools import EFFECT, as_return
 
 __all__ = ["McpClient"]
 
@@ -90,24 +91,26 @@ class McpClient[D]:
     Attributes:
         tools: The offered tools as the server last listed them by name, `None` before it ever connected.
         error: Why the server last failed, `None` while it is connected.
+        definitions: The definitions of the offered tools as a run last got them, each declaring its effect.
+        instructions: The instructions of the server as a trusted run last got them.
     """
 
     name: str
     toolset: MCPToolset[D]
     allowed: Collection[str] | None = None
     blocked: Collection[str] = ()
-    effects: Mapping[str, Effect] = field(default_factory=dict[str, Effect])
+    effects: Mapping[str, Effect] = field(default_factory=dict)
     trusted: bool = False
     refresh_seconds: float = 300.0
     caller: MCPToolset[D] | None = None
     unavailable: Callable[[RunContext[D]], str] | None = None
     tools: Mapping[str, mcp_types.Tool] | None = field(default=None, init=False)
     error: str | None = field(default=None, init=False)
-    _definitions: Mapping[str, ToolDefinition] = field(
-        default_factory=dict[str, ToolDefinition], init=False, repr=False
+    definitions: Mapping[str, ToolDefinition] = field(
+        default_factory=dict, init=False, repr=False
     )
-    _instructions: _Instructions = field(default=None, init=False, repr=False)
-    _lost: asyncio.Event = field(default_factory=asyncio.Event, init=False, repr=False)
+    instructions: _Instructions = field(default=None, init=False, repr=False)
+    _lost: anyio.Event = field(default_factory=anyio.Event, init=False, repr=False)
 
     @property
     def connected(self) -> bool:
@@ -131,7 +134,13 @@ class McpClient[D]:
             return declared
 
         # Hints are the server's claims, which count only for a trusted one.
-        return annotated_effect(tool.annotations) if self.trusted else "execute"
+        hints = (
+            None
+            if tool.annotations is None
+            else tool.annotations.model_dump(by_alias=True)
+        )
+
+        return hinted_effect(hints) if self.trusted else "execute"
 
     def _offers(self, name: str) -> bool:
         return (
@@ -154,6 +163,21 @@ class McpClient[D]:
         self.error = None
         logger.info("MCP server %s connected with %d tools", self.name, len(self.tools))
 
+    def refresh_definitions(self, listed: Mapping[str, ToolDefinition], /) -> None:
+        """Keep the definitions of the offered tools among those a run listed, each declaring its effect."""
+        offered = self.tools or {}
+        self.definitions = {
+            name: replace(
+                definition,
+                metadata={
+                    **(definition.metadata or {}),
+                    EFFECT: self.effect_of(offered[name]),
+                },
+            )
+            for name, definition in listed.items()
+            if name in offered
+        }
+
     def lose(self, exc: Exception) -> None:
         """Fail calls after *exc*, still offering the tools, and have the connection rebuilt."""
         error = truncate_line(f"{type(exc).__name__}: {exc}", _MAX_ERROR_CHARS)
@@ -172,16 +196,15 @@ class McpClient[D]:
         offered = await self.toolset.list_tools()
 
         while True:
-            try:
-                async with asyncio.timeout(self.refresh_seconds):
-                    _ = await self._lost.wait()
+            with anyio.move_on_after(self.refresh_seconds):
+                await self._lost.wait()
 
                 return
 
-            except TimeoutError:
-                if await self.toolset.client.list_tools() != offered:
-                    logger.info("MCP server %s changed its tools", self.name)
-                    return
+            if await self.toolset.client.list_tools() != offered:
+                logger.info("MCP server %s changed its tools", self.name)
+
+                return
 
     async def supervise(self) -> NoReturn:
         """Hold the connection open, reconnecting with a growing backoff once lost.
@@ -189,37 +212,39 @@ class McpClient[D]:
         The backoff starts over only after a connection stayed up for `_STABLE_SECONDS`,
         so a server that accepts and then drops every connection backs off too.
         """
-        loop = asyncio.get_running_loop()
         delay = _MIN_BACKOFF_SECONDS
 
         while True:
-            self._lost.clear()
+            self._lost = anyio.Event()
             connected: float | None = None
 
             try:
                 async with self.toolset:
                     self.offer(await self.toolset.list_tools())
-                    connected = loop.time()
+                    connected = anyio.current_time()
                     await self._until_stale()
             except Exception as exc:  # noqa: BLE001
                 self.lose(exc)
 
-            if connected is not None and loop.time() - connected >= _STABLE_SECONDS:
+            if (
+                connected is not None
+                and anyio.current_time() - connected >= _STABLE_SECONDS
+            ):
                 delay = _MIN_BACKOFF_SECONDS
 
-            await asyncio.sleep(delay)
+            await anyio.sleep(delay)
             delay = min(2 * delay, _MAX_BACKOFF_SECONDS)
 
     @asynccontextmanager
     async def supervised(self) -> AsyncGenerator[None]:
         """Supervise the connection in the background, never waiting for it to be up."""
-        task = asyncio.create_task(self.supervise())
+        async with task_group() as group:
+            group.start_soon(self.supervise)
 
-        try:
-            yield
-        finally:
-            _ = task.cancel()
-            _ = await asyncio.gather(task, return_exceptions=True)
+            try:
+                yield
+            finally:
+                group.cancel_scope.cancel()
 
 
 @dataclass
@@ -232,12 +257,15 @@ class _McpToolset[D](WrapperToolset[D]):
 
     client: McpClient[D]
 
+    @override
     async def __aenter__(self) -> Self:
         return self
 
+    @override
     async def __aexit__(self, *args: object) -> bool | None:
         return None
 
+    @override
     async def get_instructions(self, ctx: RunContext[D]) -> _Instructions:
         """The instructions of a trusted server as it last sent them, or why a server never offered tools to a run.
 
@@ -247,17 +275,18 @@ class _McpToolset[D](WrapperToolset[D]):
         """
         client = self.client
 
-        if client.tools is None or not (client.connected or client._definitions):
+        if client.tools is None or not (client.connected or client.definitions):
             return client.notice(ctx)
 
         if not client.trusted:
             return None
 
         if client.connected:
-            client._instructions = await self.wrapped.get_instructions(ctx)
+            client.instructions = await self.wrapped.get_instructions(ctx)
 
-        return client._instructions
+        return client.instructions
 
+    @override
     async def get_tools(self, ctx: RunContext[D]) -> dict[str, ToolsetTool[D]]:
         """The offered tools as the server last listed them, each declaring its effect."""
         client = self.client
@@ -272,25 +301,18 @@ class _McpToolset[D](WrapperToolset[D]):
             except Exception as exc:  # noqa: BLE001
                 client.lose(exc)
             else:
-                client._definitions = {
-                    name: replace(
-                        tool.tool_def,
-                        metadata={
-                            **(tool.tool_def.metadata or {}),
-                            EFFECT: client.effect_of(offered[name]),
-                        },
-                    )
-                    for name, tool in listed.items()
-                    if name in offered
-                }
+                client.refresh_definitions(
+                    {name: tool.tool_def for name, tool in listed.items()}
+                )
 
         return {
             name: replace(
                 client.toolset.tool_for_tool_def(definition, ctx=ctx), toolset=self
             )
-            for name, definition in client._definitions.items()
+            for name, definition in client.definitions.items()
         }
 
+    @override
     async def call_tool(
         self,
         name: str,

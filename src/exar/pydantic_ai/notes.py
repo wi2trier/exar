@@ -11,10 +11,9 @@ so state written by others is either lowered to its author's authority, such as 
 or reported in a tool result, such as a memory the model wrote.
 """
 
-import asyncio
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
-from typing import Self
+from collections.abc import Awaitable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Protocol, override
 
 from pydantic import JsonValue
 from pydantic_ai import RunContext
@@ -31,7 +30,9 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models import ModelRequestContext
 
-from ..helpers import frozendict
+from exar._shared.aio import to_thread
+
+from .state import PerRun
 
 __all__ = [
     "Read",
@@ -41,11 +42,10 @@ __all__ = [
     "ToolNote",
     "enqueue_reads",
     "latest_read",
-    "read_messages",
 ]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Read:
     """A tool call reported to the model with its result.
 
@@ -57,22 +57,27 @@ class Read:
 
     tool: str
     content: str
-    args: Mapping[str, JsonValue] = field(default_factory=frozendict)
+    args: Mapping[str, JsonValue] = field(default_factory=dict)
 
 
-type Reads[D] = Callable[
-    [RunContext[D], Sequence[ModelMessage]], Awaitable[Iterable[Read]]
-]
-"""Loads what to report from the run and the messages of its compaction window."""
+class Reads[D](Protocol):
+    """Loads what to report from the run and the messages of its compaction window."""
 
-type Render[D, *Args] = Callable[[RunContext[D], *Args], str]
-"""Renders text for the model from the run and *Args*, which a host overrides to localize it."""
+    def __call__(
+        self, ctx: RunContext[D], messages: Sequence[ModelMessage], /
+    ) -> Awaitable[Iterable[Read]]: ...
+
+
+class Render[D, *Args](Protocol):
+    """Renders text for the model from the run and *Args*, which a host overrides to localize it."""
+
+    def __call__(self, *args: *tuple[RunContext[D], *Args]) -> str: ...
 
 
 def latest_read(
     messages: Iterable[ModelMessage],
     tool: str,
-    args: Mapping[str, JsonValue] = frozendict(),
+    args: Mapping[str, JsonValue] | None = None,
     /,
 ) -> str | None:
     """The result of the latest call of a tool with these arguments that the messages answer.
@@ -91,7 +96,7 @@ def latest_read(
             if (
                 isinstance(part, ToolCallPart)
                 and part.tool_name == tool
-                and part.args_as_dict() == args
+                and part.args_as_dict() == (args or {})
             ):
                 calls.add(part.tool_call_id)
 
@@ -168,6 +173,7 @@ class ToolNote[D](AbstractCapability[D]):
     reads: Reads[D]
     metadata: Mapping[str, JsonValue] | None = None
 
+    @override
     async def before_model_request(
         self, ctx: RunContext[D], request_context: ModelRequestContext
     ) -> ModelRequestContext:
@@ -185,7 +191,7 @@ class ToolNote[D](AbstractCapability[D]):
 
 
 @dataclass(kw_only=True)
-class RunNote[D](AbstractCapability[D]):
+class RunNote[D](PerRun[D, str]):
     """Instructions rendered once per run that append their changes to the cached prefix.
 
     The state it renders is fixed for a run, so it is rendered once rather than before every request,
@@ -215,21 +221,17 @@ class RunNote[D](AbstractCapability[D]):
     render: Render[D]
     blocking: bool = False
     on_change: InstructionChangePolicy = "append"
-    text: str = field(default="", init=False)
 
-    async def for_run(self, ctx: RunContext[D]) -> Self:
+    @override
+    async def begin(self, ctx: RunContext[D]) -> str:
         """Renders the instructions of the run."""
-        note = replace(self)
-        note.text = (
-            await asyncio.to_thread(self.render, ctx)
-            if self.blocking
-            else self.render(ctx)
-        )
+        return await to_thread(self.render, ctx) if self.blocking else self.render(ctx)
 
-        return note
-
+    @override
     def get_instructions(self) -> InstructionPart | None:
         """The rendering as a block of the `on_change` policy, none while it is empty."""
         return (
-            InstructionPart(self.text, on_change=self.on_change) if self.text else None
+            InstructionPart(self.state, on_change=self.on_change)
+            if self.state
+            else None
         )

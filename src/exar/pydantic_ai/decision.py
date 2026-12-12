@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from typing import Annotated
 
 from pydantic import Field
-from pydantic_ai import Agent, AgentRunResult
+from pydantic_ai import AgentRunResult
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models import KnownModelName, Model, infer_model
 from pydantic_ai.models.decision import DecisionModel
@@ -17,26 +17,12 @@ from pydantic_ai.settings import ModelSettings
 
 from exar.typing import Decide, Judge, Question
 
-from .agent import CountUsage, PydanticAiAgent
+from .agent import PydanticAiAgent, reading_agent
 
 __all__ = ["decide", "judge"]
 
 _PROBABILITY = "Answer with the probability from 0 to 1 that the answer is yes."
 """What a language model is told beside a yes/no question, which a decision model answers with a probability by itself."""
-
-
-def _reading_agent[T](
-    output_type: OutputSpec[T],
-    name: str,
-    capabilities: Sequence[AbstractCapability[None]] = (),
-) -> Agent[None, T]:
-    """A pydantic-ai agent of an output type without deps, counting its usage toward the exar run."""
-    return Agent[None, T](
-        output_type=output_type,
-        deps_type=type(None),
-        name=name,
-        capabilities=[CountUsage[None](), *capabilities],
-    )
 
 
 def _decide[T](
@@ -52,7 +38,7 @@ def _decide[T](
     suffix = (
         f"\n\n{framing}" if framing and not isinstance(resolved, DecisionModel) else ""
     )
-    agent = _reading_agent(output_type, name, capabilities)
+    agent = reading_agent(output_type, name, capabilities)
 
     async def run(question: Question) -> AgentRunResult[T]:
         return await agent.run(

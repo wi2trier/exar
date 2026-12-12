@@ -14,7 +14,7 @@ from pydantic_ai.models.decision import (
     NoulAnswer,
 )
 
-from exar.pydantic_ai import decide, judge
+from exar.pydantic_ai import CountUsage, decide, judge, reading_agent
 from exar.typing import Question
 
 
@@ -88,3 +88,11 @@ async def test_decision_models_answer_typed_decisions_and_probabilities() -> Non
     ]
     # A decision model is asked the question alone, a language model would also be told to answer a probability.
     assert model.requests[1].questions["response"].instructions == "Is it urgent?"
+
+
+def test_a_reading_agent_counts_usage_and_takes_more_capabilities() -> None:
+    extra = CountUsage[None]()
+    agent = reading_agent(str, "reader", [extra])
+
+    assert agent.name == "reader"
+    assert agent.output_type is str

@@ -17,13 +17,22 @@ if the output type allows it, and `EffectGate` derives the approvals from an `ex
 
 import asyncio
 import logging
-from collections.abc import AsyncIterable, AsyncIterator, Awaitable, Callable
+from collections.abc import (
+    AsyncIterable,
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Sequence,
+)
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass
-from functools import cache
+from functools import lru_cache
+from typing import override
 
+import anyio
 from opentelemetry.trace import TracerProvider
 from pydantic_ai import (
+    Agent,
     AgentRunResult,
     AgentRunResultEvent,
     AgentStreamEvent,
@@ -33,19 +42,20 @@ from pydantic_ai import (
 )
 from pydantic_ai.capabilities import AbstractCapability
 from pydantic_ai.models import ModelRequestContext
+from pydantic_ai.output import OutputSpec
 from pydantic_ai_harness.spend_limits import PriceFunc
 
-from exar.agents import Invocation, RunConfig, session, spend, usage
-from exar.otel import Usage, provider
-from exar.typing import Effect, Trace
+from exar.agents import Invocation, session, spend, spent
+from exar.otel import provider
+from exar.typing import Effect, RunConfig, Trace, Usage
 
 __all__ = [
     "CountUsage",
     "Events",
     "PydanticAiAgent",
     "instrumentation",
+    "reading_agent",
     "traced_events",
-    "usage_of",
 ]
 
 _logger = logging.getLogger(__name__)
@@ -54,7 +64,7 @@ type Events[O] = AsyncIterable[AgentStreamEvent | AgentRunResultEvent[O]]
 """The events of a streamed run of pydantic-ai, ending with its result."""
 
 
-@cache
+@lru_cache(maxsize=16)
 def _instrumentation(
     provider: TracerProvider, include_content: bool, include_binary_content: bool
 ) -> InstrumentationSettings:
@@ -119,7 +129,7 @@ class CountUsage[D](AbstractCapability[D]):
     """Counts the usage of every model request toward the exar run the agent runs in, see `exar.agents.spend`.
 
     It counts each response as it returns, independently of the spans, so sampling and content settings change nothing,
-    and what `exar.agents.usage`, the `exar.usage.*` attributes, and `exar.agents.Limits.max_cost` see is complete.
+    and what `exar.agents.spent`, the `exar.usage.*` attributes, and `exar.typing.RunConfig.max_cost` see is complete.
     Add it once to every agent whose usage counts, subagents included, such as `Agent(..., capabilities=[CountUsage()])`,
     since a second one counts every request twice.
     The cost is what pydantic-ai prices the request at, the cost the Pydantic AI Gateway reports or the estimate of genai-prices,
@@ -135,12 +145,13 @@ class CountUsage[D](AbstractCapability[D]):
         >>> import asyncio
         >>> from pydantic_ai import Agent
         >>> from pydantic_ai.models.test import TestModel
-        >>> from exar.agents import RunConfig, run_async
+        >>> from exar.agents import run
+        >>> from exar.typing import RunConfig
         >>> from exar.policy import allow_all
         >>> agent = Agent(TestModel(custom_output_text="Hi"), capabilities=[CountUsage()])
         >>> async def ask(task: str) -> str:
         ...     return (await agent.run(task)).output
-        >>> trace = asyncio.run(run_async(ask, "Say hi", RunConfig(policy=allow_all)))
+        >>> trace = asyncio.run(run(ask, "Say hi", RunConfig(policy=allow_all)))
         >>> from exar.otel import usage
         >>> usage(trace.root).requests, usage(trace.root).cost
         (1, None)
@@ -148,6 +159,7 @@ class CountUsage[D](AbstractCapability[D]):
 
     price: PriceFunc | None = None
 
+    @override
     async def after_model_request(
         self,
         ctx: RunContext[D],
@@ -161,6 +173,25 @@ class CountUsage[D](AbstractCapability[D]):
         return response
 
 
+def reading_agent[T](
+    output_type: OutputSpec[T],
+    name: str,
+    capabilities: Sequence[AbstractCapability[None]] = (),
+) -> Agent[None, T]:
+    """A pydantic-ai agent of an output type without deps, counting its usage toward the exar run with `CountUsage`.
+
+    Examples:
+        >>> reading_agent(str, "reader").name
+        'reader'
+    """
+    return Agent[None, T](
+        output_type=output_type,
+        deps_type=type(None),
+        name=name,
+        capabilities=[CountUsage[None](), *capabilities],
+    )
+
+
 def _check_counted(name: str, result: AgentRunResult[object]) -> None:
     """Logs a run whose model calls used tokens that no `CountUsage` counted."""
     used = any(
@@ -168,14 +199,14 @@ def _check_counted(name: str, result: AgentRunResult[object]) -> None:
         for message in result.new_messages()
     )
 
-    if used and not usage().requests:
+    if used and not spent().requests:
         _logger.debug(
             "The run of %r used tokens that no request counted, add `exar.pydantic_ai.CountUsage` to the agent",
             name,
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class PydanticAiAgent[I, O]:
     """A run of a pydantic-ai agent as an exar agent, whose output is the output of the run.
 
@@ -194,10 +225,11 @@ class PydanticAiAgent[I, O]:
         >>> from pydantic_ai.models.test import TestModel
         >>> from exar import agents
         >>> from exar.policy import allow_all
+        >>> from exar.typing import RunConfig
         >>> Agent.instrument_all(instrumentation())
         >>> greeter = Agent(TestModel(custom_output_text="Hi"), name="greeter", capabilities=[CountUsage()])
         >>> agent = PydanticAiAgent(run=lambda task: greeter.run(task, instructions="Be brief."), name="greeter")
-        >>> trace = agents.run(agent, "Say hi", agents.RunConfig(policy=allow_all))
+        >>> trace = agents.run_sync(agent, "Say hi", RunConfig(policy=allow_all))
         >>> from exar.otel import operation, usage
         >>> trace.output, [operation(span) for span in trace.walk()], usage(trace.root).input_tokens
         ('Hi', ['invoke_agent', 'invoke_agent', 'chat'], 52)
@@ -249,7 +281,7 @@ async def traced_events[I, O](
         >>> import asyncio
         >>> from pydantic_ai import Agent
         >>> from pydantic_ai.models.test import TestModel
-        >>> from exar.agents import RunConfig
+        >>> from exar.typing import RunConfig
         >>> from exar.policy import allow_all
         >>> agent = Agent(TestModel(custom_output_text="Hi"))
         >>> async def stream() -> list[str]:
@@ -258,38 +290,33 @@ async def traced_events[I, O](
         >>> asyncio.run(stream())[-1]
         'AgentRunResultEvent'
     """
-    queue = asyncio.Queue[AgentStreamEvent | AgentRunResultEvent[O]](maxsize=1)
+    send, receive = anyio.create_memory_object_stream[
+        AgentStreamEvent | AgentRunResultEvent[O]
+    ](1)
 
     async def produce() -> Invocation[I, O]:
-        try:
-            async with (
-                session(
-                    task, config, name=name, record=on_trace is not None
-                ) as invocation,
-                events
-                if isinstance(events, AbstractAsyncContextManager)
-                else nullcontext(events) as stream,
-            ):
-                async for event in stream:
-                    if isinstance(event, AgentRunResultEvent):
-                        invocation.output = event.result.output
+        async with (
+            send,
+            session(task, config, name=name, record=on_trace is not None) as invocation,
+            events
+            if isinstance(events, AbstractAsyncContextManager)
+            else nullcontext(events) as stream,
+        ):
+            async for event in stream:
+                if isinstance(event, AgentRunResultEvent):
+                    invocation.output = event.result.output
 
-                    await queue.put(event)
-        finally:
-            queue.shutdown()
+                await send.send(event)
 
         return invocation
 
+    # A task of its own, since an async generator cannot hold a task group across its yields.
     producer = asyncio.create_task(produce())
 
     try:
-        while True:
-            try:
-                event = await queue.get()
-            except asyncio.QueueShutDown:
-                break
-
-            yield event
+        async with receive:
+            async for event in receive:
+                yield event
 
         invocation = await producer
     finally:

@@ -3,7 +3,7 @@
 `ClaudeAgent` runs a task as a Claude Code session of natively configured `ClaudeAgentOptions`, with text or structured output,
 `tools` serves exar tools as an in-process MCP server, which `ClaudeAgent` does for its `servers` with their effects,
 and `can_use_tool` maps the policy of the run to the SDK's permission callback,
-asking the approver of the run (`exar.agents.approve`) about the calls the policy asks about.
+asking the approver of the run (`exar.agents.approval`) about the calls the policy asks about.
 The SDK emits no OpenTelemetry spans of its own here, so `ClaudeAgent` records each session as one `chat` span
 with the usage and cost the SDK reports, and counts them toward the usage and the limits of the run (`exar.agents.spend`).
 """
@@ -11,7 +11,7 @@ with the usage and cost the SDK reports, and counts them toward the usage and th
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 
 from claude_agent_sdk import (
     CanUseTool,
@@ -23,32 +23,31 @@ from claude_agent_sdk import (
     PermissionResultDeny,
     ResultMessage,
     SdkMcpTool,
-    ToolAnnotations,
     ToolPermissionContext,
     create_sdk_mcp_server,
 )
 from pydantic import TypeAdapter
 
-from ._mcp_content import tool_content
-from .agents import approve, decide, spend
+from ._mcp_content import annotations, tool_content
+from ._tooling import as_result, tool_action
+from .agents import approval, policy_decision, spend
 from .errors import AgentError, Refused
-from .helpers import get_name
-from .otel import Usage, handler
+from .helpers import effect_of, get_name
+from .otel import handler
 from .policy import authorize
-from .text import TEXT
-from .tools import effect_hints, effect_of, schema_tool, tool_action
-from .tools.batch import unpack
-from .typing import Effect, Tool
+from .schema import derive
+from .tools import to_spec
+from .typing import Effect, Tool, Usage
 
 __all__ = ["ClaudeAgent", "can_use_tool", "tools"]
 
 
 def _tool(tool: Tool, /) -> SdkMcpTool[Any]:
-    served = schema_tool(tool)
+    served = to_spec(tool)
 
-    # The SDK answers an exception, such as `exar.tools.Retry`, with an error result the model can react to.
+    # The SDK answers an exception, such as `exar.errors.Retry`, with an error result the model can react to.
     async def handler(args: dict[str, Any], /) -> dict[str, Any]:
-        result = unpack(await served.call(**args))
+        result = as_result(await served(**args))
         content = [
             block.model_dump(mode="json", by_alias=True, exclude_none=True)
             for block in tool_content(result)
@@ -61,15 +60,15 @@ def _tool(tool: Tool, /) -> SdkMcpTool[Any]:
         description=served.description,
         input_schema=dict(served.schema),
         handler=handler,
-        annotations=ToolAnnotations.model_validate(effect_hints(served.effect)),
+        annotations=annotations(served.effect),
     )
 
 
 def tools(funcs: Iterable[Tool], /, *, name: str) -> McpSdkServerConfig:
-    """Serves exar tools as an in-process MCP server for `ClaudeAgentOptions.mcp_servers`, each as its `exar.tools.schema_tool`.
+    """Serves exar tools as an in-process MCP server for `ClaudeAgentOptions.mcp_servers`, each as its `exar.tools.to_spec`.
 
     The annotations come from the effect, a result is answered with its text and images (`exar.mcp.tool_content`),
-    and `exar.tools.Retry`, such as for invalid arguments, with an error result the model can react to.
+    and `exar.errors.Retry`, such as for invalid arguments, with an error result the model can react to.
     Claude calls the tools as `mcp__<name>__<function name>`.
 
     Args:
@@ -98,7 +97,7 @@ def can_use_tool(effects: Mapping[str, Effect] | None = None, /) -> CanUseTool:
         action = tool_action(name, known.get(name, "execute"), input)
 
         try:
-            await authorize(decide(action), action, approve)
+            await authorize(policy_decision(action), action, approval)
         except Refused as error:
             return PermissionResultDeny(message=str(error))
 
@@ -107,7 +106,7 @@ def can_use_tool(effects: Mapping[str, Effect] | None = None, /) -> CanUseTool:
     return decide_call
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class ClaudeAgent[O = str]:
     """Runs a prompt as a Claude Code session, whose result is the output.
 
@@ -129,17 +128,16 @@ class ClaudeAgent[O = str]:
     """
 
     name: str
-    output: TypeAdapter[O] = TEXT
+    output: TypeAdapter[O] | None = None
     options: ClaudeAgentOptions = field(default_factory=ClaudeAgentOptions)
-    servers: Mapping[str, Sequence[Tool]] = field(
-        default_factory=dict[str, Sequence[Tool]]
-    )
-    effects: Mapping[str, Effect] = field(default_factory=dict[str, Effect])
+    servers: Mapping[str, Sequence[Tool]] = field(default_factory=dict)
+    effects: Mapping[str, Effect] = field(default_factory=dict)
     effect: Effect = "execute"
+
     _options: ClaudeAgentOptions = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Builds the options of the sessions with the output format, the `servers`, and the permission callback of the effects of every tool.
+        """Checks the MCP servers of the options and derives the options of the sessions once.
 
         Raises:
             TypeError: If there are `servers` and the MCP servers of the options are a file.
@@ -147,19 +145,8 @@ class ClaudeAgent[O = str]:
         options = self.options
         effects: dict[str, Effect] = {}
 
-        if self.output is not TEXT:
-            options = replace(
-                options,
-                output_format={
-                    "type": "json_schema",
-                    "schema": self.output.json_schema(),
-                },
-            )
-
         if self.servers:
-            configured = options.mcp_servers
-
-            if not isinstance(configured, Mapping):
+            if not isinstance(options.mcp_servers, Mapping):
                 raise TypeError(
                     "The servers of a ClaudeAgent need the MCP servers of its options as a mapping"
                 )
@@ -173,17 +160,31 @@ class ClaudeAgent[O = str]:
                 server: tools(funcs, name=server)
                 for server, funcs in self.servers.items()
             }
-            options = replace(options, mcp_servers={**configured, **servers})
+            options = replace(options, mcp_servers={**options.mcp_servers, **servers})
 
-        object.__setattr__(
+        if self.output is not None:
+            options = replace(
+                options,
+                output_format={
+                    "type": "json_schema",
+                    "schema": self.output.json_schema(),
+                },
+            )
+
+        derive(
             self,
-            "_options",
-            replace(options, can_use_tool=can_use_tool({**effects, **self.effects})),
+            _options=replace(
+                options, can_use_tool=can_use_tool({**effects, **self.effects})
+            ),
         )
+
+    def session_options(self) -> ClaudeAgentOptions:
+        """The options of a session with the output format, the `servers`, and the permission callback of the effects of every tool."""
+        return self._options
 
     async def __call__(self, task: str, /) -> O:
         result: ResultMessage | None = None
-        options = self._options
+        options = self.session_options()
 
         with handler().inference("anthropic", request_model=options.model) as chat:
             async with ClaudeSDKClient(options) as client:
@@ -224,9 +225,10 @@ class ClaudeAgent[O = str]:
                 f"Claude ended with {result.subtype}: {result.errors or result.result}"
             )
 
-        return self.output.validate_python(
-            result.result or "" if self.output is TEXT else result.structured_output
-        )
+        if self.output is None:
+            return cast(O, result.result or "")
+
+        return self.output.validate_python(result.structured_output)
 
 
 def _count(usage: Mapping[str, Any], key: str, /) -> int:

@@ -1,12 +1,18 @@
 """exar tools as a pydantic-ai toolset with their effects as tool metadata, a gate that applies a policy to them,
-and the declared effects of tools built elsewhere."""
+the declared effects of tools built elsewhere, and calling a tool of a toolset the way a run does."""
 
 import functools
+import inspect
 from collections.abc import Awaitable, Callable, Iterable, Mapping
-from dataclasses import dataclass, replace
+from copy import replace
+from dataclasses import dataclass, field
+from types import GenericAlias
+from typing import get_args, get_origin, override
 
+from pydantic import TypeAdapter
 from pydantic_ai import (
     ApprovalRequired,
+    BinaryContent,
     FunctionToolset,
     ModelRetry,
     RunContext,
@@ -21,19 +27,40 @@ from pydantic_ai.capabilities import (
     ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import SkipToolExecution
-from pydantic_ai.tools import ToolDefinition
+from pydantic_ai.models.test import TestModel
+from pydantic_ai.tool_manager import ToolManager
+from pydantic_ai.tools import ArgsValidatorFunc, ToolDefinition, ToolPrepareFunc
+from pydantic_ai.toolsets import AbstractToolset
+from pydantic_ai.usage import RunUsage, UsageLimits
 
-from exar._effect import EFFECTS, declared
-from exar.agents import decide
-from exar.tools import SchemaTool, effect_of, tool_action, translate_retry
-from exar.tools.batch import as_return
-from exar.typing import Action, Effect, Policy, Tool
+from exar._shared.docstrings import with_signature
+from exar._tooling import as_result, tool_action, translate_retry
+from exar.agents import policy_decision, session
+from exar.errors import Refused
+from exar.helpers import effect_of, get_name
+from exar.text import as_text
+from exar.typing import (
+    Action,
+    Effect,
+    File,
+    Policy,
+    RunConfig,
+    Tool,
+    ToolResult,
+    ToolSpec,
+)
 
 __all__ = [
     "EFFECT",
     "DeclaredEffects",
     "EffectGate",
+    "ToolOptions",
+    "as_return",
+    "call_tool",
     "definition_action",
+    "from_return",
+    "offered_tools",
+    "run_context",
     "tool_effect",
     "toolset",
 ]
@@ -41,11 +68,13 @@ __all__ = [
 EFFECT = "effect"
 """Metadata key of the effect of a tool, as `toolset` declares it and tool selectors such as reviewers match it."""
 
+_EFFECT = TypeAdapter(Effect)
+
 
 def tool_effect(metadata: Mapping[str, object] | None, /) -> Effect:
     """The effect the metadata of a pydantic-ai tool declares under `EFFECT`, `"execute"` if it declares none.
 
-    As `exar.tools.effect_of`, it fails closed.
+    As `exar.helpers.effect_of`, it fails closed.
     Declare the effects of third-party tools on their toolset, such as `server.with_metadata(effect="read")`,
     or with `DeclaredEffects` for tools a capability adds, such as those of pydantic-ai-harness,
     not with the `SetToolMetadata` capability of pydantic-ai, whose wrapper toolset applies its metadata
@@ -58,65 +87,314 @@ def tool_effect(metadata: Mapping[str, object] | None, /) -> Effect:
         >>> tool_effect({"effect": "write"}), tool_effect(None)
         ('write', 'execute')
     """
-    return declared(
-        (metadata or {}).get(EFFECT, "execute"), EFFECTS, "effect", metadata
+    return _EFFECT.validate_python((metadata or {}).get(EFFECT, "execute"))
+
+
+def as_return(result: object, /) -> ToolReturn[object]:
+    """A tool's result as a pydantic-ai `ToolReturn`, the one form its hooks and history see.
+
+    A `exar.typing.ToolResult` gives the model its text followed by its files,
+    and keeps its data as the metadata, which programs and clients read.
+    A plain value is the return value, as pydantic-ai makes it.
+
+    Examples:
+        >>> as_return("x"), as_return(as_return("x")).return_value
+        (ToolReturn(return_value='x'), 'x')
+        >>> as_return(ToolResult(data={"a": 1}, text="one")).metadata
+        {'a': 1}
+    """
+    match result:
+        case ToolReturn():
+            return result
+
+        case ToolResult(data=data, text=text, files=files):
+            return ToolReturn(
+                return_value=[
+                    text,
+                    *(
+                        BinaryContent(
+                            data=file.data,
+                            media_type=file.media_type,
+                            identifier=file.name,
+                        )
+                        for file in files
+                    ),
+                ]
+                if files
+                else text,
+                metadata=data,
+            )
+
+        case _:
+            return ToolReturn(result)
+
+
+def from_return(result: object, /) -> ToolResult:
+    """The `exar.typing.ToolResult` of whatever a tool returned, plain, rich, or a pydantic-ai `ToolReturn`, the inverse of `as_return`.
+
+    A list that leads with text and goes on with binary content is the text and the files of the result,
+    any other value, a list of strings included, is read as text as a whole.
+    The data is the metadata, the return value itself for a result without metadata.
+
+    Examples:
+        >>> from_return("x")
+        ToolResult(data='x', text='x', files=())
+        >>> from_return(ToolReturn(["one", BinaryContent(b"png", media_type="image/png", identifier="a")], metadata={"a": 1})).files
+        (File(name='a', media_type='image/png', data=b'png'),)
+        >>> from_return(ToolReturn(["one", "two"])).text
+        '["one","two"]'
+    """
+    if not isinstance(result, ToolReturn):
+        return as_result(result)
+
+    match result.return_value:
+        case str() as text:
+            content = []
+
+        case [str() as text, *rest] if rest and all(
+            isinstance(item, BinaryContent) for item in rest
+        ):
+            content = rest
+
+        case value:
+            text, content = as_text(value), []
+
+    return ToolResult(
+        data=result.return_value if result.metadata is None else result.metadata,
+        text=text,
+        files=tuple(
+            File(name=item.identifier, media_type=item.media_type, data=item.data)
+            for item in content
+            if isinstance(item, BinaryContent)
+        ),
     )
 
 
 def _returning[**P](
     func: Callable[P, Awaitable[object]], /
 ) -> Callable[P, Awaitable[ToolReturn[object]]]:
-    """Wraps a tool so it returns a `ToolReturn`, as pydantic-ai reads a plain value, so hooks and history see one shape."""
+    """Wraps a tool so it returns a `ToolReturn`, as pydantic-ai reads a plain value, so hooks and history see one shape.
+
+    The `ToolResult[T]` a tool is annotated to return becomes the `ToolReturn[T]` that pydantic-ai publishes as the return schema.
+    """
 
     @functools.wraps(func)
     async def call(*args: P.args, **kwargs: P.kwargs) -> ToolReturn[object]:
         return as_return(await func(*args, **kwargs))
 
+    signature = inspect.signature(func, eval_str=True)
+    returned = signature.return_annotation
+
+    if get_origin(returned) is ToolResult:
+        returned = GenericAlias(ToolReturn, get_args(returned))
+        with_signature(call, signature.replace(return_annotation=returned))
+
     return call
 
 
-def _pydantic_ai_tool[D](tool: Tool, /) -> PydanticAITool[D]:
-    """A pydantic-ai tool of an exar tool, its schema the signature of a plain tool or the data of a `SchemaTool`."""
-    if isinstance(tool, SchemaTool):
-        wrapped = PydanticAITool[D].from_schema(
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ToolOptions[D]:
+    """How pydantic-ai runs a tool beyond what the tool declares, see `toolset`.
+
+    Args:
+        args_validator: Runs once the arguments validated and before the call, with the run context first and the arguments as keywords.
+            It refuses the call by raising `exar.errors.Retry`, or asks for approval by raising `ApprovalRequired`.
+        prepare: Withholds the tool from a run step or changes its definition.
+        metadata: What the tool declares beside its effect, such as flags that policies and gates decide by.
+        timeout: Seconds a call may take, that of the toolset if None.
+        max_retries: Failures of the tool a run tolerates in a row, that of the toolset if None.
+    """
+
+    args_validator: Callable[..., Awaitable[None]] | None = None
+    prepare: ToolPrepareFunc[D] | None = None
+    metadata: Mapping[str, object] = field(default_factory=dict)
+    timeout: float | None = None
+    max_retries: int | None = None
+
+
+def _pydantic_ai_tool[D](tool: Tool, options: ToolOptions[D], /) -> PydanticAITool[D]:
+    """A pydantic-ai tool of an exar tool, native for a plain tool whose arguments pydantic-ai validates and hooks see typed.
+
+    A `ToolSpec`, such as an operation of an API, serves its schema as it is, and pydantic-ai does not validate the arguments against it.
+    """
+    validator: ArgsValidatorFunc[D, ...] | None = (
+        None
+        if options.args_validator is None
+        else translate_retry(options.args_validator, ModelRetry)
+    )
+
+    if isinstance(tool, ToolSpec):
+        made = PydanticAITool[D].from_schema(
             _returning(translate_retry(tool.call, ModelRetry)),
             name=tool.name,
             description=tool.description,
             json_schema=dict(tool.schema),
+            args_validator=validator,
         )
-        wrapped.metadata = {EFFECT: tool.effect}
+    else:
+        made = PydanticAITool[D](
+            _returning(translate_retry(tool, ModelRetry)),
+            name=get_name(tool),
+            args_validator=validator,
+        )
 
-        return wrapped
+    made.metadata = {**options.metadata, EFFECT: effect_of(tool)}
+    made.prepare = options.prepare
+    made.timeout = options.timeout
+    made.max_retries = options.max_retries
 
-    return PydanticAITool[D](
-        _returning(translate_retry(tool, ModelRetry)),
-        metadata={EFFECT: effect_of(tool)},
-    )
+    return made
 
 
 def toolset[D](
-    tools: Iterable[Tool], /, *, instructions: str | None = None
+    tools: Iterable[Tool],
+    /,
+    *,
+    instructions: str | None = None,
+    options: Mapping[str, ToolOptions[D]] | None = None,
+    metadata: Mapping[str, object] | None = None,
+    timeout: float | None = None,
+    max_retries: int | None = None,
 ) -> FunctionToolset[D]:
     """Turns exar tools into a pydantic-ai toolset, which carries the `instructions` for the model.
 
-    `exar.tools.Retry` becomes `ModelRetry`, the effect of a tool its `EFFECT` metadata,
-    and a plain result a `ToolReturn` (`exar.tools.batch.as_return`), so hooks read every result with `exar.tools.batch.unpack`.
+    `exar.errors.Retry` becomes `ModelRetry`, the effect of a tool its `EFFECT` metadata,
+    and a result a `ToolReturn` (`as_return`), so hooks read every result with `from_return`.
     A plain tool is a native function tool, which pydantic-ai validates with the typed arguments its hooks see,
-    and its schema and description are those of `exar.tools.schema_tool`, which builds them the same way for the other integrations.
-    A `SchemaTool`, such as an operation of `exar.tools.http.OpenApi`, serves its schema as it is,
-    and pydantic-ai does not validate the arguments against it.
+    and a `exar.typing.ToolSpec`, such as an operation of `exar.tools.http.OpenApi`, serves its schema as it is.
+    Everything pydantic-ai lets a host set on a tool is set here, so no host changes a built toolset:
+    the `options` of the tools by name, and the `metadata`, `timeout`, and `max_retries` of the toolset,
+    which tools take unless their own options say otherwise.
+
+    Raises:
+        ValueError: If `options` names a tool that is not among the tools.
 
     Examples:
         >>> from exar.tools import effect
         >>> @effect("execute")
         ... async def mail(to: str) -> str:
         ...     return to
-        >>> toolset([mail]).tools["mail"].metadata
-        {'effect': 'execute'}
+        >>> tools = toolset([mail], options={"mail": ToolOptions(metadata={"trusted": True}, max_retries=1)})
+        >>> tools.tools["mail"].metadata, tools.tools["mail"].max_retries
+        ({'trusted': True, 'effect': 'execute'}, 1)
     """
+    chosen = options or {}
+    built = [
+        _pydantic_ai_tool(tool, chosen.get(get_name(tool), ToolOptions()))
+        for tool in tools
+    ]
+
+    if unknown := sorted(chosen.keys() - {made.name for made in built}):
+        raise ValueError(f"The options name no tools {', '.join(unknown)}")
+
     return FunctionToolset(
-        [_pydantic_ai_tool(tool) for tool in tools], instructions=instructions
+        built,
+        instructions=instructions,
+        metadata=None if metadata is None else dict(metadata),
+        timeout=timeout,
+        max_retries=max_retries,
     )
+
+
+def run_context[D](
+    deps: D, /, *, usage_limits: UsageLimits | None = None
+) -> RunContext[D]:
+    """The context to build a toolset and call a tool with outside an agent run, see `call_tool`.
+
+    Its model is a placeholder that is never called, so a tool that talks to a model must build its own.
+    """
+    return RunContext(
+        deps=deps, model=TestModel(), usage=RunUsage(), usage_limits=usage_limits
+    )
+
+
+async def _offer[D](
+    toolset: AbstractToolset[D],
+    ctx: RunContext[D],
+    capability: AbstractCapability[D] | None,
+) -> tuple[ToolManager[D], list[ToolDefinition]]:
+    root = EffectGate() if capability is None else capability
+    manager = await ToolManager(toolset, root_capability=root).for_run_step(ctx)
+
+    return manager, await root.prepare_tools(ctx, manager.tool_defs)
+
+
+async def offered_tools[D](
+    toolset: AbstractToolset[D],
+    ctx: RunContext[D],
+    capability: AbstractCapability[D] | None = None,
+    /,
+) -> list[ToolDefinition]:
+    """The definitions of the tools a toolset offers to a context after the capability prepared them.
+
+    The tools are those the `prepare` hooks of the toolset leave and the `prepare_tools` of the capability,
+    `EffectGate()` by default, such as a gate that hides what the policy denies, which needs an exar run to decide.
+    """
+    return (await _offer(toolset, ctx, capability))[1]
+
+
+async def call_tool[D](
+    toolset: AbstractToolset[D],
+    name: str,
+    args: Mapping[str, object],
+    ctx: RunContext[D],
+    /,
+    *,
+    capability: AbstractCapability[D] | None = None,
+    approved: bool = False,
+    metadata: Mapping[str, object] | None = None,
+    config: RunConfig | None = None,
+) -> ToolResult:
+    """Calls a tool of a toolset as an agent run does, for a host that serves tools outside one, such as over MCP.
+
+    The tool is looked up after its `prepare` hook and the `prepare_tools` of the capability, the arguments are validated
+    and checked by the `args_validator` of the tool and the hooks of the capability, and the call is held to its timeout,
+    exactly as in a run, with the errors raised instead of turned into retry prompts.
+
+    Args:
+        toolset: The toolset.
+        name: The tool.
+        args: The arguments as the model sends them.
+        ctx: The context of the run the call stands in for, with its deps and usage limits, see `run_context`.
+        capability: The hooks that gate and repair the call, `EffectGate()` by default, which decides by the policy of the exar run the call is in, the one of the `config` if it has one.
+        approved: Whether the person already approved the call, which an `EffectGate` otherwise asks about.
+        metadata: What the approval carries to the tool as `ctx.tool_call_metadata`, such as the changes it is bound to.
+        config: Runs the call in an exar run of its own, see `exar.agents.session`, which applies its policy and counts its usage.
+
+    Returns:
+        The result of the tool as `exar.typing.ToolResult`.
+
+    Raises:
+        KeyError: If the toolset has no tool of the name, or the capability or the tool withholds it.
+        pydantic.ValidationError: If the arguments fail the schema of the tool.
+        pydantic_ai.ModelRetry: If the tool or its validator refuses the arguments.
+        pydantic_ai.ApprovalRequired: If the gate asks for approval, which `approved` gives.
+        exar.errors.Refused: If the gate denies the call by its arguments.
+    """
+
+    async def call() -> ToolResult:
+        manager, offered = await _offer(toolset, ctx, capability)
+
+        if name not in {tool_def.name for tool_def in offered}:
+            raise KeyError(name)
+
+        result = await manager.handle_call(
+            ToolCallPart(name, dict(args)),
+            approved=approved,
+            metadata=None if metadata is None else dict(metadata),
+            wrap_validation_errors=False,
+        )
+
+        if isinstance(result, ToolDenied):
+            raise Refused(result.message)
+
+        return from_return(result)
+
+    if config is None:
+        return await call()
+
+    async with session(dict(args), config, name=name, record=False):
+        return await call()
 
 
 def definition_action(tool_def: ToolDefinition, args: object = None, /) -> Action:
@@ -134,11 +412,6 @@ def definition_action(tool_def: ToolDefinition, args: object = None, /) -> Actio
     )
 
 
-def _run_policy[D](ctx: RunContext[D], /) -> Policy:
-    """The policy of the exar run the agent runs in, see `exar.agents.decide`."""
-    return decide
-
-
 @dataclass
 class EffectGate[D](AbstractCapability[D]):
     """Applies the policy of each run to the tools of a pydantic-ai agent by their effects, with native approvals.
@@ -153,22 +426,26 @@ class EffectGate[D](AbstractCapability[D]):
     see `tool_effect` and `DeclaredEffects` for how to declare the effects of third-party tools.
 
     Args:
-        policy: The policy of a run by its context, that of the exar run (`exar.agents.decide`) by default,
-            which raises outside one, or such as `lambda ctx: ctx.deps.policy` for a policy of the deps.
+        policy: The policy of a run by its context, such as `lambda ctx: ctx.deps.policy` for a policy of the deps,
+            that of the exar run (`exar.agents.policy_decision`) if None, which raises outside one.
 
     Examples:
         >>> from pydantic_ai import Agent
-        >>> from exar.policy import EffectPolicy
+        >>> from exar.policy import Effect
         >>> agent = Agent("test", capabilities=[EffectGate()])
-        >>> agent = Agent("test", capabilities=[EffectGate(lambda _: EffectPolicy(execute="deny"))])
+        >>> agent = Agent("test", capabilities=[EffectGate(lambda _: Effect(execute="deny"))])
     """
 
-    policy: Callable[[RunContext[D]], Policy] = _run_policy
+    policy: Callable[[RunContext[D]], Policy] | None = None
 
+    def _policy(self, ctx: RunContext[D], /) -> Policy:
+        return policy_decision if self.policy is None else self.policy(ctx)
+
+    @override
     async def prepare_tools(
         self, ctx: RunContext[D], tool_defs: list[ToolDefinition]
     ) -> list[ToolDefinition]:
-        policy = self.policy(ctx)
+        policy = self._policy(ctx)
 
         return [
             replace(
@@ -182,6 +459,7 @@ class EffectGate[D](AbstractCapability[D]):
             if policy(definition_action(tool_def)) != "deny"
         ]
 
+    @override
     async def before_tool_execute(
         self,
         ctx: RunContext[D],
@@ -190,7 +468,7 @@ class EffectGate[D](AbstractCapability[D]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
-        match self.policy(ctx)(definition_action(tool_def, args)):
+        match self._policy(ctx)(definition_action(tool_def, args)):
             case "deny":
                 raise SkipToolExecution(
                     ToolDenied(f"The policy denied the call of {tool_def.name!r}.")
@@ -213,7 +491,6 @@ class DeclaredEffects[D](AbstractCapability[D]):
 
     Examples:
         >>> from pydantic_ai import Agent
-        >>> from exar.policy import EffectPolicy
         >>> agent = Agent(
         ...     "test",
         ...     capabilities=[EffectGate(), DeclaredEffects({"read_tool_result": "read"})],
@@ -222,10 +499,12 @@ class DeclaredEffects[D](AbstractCapability[D]):
 
     effects: Mapping[str, Effect]
 
+    @override
     def get_ordering(self) -> CapabilityOrdering:
         """Wraps `EffectGate`, so it sees the effects."""
         return CapabilityOrdering(wraps=[EffectGate])
 
+    @override
     async def prepare_tools(
         self, ctx: RunContext[D], tool_defs: list[ToolDefinition]
     ) -> list[ToolDefinition]:

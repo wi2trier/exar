@@ -449,7 +449,7 @@ The synchronous wrappers `Repaired` and `WithMacros` hold a synchronous parser (
 
 ## Integrations
 
-Tools are plain typed async functions with an `effect` (`read`, `write`, or `execute`) that raise `exar.tools.Retry` for input the model can fix.
+Tools are plain typed coroutine functions with an `effect` (`read`, `write`, or `execute`) that raise `exar.errors.Retry` for input the model can fix.
 A tool without a declared effect counts as `execute`, so policies fail closed.
 `exar.text` renders their output for language models, multimodal content as text with placeholders naming its media instead of their data (`as_text`, `genai_parts`), frames untrusted data in a tag it cannot break out of (`tagged`), and fits text into the budget of a context window, numbering, clipping, and windowing lines (`LineClip`, `fit_window`) and naming what it left out.
 Agents of frameworks are configured natively and wrapped thinly, without private APIs of the frameworks.
@@ -460,6 +460,9 @@ Agents of frameworks are configured natively and wrapped thinly, without private
 Its usage is that of the model requests below its invocation, which the capability `CountUsage` of each agent counts as they return, those of subagents running natively included, so a run on the `RunUsage` of a caller counts nothing twice.
 `traced_events` traces a streamed run that the host drives as the root of an exar run under a `RunConfig`, such as the events of `Agent.run_stream_events` or `UIAdapter.run_stream_native` before a UI adapter transforms them, with the output of the run as the output of the invocation and an error passing through to the adapter.
 By default it only traces, its spans reach the exporters of the host but no trace is recorded, and its usage counts toward its limits only, while `on_trace` opts into recording the trace and receives it once the run ended.
+`toolset` turns exar tools into a toolset, a plain tool as a native function tool, with every option pydantic-ai lets a host set on a tool (`options` by name, and `metadata`, `timeout`, and `max_retries` for all), so no host changes a built toolset.
+`call_tool` calls a tool of a toolset as a run does, with its hooks, validation, and timeout, for a host that serves tools outside a run, and `serve.mcp_tools` serves a toolset over MCP, which needs the `mcp` extra besides this one.
+
 Everything else is pydantic-ai: delegation to subagents with the `SubAgents` and `TaskControl` of [pydantic-ai-harness](https://pydantic.dev/docs/ai/harness/), approvals with `requires_approval`, `DeferredToolRequests`, or the harness `ApprovalReviewer`, and declarative agents from an `AgentSpec` with `Agent.from_file`.
 `Agent.instrument_all(instrumentation())` instruments every run of pydantic-ai into the provider of exar, subagents included, so the model calls and tool executions nest in the trace.
 Usage needs no spans but `CountUsage` on every agent whose usage counts, and `PydanticAiAgent` logs a run that used tokens no request counted at debug level.
@@ -469,7 +472,7 @@ Sandboxes are workspaces of pydantic-ai, such as the `DockerSandbox` or `Bubblew
 ```python
 from pydantic_ai import Agent, DeferredToolRequests, UsageLimits
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
-from exar.policy import EffectPolicy
+from exar.policy import Effect
 from exar.pydantic_ai import CountUsage, EffectGate, PydanticAiAgent, instrumentation, toolset
 
 Agent.instrument_all(instrumentation())
@@ -487,24 +490,25 @@ lead = Agent(
     ],
 )
 drafter = PydanticAiAgent(run=lambda task: lead.run(task, usage_limits=UsageLimits(request_limit=20)), name="lead")
-trace = run(drafter, "Draft a reply", RunConfig(policy=EffectPolicy(), limits=Limits(max_cost=2.0)))
+trace = run_sync(drafter, "Draft a reply", RunConfig(policy=Effect(), max_cost=2.0))
 ```
 
 `toolset` serves exar tools with their effects as tool metadata, and `EffectGate` derives native approvals from the policy of each run by these effects: it hides the tools the policy denies and requires approval for the calls it asks about.
 The policy is that of the exar run by default, or comes from the context of the pydantic-ai run, such as from its deps, and decides on the `tool_action` of a call (`definition_action`), which carries the metadata of the tool, so a host can decide by more than the effect.
 Third-party tools declare their effects on their toolset, such as `MCPServerStdio(...).with_metadata(effect="read")`, which `EffectGate` sees, unlike the later wrapper toolset of the `SetToolMetadata` capability, and `DeclaredEffects` declares them for tools a capability adds, such as those of pydantic-ai-harness.
-`RetrieveExperience` gives an agent the hints of past runs of similar tasks, reported for the prompt of each run as a read of the tool `retrieve_experience`, which leaves the cached prefix alone and gives the hints no authority, or on demand by that tool, while a `CbrCycle` around the agent revises and retains its runs.
-Its required `task` projects a prompt onto a task of the experience, skipping retrieval where it returns None, such as onto its text, the text parts of a multimodal one joined (`prompt_text`), or onto its GenAI parts with `exar.text.genai_parts`, which renders them as text wherever exar shows a task to a model.
+`ExperienceNote` gives an agent the hints of past runs of similar tasks, reported for the prompt of each run as a read of the tool `retrieve_experience`, which leaves the cached prefix alone and gives the hints no authority, and `ExperienceTool` gives it that tool on demand, while a `CbrCycle` around the agent revises and retains its runs.
+Capabilities that need state for one run derive it from `PerRun`, whose `begin` computes the state that its hooks read as `run`.
+Their required `task` projects a prompt onto a task of the experience, skipping retrieval where it returns None, such as onto its text, the text parts of a multimodal one joined (`prompt_text`), or onto its GenAI parts with `exar.text.genai_parts`, which renders them as text wherever exar shows a task to a model.
 
 ```python
 from exar.eval import Evaluate, KeyFacts
 from exar.experience import CbrCycle, Trajectories
-from exar.pydantic_ai import RetrieveExperience, prompt_text
+from exar.pydantic_ai import ExperienceNote, prompt_text
 
 hints = Trajectories(adaptation=Substitute(available={"writer": "Drafts texts from notes"}))
-lead = Agent("anthropic:claude-sonnet-4-6", name="lead", capabilities=[RetrieveExperience(experience=cases, task=prompt_text, hints=hints)])
+lead = Agent("anthropic:claude-sonnet-4-6", name="lead", capabilities=[ExperienceNote(experience=cases, task=prompt_text, hints=hints)])
 cycle = CbrCycle(experience=cases, reuse=PydanticAiAgent(run=lead.run, name="lead"), revise=Evaluate(evaluators=[KeyFacts(facts=facts)]))
-trace = run(cycle, "Draft a reply", RunConfig(policy=allow_all))
+trace = run_sync(cycle, "Draft a reply", RunConfig(policy=allow_all))
 ```
 
 Guards (`exar.pydantic_ai.guards`) cover slips of models and limits of providers, such as `LenientArguments`, `LimitNotes`, and `PromptImageLimit`, beside the `ToolOutputLimits` of pydantic-ai-harness, `ToolOutputFence` frames every tool result as data without authority, and `SummaryCompaction` (`exar.pydantic_ai.compaction`), a `compact_history` hook of pydantic-ai, summarizes a history the context window refused, or on request, while keeping the prompt cache.
@@ -517,7 +521,7 @@ Guards (`exar.pydantic_ai.guards`) cover slips of models and limits of providers
 from exar.claude_agent_sdk import ClaudeAgent
 
 claude = ClaudeAgent(name="claude", servers={"notes": memory_tools(notes)})
-trace = run(claude, "Summarize my notes", RunConfig(policy=EffectPolicy(), approve=approve))
+trace = run_sync(claude, "Summarize my notes", RunConfig(policy=Effect(), approve=approve))
 ```
 
 ### LangChain and LangGraph
@@ -527,10 +531,10 @@ LangChain needs no integration module, its tools wrap the plain functions and a 
 ```python
 from langchain.agents import create_agent
 from langchain_core.tools import StructuredTool, ToolException
-from exar.helpers import get_name
-from exar.tools import effect_of, tool_action, translate_retry
+from exar.helpers import effect_of, get_name
+from exar.tools import tool_action, translate_retry
 
-policy = EffectPolicy(execute="deny")
+policy = Effect(execute="deny")
 allowed = [f for f in memory_tools(notes) if policy(tool_action(get_name(f), effect_of(f))) != "deny"]
 graph = create_agent(
     "anthropic:claude-sonnet-4-6",
@@ -541,25 +545,28 @@ async def research(task: str) -> str:
     state = await graph.ainvoke({"messages": [{"role": "user", "content": task}]})
     return state["messages"][-1].content
 
-trace = run(research, "What is case-based reasoning?", RunConfig(policy=policy))
+trace = run_sync(research, "What is case-based reasoning?", RunConfig(policy=policy))
 ```
 
 Tools the policy asks for go to `HumanInTheLoopMiddleware` of LangChain, and LangChain's OpenTelemetry instrumentation into `exar.otel.provider()` nests its spans in the trace, with the usage of its model calls.
 
 ### MCP
 
-`server` serves tools to clients in other processes, such as Claude Code or IDEs, plain ones and `SchemaTool`s alike, with their effects as MCP annotations and their results as text and images (`tool_content`) with the data as structured content.
+`server` serves tools to clients in other processes, such as Claude Code or IDEs, plain ones and `ToolSpec`s alike, with their effects as MCP annotations and their results as text and images (`tool_content`) with the data as structured content.
 The tools are a fixed list, or built for each request by a factory from the access token of the caller.
-A required policy hides the tools it denies, and a call it asks about waits for the person at the client over the round trip of SEP-2322 (`Confirmations`), shown with a description that `describe` makes pluggable, such as the changes the call would make.
+The required policy hides the tools it denies, and a call it asks about waits for the person at the client over the round trip of SEP-2322 (`Confirmations`), shown with a description that the `describe` of the `Confirmations` makes pluggable, such as the changes the call would make.
+Without `confirmations`, a server hides the tools the policy asks about, so it fails closed.
 The request state of the round trip is an HMAC under a key of the server over the caller, the tool, the arguments, the description, a nonce, and an expiry, so a client can neither forge an answer nor carry it over to another call.
 The required key is shared by the replicas that serve one client, so a retry reaching another replica or a restarted one still counts.
+`max_chars` bounds the text a result or a tool error sends a client, and `structured=False` leaves out the data.
+`exar.pydantic_ai.serve.mcp_tools` serves a pydantic-ai toolset the same way, one toolset or a factory that builds it for the context of each request, the tools its capability offers to the run context of the caller (`run_context`, with the usage limits of its calls), decided by the policy of the `config` of the caller, a call the gate asks about being described and carried by the `Confirmations` of the server, and `call_tool` calls a tool of a toolset as a run does, outside one.
 
 ```python
 from exar.mcp import Confirmations, server
 from exar.tools.files import file_tools
 
 confirmations = Confirmations(key=secret_key)
-server(file_tools(files), name="notes", policy=EffectPolicy(execute="deny"), confirmations=confirmations).run()
+server(file_tools(files), name="notes", policy=Effect(execute="deny"), confirmations=confirmations).run()
 ```
 
 ### A2A
@@ -572,7 +579,7 @@ An action the policy of a served run asks about pauses the A2A task as `input-re
 ```python
 from exar.a2a import A2aAgent, app
 
-asgi = app(drafter, RunConfig(policy=EffectPolicy()), task_type=str, card=card, authenticate=lambda request: request.user.display_name)
+asgi = app(drafter, RunConfig(policy=Effect()), task_type=str, card=card, authenticate=lambda request: request.user.display_name)
 remote = A2aAgent(name="research", url="https://agents.example.org/research")
 ```
 

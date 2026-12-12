@@ -1,4 +1,5 @@
 import types
+from copy import replace
 
 import pytest
 from fastmcp import Client
@@ -6,14 +7,13 @@ from fastmcp.client.elicitation import ElicitRequestParams
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from mcp.types import ElicitResult, ImageContent, InputRequiredResult, TextContent
-from pydantic_ai import BinaryContent
 
 from exar import mcp
+from exar.errors import Retry
 from exar.mcp import Confirmations, server
-from exar.policy import EffectPolicy
-from exar.tools import Retry, SchemaTool, effect
-from exar.tools.batch import tool_return
-from exar.typing import Tool
+from exar.policy import Effect
+from exar.tools import effect, to_spec
+from exar.typing import File, ToolResult, ToolSpec
 
 CONFIRMATIONS = Confirmations(key=b"test")
 
@@ -42,17 +42,19 @@ async def send(to: str) -> str:
 @effect("read")
 async def look(name: str) -> object:
     """Looks at a file."""
-    return tool_return(
-        {"name": name}, "seen", [BinaryContent(b"png", media_type="image/png")]
+    return ToolResult(
+        data={"name": name},
+        text="seen",
+        files=(File(name="a", media_type="image/png", data=b"png"),),
     )
 
 
 async def test_tools_carry_schema_and_annotations() -> None:
     async with Client(
         server(
-            [search, save],
+            [to_spec(search), to_spec(save)],
             name="notes",
-            policy=EffectPolicy(),
+            policy=Effect(),
             confirmations=CONFIRMATIONS,
         )
     ) as client:
@@ -68,7 +70,10 @@ async def test_tools_carry_schema_and_annotations() -> None:
 
 async def test_call_and_retry() -> None:
     mcp = server(
-        [search], name="notes", policy=EffectPolicy(), confirmations=CONFIRMATIONS
+        [to_spec(search)],
+        name="notes",
+        policy=Effect(),
+        confirmations=CONFIRMATIONS,
     )
 
     async with Client(mcp) as client:
@@ -80,11 +85,46 @@ async def test_call_and_retry() -> None:
     assert result.structured_content == {"result": "10 hits for cbr"}
 
 
+async def test_internal_errors_are_masked() -> None:
+    @effect("read")
+    async def fail() -> str:
+        """Fails."""
+        raise RuntimeError("postgresql://secret")
+
+    async with Client(server([to_spec(fail)], name="notes", policy=Effect())) as client:
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("fail", {})
+
+    assert "secret" not in str(error.value)
+
+
+async def test_output_is_bounded_and_unstructured_on_request() -> None:
+    mcp = server(
+        [to_spec(search)],
+        name="notes",
+        policy=Effect(),
+        confirmations=CONFIRMATIONS,
+        max_chars=60,
+        structured=False,
+    )
+
+    async with Client(mcp) as client:
+        result = await client.call_tool("search", {"query": "x" * 500})
+
+        with pytest.raises(ToolError) as error:
+            await client.call_tool("search", {"query": ""})
+
+    assert isinstance(result.content[0], TextContent)
+    assert len(result.content[0].text) <= 60
+    assert result.structured_content is None
+    assert "non-empty query" in str(error.value)
+
+
 async def test_policy_hides_denied_tools_and_asks_the_client() -> None:
-    policy = EffectPolicy(write="ask", execute="deny")
+    policy = Effect(write="ask", execute="deny")
     asked: list[str] = []
 
-    async def describe(name: str, arguments: object, /) -> str:
+    async def describe(name: str, arguments: object, metadata: object, /) -> str:
         return f"{name} {arguments}"
 
     async def answer(
@@ -95,11 +135,10 @@ async def test_policy_hides_denied_tools_and_asks_the_client() -> None:
         return len(asked) > 1
 
     mcp = server(
-        [search, save, send],
+        [to_spec(search), to_spec(save), to_spec(send)],
         name="notes",
         policy=policy,
-        describe=describe,
-        confirmations=CONFIRMATIONS,
+        confirmations=replace(CONFIRMATIONS, describe=describe),
     )
 
     async with Client(mcp, elicitation_handler=answer) as client:
@@ -115,17 +154,26 @@ async def test_policy_hides_denied_tools_and_asks_the_client() -> None:
     assert result.structured_content == {"result": "hi"}
 
 
+async def test_tools_the_policy_asks_about_need_confirmations() -> None:
+    mcp = server(
+        [to_spec(search), to_spec(save)], name="notes", policy=Effect(write="ask")
+    )
+
+    async with Client(mcp) as client:
+        names = {tool.name for tool in await client.list_tools()}
+
+    assert names == {"search"}
+
+
 async def test_factory_builds_the_tools_of_each_request() -> None:
     callers: list[AccessToken | None] = []
 
-    async def tools(token: AccessToken | None) -> list[Tool]:
+    async def tools(token: AccessToken | None) -> list[ToolSpec]:
         callers.append(token)
 
-        return [search]
+        return [to_spec(search)]
 
-    mcp = server(
-        tools, name="notes", policy=EffectPolicy(), confirmations=CONFIRMATIONS
-    )
+    mcp = server(tools, name="notes", policy=Effect(), confirmations=CONFIRMATIONS)
 
     async with Client(mcp) as client:
         listed = await client.list_tools()
@@ -194,7 +242,10 @@ async def test_a_confirmation_counts_once_and_only_for_the_state_issued_for_its_
 
 async def test_rich_result_maps_to_content_and_structured_content() -> None:
     mcp = server(
-        [look], name="notes", policy=EffectPolicy(), confirmations=CONFIRMATIONS
+        [to_spec(look)],
+        name="notes",
+        policy=Effect(),
+        confirmations=CONFIRMATIONS,
     )
 
     async with Client(mcp) as client:
@@ -215,12 +266,17 @@ async def test_a_schema_tool_serves_its_schema() -> None:
         "properties": {"text": {"type": "string"}},
         "required": ["text"],
     }
-    tool = SchemaTool(
+    tool = ToolSpec(
         name="echo", description="Echoes.", schema=schema, effect="read", call=echo
     )
 
     async with Client(
-        server([tool], name="echo", policy=EffectPolicy(), confirmations=CONFIRMATIONS)
+        server(
+            [to_spec(tool)],
+            name="echo",
+            policy=Effect(),
+            confirmations=CONFIRMATIONS,
+        )
     ) as client:
         [listed] = await client.list_tools()
         result = await client.call_tool("echo", {"text": "a"})
