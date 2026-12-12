@@ -56,7 +56,7 @@ from .errors import Refused
 from .helpers import effect_of, get_name
 from .otel import NAME, SCOPE, Capture, capture, handler, tree, usage_attributes
 from .policy import authorize
-from .schema import Derived
+from .schema import Bound, Derived, resolve
 from .text import as_text
 from .typing import (
     Action,
@@ -424,7 +424,9 @@ async def invocation[I, O](
         yield opened
 
 
-async def call[I, O](agent: Agent[I, O], task: I, /, *, name: str | None = None) -> O:
+async def call[I, O](
+    agent: Bound[Agent[I, O]], task: I, /, *, name: str | None = None
+) -> O:
     """Invokes an agent below the current one and returns its output, see `invocation`, recording no spans in memory.
 
     Examples:
@@ -439,8 +441,10 @@ async def call[I, O](agent: Agent[I, O], task: I, /, *, name: str | None = None)
         >>> trace.output, agents(trace.root)
         (3, ('twice', 'increment'))
     """
-    async with invocation(agent, task, name=name) as opened:
-        opened.output = await agent(task)
+    target = resolve(agent)
+
+    async with invocation(target, task, name=name) as opened:
+        opened.output = await target(task)
 
     return opened.output
 

@@ -12,7 +12,7 @@ and is traced as an `invoke_workflow` span itself.
 The effect of a workflow is what it changes itself, while each agent it invokes is checked on its own:
 `"read"` for a workflow that only invokes agents, `"write"` for one that retains experience, such as `CbrCycle`.
 
-A workflow holds its agents as plain objects.
+A workflow holds its agents directly or bound to their registry keys.
 Its dataclass is serializable data as well, which names the agents (`exar.schema.Ref`),
 so a spec (`exar.spec`) declares a workflow over agents that validation resolves by name from its context.
 `Bpmn` runs a BPMN process read from a file as a workflow,
@@ -45,7 +45,7 @@ from ._lazy import EXTRAS
 from ._shared.aio import gather
 from .agents import Workflow, call
 from .errors import ProcessError, UnknownName
-from .schema import Derived, Family, PythonOnly, Ref, serializable
+from .schema import Bound, Derived, Family, PythonOnly, Ref, serializable
 from .typing import Agent, Verdict
 
 __all__ = [
@@ -53,12 +53,13 @@ __all__ = [
     "Bpmn",
     "Chain",
     "EvaluateOptimize",
+    "Named",
     "Parallel",
     "Rag",
     "Route",
 ]
 
-type Named[I, O] = Annotated[Agent[I, O], Ref("agents")]
+type Named[I, O] = Annotated[Bound[Agent[I, O]], Ref("agents")]
 """An agent of Python code, which serialized forms name."""
 
 

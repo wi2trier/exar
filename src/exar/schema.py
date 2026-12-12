@@ -24,8 +24,10 @@ from ._shared.family import Family, kind_of
 from ._shared.host import get_name
 from ._shared.models import Derived, Model, PythonOnly, derive, serializable
 from .errors import UnknownName
+from .typing import Agent, Experience
 
 __all__ = [
+    "Bound",
     "Derived",
     "Family",
     "Model",
@@ -35,6 +37,7 @@ __all__ = [
     "derive",
     "describe",
     "kind_of",
+    "resolve",
     "serializable",
 ]
 
@@ -84,13 +87,31 @@ class Open:
 
 
 @dataclass(slots=True, frozen=True)
+class _Binding[T]:
+    """One occurrence of a registry key and its host value."""
+
+    name: str
+    value: T
+
+
+type Bound[T] = _Binding[T] | T
+"""A host value supplied directly or bound by a `Ref`."""
+
+
+def resolve[T: Agent[Any, Any] | Experience[Any, Any, Any]](value: Bound[T], /) -> T:
+    """Returns the original host value for execution, including its policy and tracing metadata."""
+    return value.value if isinstance(value, _Binding) else value
+
+
+@dataclass(slots=True, frozen=True)
 class Ref:
     """Annotates a field that holds a value of the host, which serialized forms name and validation resolves.
 
     A name is looked up in the mapping that the validation context holds under the scope,
-    such as `{"agents": {...}}` for `Annotated[Agent[I, O], Ref("agents")]`,
+    such as `{"agents": {...}}` for `Annotated[Bound[Agent[I, O]], Ref("agents")]`,
     other data such as a mapping is refused, and any other value of Python code is taken as it is.
-    The value serializes as its name (`exar.helpers.get_name`), and the JSON Schema knows the name only.
+    A binding serializes as its original key even if several keys name the same value.
+    Direct Python values serialize by `exar.helpers.get_name`.
 
     Args:
         scope: The key of the mapping of the validation context.
@@ -108,7 +129,7 @@ class Ref:
         )
 
     def _resolve(self, value: object, info: ValidationInfo) -> object:
-        """The value of the host that a name refers to, or a value of Python code as it is."""
+        """Bind a name to its host value and leave direct Python values alone."""
         if not isinstance(value, _DATA):
             return value
 
@@ -123,4 +144,4 @@ class Ref:
         if (found := (info.context or {}).get(self.scope, {}).get(value)) is None:
             raise UnknownName(f"No {what} named {value!r}")
 
-        return found
+        return _Binding(value, found)

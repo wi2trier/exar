@@ -34,6 +34,7 @@ from exar.experience import (
     by_process,
 )
 from exar.policy import allow_all
+from exar.spec import Spec, build
 from exar.typing import (
     Adaptation,
     Assessment,
@@ -126,6 +127,33 @@ async def test_storage_experience(tmp_path: Path) -> None:
     )
 
     assert len(forgotten) == 1 and len(await storage.get_index()) == 1
+
+
+async def test_cycle_and_chain_keep_their_registry_keys() -> None:
+    cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WORDS)
+    context = {
+        "agents": {"first": upper, "second": upper, "check": contains("A")},
+        "experiences": {"history": cases},
+    }
+    workflows = {
+        "pipeline": {"kind": "chain", "agents": ["first", "second"]},
+        "cycle": {
+            "kind": "cbr_cycle",
+            "reuse": "pipeline",
+            "revise": "check",
+            "experience": "history",
+            "maintain_every": 2,
+        },
+    }
+    spec = Spec.model_validate({"workflows": workflows}, context=context)
+    loaded = Spec.model_validate_json(spec.model_dump_json(), context=context)
+    cycle = build(loaded).workflows["cycle"]
+    trace = await run(cycle, "a", RunConfig(policy=allow_all))
+
+    assert trace.output == "A"
+    assert [hit.value.trace.output for hit in await cases.retrieve("a")] == ["A"]
+    assert loaded.model_dump()["workflows"]["pipeline"] == workflows["pipeline"]
+    assert loaded.model_dump_json() == spec.model_dump_json()
 
 
 async def test_cbr_cycle_with_trajectories() -> None:
@@ -266,8 +294,8 @@ async def test_cbr_cycle_maintains_the_experience_every_n_runs() -> None:
         maintain_every=2,
     )
 
-    for _ in range(2):
-        await run(cycle, "Add 2 and 2", RunConfig(policy=allow_all))
+    for current in (cycle, replace(cycle)):
+        await run(current, "Add 2 and 2", RunConfig(policy=allow_all))
 
     assert len(await cases.system.storage.get_index()) == 1
 

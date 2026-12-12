@@ -12,11 +12,19 @@ from .._shared.aio import gather
 from ..agents import Invocation, Workflow, call, invocation
 from ..errors import Refused
 from ..helpers import get_name
-from ..schema import Family, Open, PythonOnly, Ref, serializable
+from ..schema import (
+    Bound,
+    Derived,
+    Family,
+    Open,
+    PythonOnly,
+    Ref,
+    resolve,
+    serializable,
+)
 from ..text import render_example, tagged
 from ..typing import (
     Adaptation,
-    Agent,
     Assessment,
     Effect,
     Experience,
@@ -26,6 +34,7 @@ from ..typing import (
     Trace,
     Verdict,
 )
+from ..workflows import Named
 from ._solutions import FileChanges, Trajectory
 
 __all__ = [
@@ -264,49 +273,53 @@ class CbrCycle[I, O](Workflow[I, O]):
     """
 
     effect: ClassVar[Effect] = "write"
-    experience: Annotated[Experience[Any, I, O], Ref("experiences")]
-    reuse: Annotated[Agent[I, O], Ref("agents")]
-    revise: Annotated[Agent[Trace[I, O], Assessment[I, O]], Ref("agents")]
+    experience: Annotated[Bound[Experience[Any, I, O]], Ref("experiences")]
+    reuse: Named[I, O]
+    revise: Named[Trace[I, O], Assessment[I, O]]
     hints: Annotated[Hints[I, O], Open(HINTS)] = field(default_factory=Examples)
     augment: PythonOnly[Callable[[I, str], I] | None] = None
     limit: int = 3
     maintain_every: Annotated[int, Field(ge=1)] | None = None
-    retained: PythonOnly[Iterator[int]] = field(
+    retained: Derived[Iterator[int]] = field(
         default_factory=lambda: count(1), repr=False, compare=False
     )
 
     def __post_init__(self) -> None:
-        if self.maintain_every is not None and not isinstance(
-            self.experience, Maintainable
-        ):
+        experience = resolve(self.experience)
+
+        if self.maintain_every is not None and not isinstance(experience, Maintainable):
             raise ValueError(
-                f"{get_name(self.experience)} cannot be maintained, but maintain_every is set"
+                f"{get_name(experience)} cannot be maintained, but maintain_every is set"
             )
 
     async def _retain(self, assessment: Assessment[I, O | Failed], /) -> None:
-        await self.experience.retain([assessment])
+        experience = resolve(self.experience)
+        await experience.retain([assessment])
 
         if (
             self.maintain_every is not None
-            and isinstance(self.experience, Maintainable)
+            and isinstance(experience, Maintainable)
             and not next(self.retained) % self.maintain_every
         ):
-            await self.experience.maintain()
+            await experience.maintain()
 
     @override
     async def __call__(self, task: I, /) -> O:
         content = task
 
         if self.augment is not None and (
-            text := await recall(self.experience, self.hints, task, limit=self.limit)
+            text := await recall(
+                resolve(self.experience), self.hints, task, limit=self.limit
+            )
         ):
             content = self.augment(task, text)
 
+        reuse = resolve(self.reuse)
         reused: Invocation[I, O] | None = None
 
         try:
-            async with invocation(self.reuse, content, record=True) as reused:
-                reused.output = await self.reuse(content)
+            async with invocation(reuse, content, record=True) as reused:
+                reused.output = await reuse(content)
         except Refused:
             raise
         except Exception:
