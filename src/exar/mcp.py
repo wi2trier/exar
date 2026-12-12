@@ -57,9 +57,10 @@ from mcp.types import (
 )
 from pydantic import Field, ValidationError
 from pydantic.json_schema import SkipJsonSchema
-from pydantic_core import to_json, to_jsonable_python
+from pydantic_core import to_jsonable_python
 
 from ._mcp_content import annotations, hinted_effect, tool_content
+from ._shared.canonical import canonical_json
 from ._tooling import as_result, tool_action, translate_retry
 from .text import as_text, truncate_middle
 from .typing import Policy, ToolSpec
@@ -229,9 +230,8 @@ class Confirmations:
         nonce: str,
         expiry: int,
     ) -> str:
-        message = to_json(
-            (_principal(), name, dict(arguments), description, nonce, expiry),
-            fallback=str,
+        message = canonical_json(
+            (_principal(), name, dict(arguments), description, nonce, expiry)
         )
 
         return hmac.new(self.key, message, hashlib.sha256).hexdigest()

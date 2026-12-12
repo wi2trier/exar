@@ -1,4 +1,3 @@
-import json
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -7,6 +6,7 @@ from pathlib import Path
 import httpx2
 import pytest
 import sqlalchemy as sa
+from pydantic_core import to_json
 
 from exar.agents import run
 from exar.errors import Refused
@@ -54,8 +54,8 @@ class Review:
 def spec_file(tmp_path: Path) -> Path:
     mount = {"target": "/notes", "source": str(tmp_path)}
     path = tmp_path / "spec.json"
-    path.write_text(
-        json.dumps(
+    path.write_bytes(
+        to_json(
             {
                 "version": 1,
                 "workflows": {
@@ -228,7 +228,7 @@ async def test_case_base(tmp_path: Path) -> None:
 
     cases = {"a": {"task": "plan a trip"}, "b": {"task": "write a report"}}
     casebase = tmp_path / "cases.json"
-    casebase.write_text(json.dumps(cases))
+    casebase.write_bytes(to_json(cases))
     write(
         companion(casebase, "sidecar"),
         infer(cases, Source(format="json", key_type="str")),

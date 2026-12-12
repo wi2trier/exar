@@ -1,4 +1,3 @@
-import json
 import shutil
 import subprocess
 import zipfile
@@ -12,6 +11,7 @@ from typing import Self
 
 import PIL.Image
 import pytest
+from pydantic_core import from_json, to_json
 
 from exar.ingest import (
     AsyncWithFallback,
@@ -410,7 +410,7 @@ def _remote_ocr(
     requests: list[dict[str, object]] = []
 
     def handle(request: httpx2.Request) -> httpx2.Response:
-        requests.append(json.loads(request.content))
+        requests.append(from_json(request.content))
         response = respond()
         assert isinstance(response, httpx2.Response)
 
@@ -697,7 +697,7 @@ def test_json_lines_of_differing_keys_share_a_table(tmp_path: Path) -> None:
     source.write_text('{"a": 1, "b": {"c": "x|y"}}\n\n{"a": 2, "d": [1, 2]}\n')
 
     assert Json()(source).markdown == (
-        "| a | b.c | d |\n| --- | --- | --- |\n| 1 | x\\|y |  |\n| 2 |  | [1, 2] |\n"
+        "| a | b.c | d |\n| --- | --- | --- |\n| 1 | x\\|y |  |\n| 2 |  | [1,2] |\n"
     )
 
     source.write_text("{")
@@ -708,8 +708,8 @@ def test_json_lines_of_differing_keys_share_a_table(tmp_path: Path) -> None:
 
 def test_json_keeps_colliding_and_unusual_keys_apart(tmp_path: Path) -> None:
     source = tmp_path / "data.json"
-    source.write_text(
-        json.dumps(
+    source.write_bytes(
+        to_json(
             {
                 "a.b": 1,
                 "a": {"b": 2},
@@ -723,7 +723,7 @@ def test_json_keeps_colliding_and_unusual_keys_apart(tmp_path: Path) -> None:
     assert Json()(source).markdown == (
         "| key | value |\n| --- | --- |\n"
         '| "a.b" | 1 |\n| a.b | 2 |\n| "x\\n## injected" | 3 |\n'
-        + "| empty | [{}, {}] |\n"
+        + "| empty | [{},{}] |\n"
         + "".join(f"| wide[0].k{index} | {index} |\n" for index in range(65))
         + "| wide[1].k0 | 0 |\n"
     )

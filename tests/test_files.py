@@ -1,7 +1,6 @@
 import asyncio
 import errno
 import io
-import json
 import os
 import shutil
 from pathlib import Path
@@ -11,6 +10,7 @@ import anyio.lowlevel
 import PIL.Image
 import pytest
 from pydantic import TypeAdapter
+from pydantic_core import to_json
 
 from exar.errors import Retry
 from exar.helpers import effect_of, get_name
@@ -196,7 +196,7 @@ async def test_grep_is_serializable(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(shutil.which("jq") is None, reason="jq is not installed")
 async def test_jq(tmp_path: Path) -> None:
-    (tmp_path / "a.json").write_text(json.dumps({"items": [1, 2]}))
+    (tmp_path / "a.json").write_bytes(to_json({"items": [1, 2]}))
     (tmp_path / "b.md").write_text("text")
     jq = Jq(mounts=mounts((tmp_path, "")))
 

@@ -6,7 +6,6 @@ and `require` checks that a binary is installed, so a tool that needs one fails 
 
 import contextlib
 import functools
-import json
 import os
 import shutil
 import signal
@@ -20,6 +19,7 @@ from pathlib import Path
 import anyio
 from anyio.abc import ByteReceiveStream, ByteSendStream, Process
 from pydantic import JsonValue
+from pydantic_core import from_json
 
 from ._shared.aio import gather, shielded, task_group
 
@@ -133,7 +133,7 @@ class SubprocessResult:
         """
         for line in self.stdout.splitlines():
             if line.strip():
-                yield json.loads(line)
+                yield from_json(line)
 
 
 class SubprocessError(Exception):

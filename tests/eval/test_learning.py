@@ -1,4 +1,3 @@
-import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +15,7 @@ from pydantic_ai import (
     ToolCallPart,
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_core import from_json
 from pydantic_evals import Case, Dataset
 from pydantic_evals.evaluators import EqualsExpected, Evaluator, EvaluatorContext
 
@@ -161,7 +161,7 @@ async def test_export_is_lossless(tmp_path: Path) -> None:
     def rows(format: Format) -> list[dict[str, Any]]:
         export(assessments, path, format=format)
 
-        return [json.loads(line) for line in path.read_text().splitlines()]
+        return [from_json(line) for line in path.read_text().splitlines()]
 
     [sft] = rows("sft")
     [preference] = rows("preferences")

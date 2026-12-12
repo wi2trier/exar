@@ -1,4 +1,3 @@
-import json
 import socket
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -9,6 +8,7 @@ import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
+from pydantic_core import from_json
 
 from exar.errors import Retry
 from exar.pydantic_ai import EFFECT, toolset
@@ -124,7 +124,7 @@ async def test_operations_become_tools() -> None:
     assert str(seen[0].url) == "https://api.example/v1/pets/7?verbose=true"
 
     assert await tools["addPet"](body={"name": "a"}) == {"ok": True}
-    assert json.loads(seen[1].content) == {"name": "a"}
+    assert from_json(seen[1].content) == {"name": "a"}
 
     with pytest.raises(Retry, match="missing required arguments id"):
         await tools["getPet"]()

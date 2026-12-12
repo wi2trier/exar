@@ -230,6 +230,16 @@ async def test_a_confirmation_counts_once_and_only_for_the_state_issued_for_its_
 
     assert await confirm("delete", args, "Delete a.md?") is not None
 
+    wide = {"path": "a.md", "force": True}
+    _answered(monkeypatch, None)
+    asked_wide = await confirm("delete", wide, "Delete a.md?")
+    assert isinstance(asked_wide, InputRequiredResult) and asked_wide.request_state
+    _answered(monkeypatch, asked_wide.request_state)
+
+    assert (
+        await confirm("delete", {"force": True, "path": "a.md"}, "Delete a.md?") is None
+    )
+
     nonce, expiry, mac = asked.request_state.split(".")
     _answered(monkeypatch, f"{nonce}.{int(expiry) + 60}.{mac}")
 

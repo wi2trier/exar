@@ -9,7 +9,8 @@ and `run_sync` awaits a coroutine from synchronous code.
 `atomic_write` writes a file durably and atomically,
 or `stage_write`, `durable_rename`, and `sync_directory` for a caller that renames many files itself,
 and `is_partial` recognizes the file an interrupted write left behind.
-`frozendict` is an immutable mapping, hashable if its values are.
+`frozendict` is an immutable mapping, hashable if its values are,
+and `canonical_json` serializes a value with sorted keys for digests and signatures.
 """
 
 import asyncio
@@ -20,6 +21,7 @@ from functools import partial
 from typing import TypeIs, get_args
 
 from ._shared.aio import gather, run_sync, shielded, task_group, to_thread
+from ._shared.canonical import canonical_json
 from ._shared.files import (
     atomic_write,
     durable_rename,
@@ -33,6 +35,7 @@ from .typing import Effect
 
 __all__ = [
     "atomic_write",
+    "canonical_json",
     "declare",
     "durable_rename",
     "effect_of",

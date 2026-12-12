@@ -16,7 +16,6 @@ which counts only from the principal that owns the task.
 """
 
 import asyncio
-import json
 import logging
 import math
 from collections.abc import Callable, Sequence
@@ -55,7 +54,7 @@ from anyio.streams.memory import MemoryObjectReceiveStream
 from google.protobuf.json_format import MessageToDict
 from google.protobuf.message import Message
 from pydantic import JsonValue, TypeAdapter, ValidationError
-from pydantic_core import to_json
+from pydantic_core import from_json, to_json
 from starlette.applications import Starlette
 from starlette.requests import Request
 
@@ -135,7 +134,7 @@ def _content(parts: Sequence[Part]) -> object:
     text_parts = [part for part in parts if part.HasField("text")]
     texts = [part.text for part in text_parts if part.media_type != _JSON]
     data = [
-        *(json.loads(part.text) for part in text_parts if part.media_type == _JSON),
+        *(from_json(part.text) for part in text_parts if part.media_type == _JSON),
         *get_data_parts(parts),
     ]
 

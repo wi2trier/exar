@@ -8,7 +8,6 @@ Backends import their library on the first call, each behind an extra of its own
 while the other wrappers run synchronous parsers, `Repaired` repairs the prose of what a parser produced (`exar.ingest.repair`), so a composition of them runs as one in a worker of `exar.ingest.Offloaded`.
 """
 
-import json
 import logging
 import re
 import tempfile
@@ -23,6 +22,7 @@ from typing import Annotated, TypeIs, override
 
 import PIL.Image
 from pydantic import PlainSerializer
+from pydantic_core import from_json, to_json
 
 from .._lazy import EXTRAS
 from .._shared.aio import gather, run_sync
@@ -130,7 +130,7 @@ def _key(key: object) -> str:
     if text and text.isprintable() and not any(char in text for char in '.[]"'):
         return text
 
-    return json.dumps(text, ensure_ascii=False)
+    return to_json(text).decode()
 
 
 def _flat(value: JsonEntry, path: str | None = None) -> Iterator[tuple[str, JsonEntry]]:
@@ -166,9 +166,7 @@ def _tabular(rows: list[dict[str, JsonEntry]]) -> bool:
 
 
 def _json_cell(value: JsonEntry) -> str:
-    return markdown_cell(
-        value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-    )
+    return markdown_cell(value if isinstance(value, str) else to_json(value).decode())
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -207,9 +205,9 @@ class Json(SyncParser):
         """Renders the content of a file with a suffix, which tells JSON Lines apart."""
         decoded = _text(content)
         value: JsonEntry = (
-            [json.loads(line) for line in decoded.text.splitlines() if line.strip()]
+            [from_json(line) for line in decoded.text.splitlines() if line.strip()]
             if suffix.lower() in _JSON_LINES
-            else json.loads(decoded.text)
+            else from_json(decoded.text)
         )
         pairs: list[tuple[str, JsonEntry]] = []
         tables: list[tuple[str, list[dict[str, JsonEntry]]]] = []

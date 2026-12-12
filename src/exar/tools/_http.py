@@ -1,11 +1,11 @@
 """The requests of `OpenApi` over HTTPX, which is imported only when the tools are built or called."""
 
-import json
 from collections.abc import Sequence
 from typing import NamedTuple
 from urllib.parse import quote
 
 from pydantic import JsonValue
+from pydantic_core import from_json, to_json
 
 from ..errors import Retry
 from ._openapi import OpenApiFields, OpenApiParameter
@@ -27,7 +27,7 @@ _HEAD_HEADERS = (
 
 
 def _text(value: JsonValue) -> str:
-    return value if isinstance(value, str) else json.dumps(value)
+    return value if isinstance(value, str) else to_json(value).decode()
 
 
 class Request(NamedTuple):
@@ -117,8 +117,8 @@ def _decode(config: OpenApiFields, method: str, response: Response) -> object:
         return text
 
     try:
-        return json.loads(text)
-    except json.JSONDecodeError:
+        return from_json(text)
+    except ValueError:
         return text
 
 

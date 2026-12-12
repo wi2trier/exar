@@ -1,6 +1,5 @@
 """`Jq`, which filters JSON documents with `jq`."""
 
-import json
 import re
 import tempfile
 from collections.abc import Sequence
@@ -10,6 +9,7 @@ from typing import Annotated, ClassVar
 
 import anyio.to_thread
 from pydantic import Field, JsonValue
+from pydantic_core import to_json
 
 from ..._tooling import ToolConfig
 from ...errors import Retry
@@ -203,7 +203,7 @@ class Jq(ToolConfig):
             values=tuple(values),
             encoding=decoded.encoding,
         )
-        body = "\n".join(json.dumps(value, default=str) for value in result.values)
+        body = "\n".join(to_json(value).decode() for value in result.values)
         hints = ["shape only, pass a filter to select values"] if filter is None else []
 
         return ToolResult(
