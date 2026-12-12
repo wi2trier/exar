@@ -14,7 +14,7 @@ from cbrkit.retain import Retainer
 from cbrkit.retrieve import Blend, Retriever
 from cbrkit.sim import Transpose
 from cbrkit.sim.strings import WordCoverage
-from cbrkit.typing import Case, CbrFunc, Patch
+from cbrkit.typing import Batch, Case, CbrFunc, Patch, Selection, Unbounded
 from pydantic import TypeAdapter
 
 from exar import otel
@@ -254,6 +254,24 @@ async def test_storage_experience_ranks_verdicts_before_the_limit(
         [hit] = await cases.retrieve("Add 2 and 3", limit=1, passed=passed)
 
         assert hit.value.trace.output == "4" and hit.score == 0.75
+
+
+async def test_experience_honors_storage_search_on_a_retriever_subclass() -> None:
+    class Search[V](Retriever[V, float]):
+        searches_storage = True
+
+        async def __call__[K](
+            self, batches: Sequence[Batch[K, V]], /
+        ) -> list[Selection[K, V, float]]:
+            assert all(isinstance(batch.casebase, Unbounded) for batch in batches)
+
+            return [Selection({}, {}) for _ in batches]
+
+    cases = StorageExperience[int, str, str].of(
+        InMemory(key_type=int), WORDS, retriever=Search(measure=WORDS)
+    )
+
+    assert await cases.retrieve("task") == []
 
 
 async def test_storage_experience_retains_a_batch_as_one_mutation(

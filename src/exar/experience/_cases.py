@@ -9,7 +9,15 @@ from cbrkit.maintain import Maintainer
 from cbrkit.retain import Retainer
 from cbrkit.retrieve import Retriever
 from cbrkit.system import Outcome, System
-from cbrkit.typing import Batch, Case, CbrFunc, Float, SimFunc, Storage
+from cbrkit.typing import (
+    Batch,
+    Case,
+    CbrFunc,
+    Float,
+    SimFunc,
+    Storage,
+    searches_storage,
+)
 
 from ..cbrkit.convert import from_changes, translated
 from ..memory import top_hits
@@ -98,7 +106,6 @@ class StorageExperience[K, I, O]:
         retainer: Retainer[K, _Case[I, O]] | None = None,
         maintainer: Maintainer[K, _Case[I, O]] | None = None,
         penalty: float = 0.5,
-        searches_storage: bool = False,
     ) -> Self:
         """The experience of the runs in a storage, whose tasks a measure compares.
 
@@ -111,8 +118,6 @@ class StorageExperience[K, I, O]:
                 one that adds every run if None, partitioned `by_verdict` unless it has a partition.
             maintainer: How `maintain` restores the cases, partitioned `by_verdict` unless it has a partition, none if None.
             penalty: Factor of the similarity of failed runs.
-            searches_storage: Whether a retriever that wraps a storage retriever, such as a `cbrkit.retrieve.Fuse` of them,
-                searches the storage itself, see `cbrkit.system.System`.
         """
         retainer = retainer or Retainer[K, _Case[I, O]]()
 
@@ -120,7 +125,6 @@ class StorageExperience[K, I, O]:
             system=System(
                 storage=storage,
                 retriever=retriever or Retriever(measure=measure),
-                searches_storage=searches_storage,
                 retainer=replace(retainer, partition=retainer.partition or by_verdict),
                 maintainer=None
                 if maintainer is None
@@ -134,7 +138,7 @@ class StorageExperience[K, I, O]:
     ) -> list[Hit[K, _Run[I, O]]]:
         """The `limit` runs of the tasks most similar to a task, failed ones with their similarity reduced by `penalty`.
 
-        A `Retriever` scores all cases before the verdict filter, penalty and system limit apply.
+        A local `Retriever` scores all cases before the verdict filter, penalty and system limit apply.
         For other retrievers the system requests `max_limit` candidates.
         Only the cases the retriever returns can be reranked.
 
@@ -152,21 +156,23 @@ class StorageExperience[K, I, O]:
         maximum = self.system.limits.max_limit
 
         with translated():
-            if isinstance(retriever, Retriever) and not self.system.searches_storage:
+            if isinstance(retriever, Retriever) and not searches_storage(retriever):
                 stored = await self.system.storage.get_index()
                 [(cases, similarities)] = await replace(retriever, limit=None)(
                     [Batch(stored, query)]
                 )
+                candidates = (
+                    (key, cases[key], score) for key, score in similarities.items()
+                )
             else:
                 outcome = await self.system.retrieve(query, limit=maximum)
-                cases = {hit.key: hit.value for hit in outcome.hits}
-                similarities = {hit.key: hit.score for hit in outcome.hits}
+                candidates = ((hit.key, hit.value, hit.score) for hit in outcome.hits)
 
         runs: dict[K, _Run[I, O]] = {}
         scores: dict[K, float] = {}
 
-        for key, score in similarities.items():
-            run = _run(cases[key])
+        for key, case, score in candidates:
+            run = _run(case)
 
             if passed and not run.verdict.passed:
                 continue

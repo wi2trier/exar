@@ -24,6 +24,8 @@ from exar.helpers import effect_of
 from exar.policy import Effect
 from exar.typing import Action, Add, Edit, Remove, RunConfig
 
+type Car = dict[str, float]
+
 
 def system_of(files: dict[str, bytes]) -> System[Any, Any]:
     return System.from_loaded(load(files))
@@ -205,16 +207,16 @@ async def test_case_base_tools_resolve_a_system_per_call_and_commit_all_changes(
     None
 ):
     systems = {"cars": system_of({"cars.json": b'[{"price": 1.0}]'})}
-    committed: list[Changes[int, object]] = []
+    committed: list[Changes[int, Car]] = []
 
-    async def commit(changes: Changes[int, object]) -> str:
+    async def commit(changes: Changes[int, Car]) -> str:
         committed.append(changes)
 
         return "Committed."
 
     async def resolve(
         name: Annotated[str, Field(description="The case base.")],
-    ) -> Resolved[object]:
+    ) -> Resolved[Car, int]:
         return Resolved(system=systems[name], commit=commit)
 
     retain = case_base_tools(resolve, dry_run=True)["retain"]

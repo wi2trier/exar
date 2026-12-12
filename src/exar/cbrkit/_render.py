@@ -1,6 +1,7 @@
 """The results of the operations of a cbrkit system as text for a model: a ranking with why every case matched, the case base, and planned changes."""
 
 from collections.abc import Iterator, Mapping, Sequence
+from itertools import chain
 from typing import Any
 
 from cbrkit.helpers import format_number
@@ -8,7 +9,7 @@ from cbrkit.model import Changes, Hit
 from cbrkit.model.graph import Graph
 from cbrkit.spec import blank
 from cbrkit.system import Attribute, Description
-from cbrkit.typing import Explanation, Float, JsonEntry
+from cbrkit.typing import Explanation, JsonEntry
 from pydantic import BaseModel, JsonValue, RootModel
 from pydantic_core import to_json, to_jsonable_python
 
@@ -18,8 +19,10 @@ __all__ = ["changes_text", "description_text", "hits_text"]
 
 _VALUE_CHARS = 80
 
+type _Hits[K, V] = Sequence[Hit[K, V] | Hit[int, V]]
 
-def _cell(value: object) -> str:
+
+def _cell(value: Any) -> str:
     """A value as a table cell, text as is and anything else as compact JSON.
 
     Examples:
@@ -132,7 +135,7 @@ def _graph_lines(explanation: Explanation | None) -> list[str]:
     return lines
 
 
-def _graphs(hits: Sequence[Hit[Any, Any, Float]]) -> str:
+def _graphs[K, V](hits: _Hits[K, V]) -> str:
     return "\n\n".join(
         "\n".join(
             [
@@ -144,12 +147,12 @@ def _graphs(hits: Sequence[Hit[Any, Any, Float]]) -> str:
     )
 
 
-def _case(value: object) -> object:
-    """The case of the model of a graph, which wraps it as its root."""
-    return value.root if isinstance(value, RootModel) else value
+def _is_graph(value: Any) -> bool:
+    """Graph models wrap their case as the root."""
+    return isinstance(value.root if isinstance(value, RootModel) else value, Graph)
 
 
-def _record(value: object) -> JsonValue:
+def _record(value: Any) -> JsonValue:
     """A case as JSON, a model without the attributes that were never set."""
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json", exclude_unset=True)
@@ -157,10 +160,11 @@ def _record(value: object) -> JsonValue:
     return to_jsonable_python(value)
 
 
-def _records(hits: Sequence[Hit[Any, Any, Float]], query: Mapping[str, Any]) -> str:
+def _records[K, V](hits: _Hits[K, V], query: Mapping[str, Any]) -> str:
     cases = [_record(hit.value) for hit in hits]
+    records = [case for case in cases if isinstance(case, dict)]
 
-    if not all(isinstance(case, dict) for case in cases):
+    if len(records) != len(cases):
         return markdown_table(
             ["#", "key", "score", "case"],
             (
@@ -169,14 +173,10 @@ def _records(hits: Sequence[Hit[Any, Any, Float]], query: Mapping[str, Any]) -> 
             ),
         )
 
-    records = [case for case in cases if isinstance(case, dict)]
-    queried = list(query)
-    columns = list(
-        dict.fromkeys([*queried, *(name for record in records for name in record)])
-    )
+    columns = list(dict.fromkeys(chain(query, (name for row in records for name in row))))
     lines = (
         [["", "query", "", *(_cell(query.get(name)) for name in columns)]]
-        if queried
+        if query
         else []
     )
 
@@ -184,7 +184,7 @@ def _records(hits: Sequence[Hit[Any, Any, Float]], query: Mapping[str, Any]) -> 
         attributes = hit.explanation.attributes if hit.explanation else {}
         cells = [
             f"{_cell(record.get(name))} ({attributes[name].similarity:.2f})"
-            if name in attributes and name in queried
+            if name in attributes and name in query
             else _cell(record.get(name))
             for name in columns
         ]
@@ -210,12 +210,11 @@ def _notes(query: Mapping[str, Any], attributes: Sequence[Attribute]) -> Iterato
         if attribute is None or blank(value):
             continue
 
-        if (
-            isinstance(value, str)
-            and attribute.values is not None
-            and _folded(value) not in {_folded(str(item)) for item in attribute.values}
-        ):
-            yield f"{name} {_cell(value)} is none of its values ({_values(attribute)}), so no case matches it."
+        if isinstance(value, str) and attribute.values is not None:
+            folded = _folded(value)
+
+            if all(_folded(str(item)) != folded for item in attribute.values):
+                yield f"{name} {_cell(value)} is none of its values ({_values(attribute)}), so no case matches it."
 
         match attribute.bounds:
             case (int() | float() as low, int() | float() as high) if (
@@ -231,8 +230,8 @@ def _notes(query: Mapping[str, Any], attributes: Sequence[Attribute]) -> Iterato
                 pass
 
 
-def hits_text(
-    hits: Sequence[Hit[Any, Any, Float]],
+def hits_text[K, V](
+    hits: _Hits[K, V],
     query: Mapping[str, Any] | None = None,
     attributes: Sequence[Attribute] = (),
 ) -> str:
@@ -248,7 +247,7 @@ def hits_text(
 
     if all(float(hit.score) == 0 for hit in hits):
         ranking = "No case shares anything with the query, every one scores 0, so no ranking is shown."
-    elif isinstance(_case(hits[0].value), Graph):
+    elif _is_graph(hits[0].value):
         ranking = _graphs(hits)
     else:
         ranking = _records(hits, query or {})
@@ -258,12 +257,11 @@ def hits_text(
     )
 
 
-def changes_text(changes: Changes[Any, Any], *, planned: bool) -> list[str]:
+def changes_text[K, V](changes: Changes[K, V] | Changes[int, V]) -> list[str]:
     """The number of changes and one line per change with its operation, key, rule, similarity, related keys, and reason."""
     count = len(changes.items)
-    lines = [
-        f"{count} {'planned' if planned else 'applied'} {plural(count, 'change')}."
-    ]
+    status = "applied" if changes.applied else "planned"
+    lines = [f"{count} {status} {plural(count, 'change')}."]
 
     for change in changes.items:
         notes = [

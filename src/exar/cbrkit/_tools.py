@@ -1,11 +1,11 @@
 """A cbrkit system as exar tools."""
 
 import inspect
-from collections.abc import Awaitable, Callable, Generator, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from types import GenericAlias, MappingProxyType
-from typing import Any, Protocol
+from types import GenericAlias
+from typing import Any, Protocol, cast
 
 import cbrkit.errors
 from cbrkit.model import Changes
@@ -15,12 +15,14 @@ from cbrkit.system import (
     Definition,
     Description,
     Operation,
+    OperationResult,
     Outcome,
     System,
     operations,
     plain,
+    tool_signature,
 )
-from pydantic import BaseModel, JsonValue, ValidationError
+from pydantic import BaseModel, ValidationError
 
 from .._lazy import EXTRAS
 from .._shared.docstrings import with_signature
@@ -28,46 +30,32 @@ from .._tooling import as_tool
 from ..agents import policy_decision
 from ..errors import Retry
 from ..memory import authorize_changes
-from ..typing import Effect, ToolResult
+from ..typing import ToolResult
 from ._render import changes_text, description_text, hits_text
 from .convert import from_changes, translated
 
 __all__ = ["CaseBaseTool", "Commit", "Resolved", "case_base_tools", "traced_models"]
 
-_DEFAULTS = MappingProxyType({"explain": True})
-"""The defaults that differ from those of `System`, so the text shows why cases match without a model asking for it."""
-
-_VALUES = MappingProxyType(
-    {
-        "query": dict[str, JsonValue],
-        "solutions": list[dict[str, JsonValue]],
-        "key": str | int,
-        "uses": dict[str, int],
-    }
-)
-"""The types of the cases and keys of a request before the system that runs it is known, which its operations then parse the keys into the key type of the system."""
-
-type CaseBaseTool[V] = Callable[
-    ..., Awaitable[ToolResult[Outcome[Any, V] | Description]]
-]
+type _Result[K, V] = ToolResult[OperationResult[K, V]]
+type CaseBaseTool[V, K = int | str] = Callable[..., Awaitable[_Result[K, V]]]
 """The tool of an operation of a case base, whose data is the outcome, or the description for `describe`.
 
 It is a coroutine function as made by `exar.tools.as_tool`, so it is a `Tool` that `as_tool` accepts again under another name.
 """
 
 
-class Commit[V](Protocol):
+class Commit[V, K = int | str](Protocol):
     """Applies the changes that a retain, maintenance, or cycle run planned, in place of the storage of the system, and reports what became of them.
 
     It sees all planned changes at once, each with its rule and reason, so it may ask a person to approve them as a whole, such as by writing a file changeset.
     It raises `exar.errors.Refused` or `exar.errors.Retry` for changes it does not apply, so nothing is written.
     """
 
-    def __call__(self, changes: Changes[Any, V], /) -> Awaitable[str]: ...
+    def __call__(self, changes: Changes[K, V], /) -> Awaitable[str]: ...
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Resolved[V]:
+class Resolved[V, K = int | str]:
     """A system together with how its planned changes are applied.
 
     Args:
@@ -78,16 +66,12 @@ class Resolved[V]:
             Without it, the operations write the storage of the system.
     """
 
-    system: System[Any, V]
-    commit: Commit[V] | None = None
+    system: System[K, V]
+    commit: Commit[V, K] | None = None
 
 
-@dataclass(slots=True, frozen=True, kw_only=True)
-class _Options:
-    """How the tools write: whether they review the changes before they apply them, and the default of their argument `dry_run`."""
-
-    reviewed: bool
-    dry_run: bool
+type _Source[K, V] = System[K, V] | Resolved[V, K]
+type _Resolver[A, K, V] = Callable[[A], Awaitable[_Source[K, V]]]
 
 
 def traced_models(config: Config, /) -> Models:
@@ -129,47 +113,47 @@ def _retried() -> Generator[None]:
             raise Retry(str(error)) from error
 
 
-def _held(
-    changes: Changes[Any, Any] | None, dry_run: bool, system: System[Any, Any]
+def _held[K, V](
+    changes: Changes[K, V], dry_run: bool, enforced: bool
 ) -> str | None:
     """Why nothing is written if the call asked for a dry run, the limits enforce one, or there are no changes, else None."""
-    items = changes.items if changes is not None else ()
-    enforced = system.limits.dry_run
+    if enforced or not changes.items:
+        return "Nothing was written."
 
-    if not (dry_run or enforced or not items):
-        return None
+    if dry_run:
+        return "Nothing was written. Call again with dry_run=false to make these changes."
 
-    return (
-        "Nothing was written. Call again with dry_run=false to make these changes."
-        if dry_run and items and not enforced
-        else "Nothing was written."
-    )
+    return None
 
 
-async def _committed[V](
-    operation: Operation, commit: Commit[V], request: BaseModel, dry_run: bool
-) -> tuple[Outcome[Any, V] | Description, str | None]:
+async def _committed[K, V](
+    operation: Operation[K, V], commit: Commit[V, K], request: BaseModel, dry_run: bool
+) -> tuple[OperationResult[K, V], str | None]:
     """Plans the operation as a dry run, then hands all its changes to the commit unless there is nothing to write.
 
     Returns:
         The planned outcome and a note on whether the changes were written.
     """
-    planned = await operation.run({**dict(request), "dry_run": True})
+    planned = await operation.run(request.model_copy(update={"dry_run": True}))
 
     if not isinstance(planned, Outcome):
         return planned, None
 
-    held = _held(planned.changes, dry_run, operation.system)
+    # Only writes reach a commit. Revision alone uses positional keys.
+    changes = cast(Changes[K, V] | None, planned.changes)
 
-    if held is not None or planned.changes is None:
+    if changes is None:
+        return planned, "Nothing was written."
+
+    if held := _held(changes, dry_run, operation.system.limits.dry_run):
         return planned, held
 
-    return planned, await commit(planned.changes)
+    return planned, await commit(changes)
 
 
-async def _reviewed(
-    name: str, operation: Operation, request: BaseModel, dry_run: bool
-) -> tuple[Outcome[Any, Any], str | None]:
+async def _reviewed[K, V](
+    name: str, operation: Operation[K, V], request: BaseModel, dry_run: bool
+) -> tuple[Outcome[K, V], str | None]:
     """Plans the operation, then applies exactly the planned changes after the policy and approver of the run decided on every change.
 
     Returns:
@@ -179,9 +163,8 @@ async def _reviewed(
         Retry: If the case base changed while the changes were reviewed, so the model plans them again.
     """
     plan = await operation.plan(request)
-    held = _held(plan.changes, dry_run, operation.system)
 
-    if held is not None:
+    if held := _held(plan.changes, dry_run, operation.system.limits.dry_run):
         return Outcome(changes=plan.changes), held
 
     await authorize_changes(from_changes(plan.changes.items), policy_decision, name)
@@ -194,10 +177,10 @@ async def _reviewed(
         ) from error
 
 
-async def _text(
-    operation: Operation,
-    query: Any,
-    result: Outcome[Any, Any] | Description,
+async def _text[K, V](
+    operation: Operation[K, V],
+    query: BaseModel | V | None,
+    result: OperationResult[K, V],
     note: str | None,
 ) -> str:
     """The result as text for the model, the cases it ranks by the query with why they match, the case base, and the changes it makes."""
@@ -208,17 +191,17 @@ async def _text(
             lines: list[str] = []
 
             if operation.definition.hits:
-                query = plain(query)
-                records = query if isinstance(query, Mapping) else None
+                value = plain(query)
+                records = value if isinstance(value, Mapping) else None
                 attributes = (
                     (await operation.system.describe()).attributes
-                    if operation.definition.ranks and records
+                    if hits and operation.definition.ranks and records
                     else ()
                 )
                 lines.append(hits_text(hits, records, attributes))
 
             if changes is not None:
-                lines.extend(changes_text(changes, planned=not changes.applied))
+                lines.extend(changes_text(changes))
 
             if note is not None:
                 lines.append(note)
@@ -226,14 +209,14 @@ async def _text(
             return "\n".join(lines)
 
 
-async def _apply[V](
+async def _apply[K, V](
     name: str,
-    operation: Operation,
-    commit: Commit[V] | None,
+    operation: Operation[K, V],
+    commit: Commit[V, K] | None,
     request: BaseModel,
     *,
     reviewed: bool,
-) -> ToolResult[Outcome[Any, V] | Description]:
+) -> _Result[K, V]:
     """Runs the operation, its writes applied by the commit, else reviewed or gated as one call, and tells its result in text."""
     fields = dict(request)
     note = None
@@ -250,26 +233,7 @@ async def _apply[V](
     )
 
 
-def _signature(
-    parameters: Iterable[inspect.Parameter], returns: Any, dry_run: bool
-) -> inspect.Signature:
-    """The parameters with the given default of `dry_run` and the defaults of `_DEFAULTS`, and the return annotation."""
-    defaults = {"dry_run": dry_run, **_DEFAULTS}
-
-    return inspect.Signature(
-        [
-            parameter.replace(default=defaults[parameter.name])
-            if parameter.name in defaults
-            else parameter
-            for parameter in parameters
-        ],
-        return_annotation=returns,
-    )
-
-
-def _argument[A, V](
-    resolve: Callable[[A], Awaitable[System[Any, V] | Resolved[V]]],
-) -> inspect.Parameter:
+def _argument[A, K, V](resolve: _Resolver[A, K, V]) -> inspect.Parameter:
     """The one parameter of a resolver, which every tool takes first."""
     parameters = list(inspect.signature(resolve, eval_str=True).parameters.values())
 
@@ -283,32 +247,41 @@ def _argument[A, V](
     )
 
 
-def _tool[V](
-    name: str,
-    description: str,
-    parameters: Iterable[inspect.Parameter],
-    returns: Any,
-    effect: Effect,
-    resolve: Callable[[dict[str, Any]], Awaitable[tuple[Operation, Commit[V] | None]]],
-    options: _Options,
-) -> CaseBaseTool[V]:
-    """The tool of an operation, whose schema is the signature, that runs it on the system that `resolve` finds for the arguments of a call, which it takes its own out of.
+def _tool[A, K, V](
+    source: Operation[K, V] | Definition,
+    system: Resolved[V, K] | _Resolver[A, K, V],
+    first: inspect.Parameter | None,
+    *,
+    prefix: str,
+    reviewed: bool,
+    dry_run: bool,
+) -> CaseBaseTool[V, K]:
+    """Run a bound operation or resolve its system from the first argument."""
+    name = f"{prefix}{source.name}"
+    writes = source.writes if isinstance(source, Definition) else not source.read_only
+    signature = tool_signature(source, first=first, explain=True, dry_run=dry_run)
+    signature = signature.replace(
+        return_annotation=GenericAlias(ToolResult, (signature.return_annotation,))
+    )
 
-    The cases of the arguments are validated as those of that system, so a resolver that finds a system per call can take plain JSON objects.
-    """
-    signature = _signature(parameters, returns, options.dry_run)
-
-    async def tool(
-        *args: Any, **kwargs: Any
-    ) -> ToolResult[Outcome[Any, V] | Description]:
+    async def tool(*args: Any, **kwargs: Any) -> _Result[K, V]:
         bound = signature.bind(*args, **kwargs)
         bound.apply_defaults()
-        arguments = dict(bound.arguments)
-        operation, commit = await resolve(arguments)
+
+        if isinstance(system, Resolved):
+            resolved = system
+        else:
+            assert first is not None
+            found = await system(bound.arguments.pop(first.name))
+            resolved = found if isinstance(found, Resolved) else Resolved(system=found)
 
         with _retried():
+            operation = (
+                source if isinstance(source, Operation) else source.bind(resolved.system)
+            )
+
             try:
-                request = operation.request.model_validate(arguments)
+                request = operation.request.model_validate(bound.arguments)
             except ValidationError as error:
                 details = error.errors(
                     include_url=False, include_input=False, include_context=False
@@ -318,80 +291,25 @@ def _tool[V](
                 ) from error
 
             return await _apply(
-                name, operation, commit, request, reviewed=options.reviewed
+                name, operation, resolved.commit, request, reviewed=reviewed
             )
 
     return as_tool(
         with_signature(tool, signature),
         name=name,
-        effect=effect,
-        description=description,
+        effect="write" if writes else "read",
+        description=source.description,
     )
 
 
-def _fixed[V](
-    operation: Operation, resolved: Resolved[V], name: str, options: _Options
-) -> CaseBaseTool[V]:
-    """The tool of an operation of one system, typed with the models of its cases."""
-
-    async def resolve(arguments: dict[str, Any]) -> tuple[Operation, Commit[V] | None]:
-        return operation, resolved.commit
-
-    return _tool(
-        name,
-        operation.description,
-        operation.signature.parameters.values(),
-        GenericAlias(ToolResult, (operation.returns,)),
-        "read" if operation.read_only else "write",
-        resolve,
-        options,
-    )
-
-
-def _resolving[A, V](
-    resolve: Callable[[A], Awaitable[System[Any, V] | Resolved[V]]],
-    argument: inspect.Parameter,
-    definition: Definition,
-    name: str,
-    options: _Options,
-) -> CaseBaseTool[V]:
-    """The tool of an operation of the system that the resolver finds for its first argument on every call, whose cases are plain JSON objects until then."""
-
-    async def find(arguments: dict[str, Any]) -> tuple[Operation, Commit[V] | None]:
-        found = await resolve(arguments.pop(argument.name))
-        resolved = found if isinstance(found, Resolved) else Resolved(system=found)
-
-        with _retried():
-            return definition.bind(resolved.system), resolved.commit
-
-    data = Outcome[int | str, JsonValue] if definition.outcome else definition.returns
-
-    return _tool(
-        name,
-        definition.description,
-        [argument, *definition.parameters(_VALUES)],
-        GenericAlias(ToolResult, (data,)),
-        "write" if definition.writes else "read",
-        find,
-        options,
-    )
-
-
-def _unreviewable(definition: Definition, reviewed: bool) -> bool:
-    """Whether a reviewing host leaves the operation out, which writes without a plan that it could review first."""
-    return reviewed and definition.writes and not definition.reviewed
-
-
-def case_base_tools[A, V](
-    system: System[Any, V]
-    | Resolved[V]
-    | Callable[[A], Awaitable[System[Any, V] | Resolved[V]]],
+def case_base_tools[A, K, V](
+    system: _Source[K, V] | _Resolver[A, K, V],
     /,
     *,
     prefix: str = "",
     reviewed: bool = False,
     dry_run: bool = False,
-) -> dict[str, CaseBaseTool[V]]:
+) -> dict[str, CaseBaseTool[V, K]]:
     """The operations of a cbrkit system as tools by operation name, one per phase it has and `describe`, typed with the models of its cases.
 
     Every tool returns an `exar.typing.ToolResult` with the typed `cbrkit.system.Outcome` or `cbrkit.system.Description` as data
@@ -439,26 +357,27 @@ def case_base_tools[A, V](
         >>> list(case_base_tools(resolve, reviewed=True))
         ['describe', 'retrieve', 'reuse', 'revise', 'retain', 'maintain']
     """
-    options = _Options(reviewed=reviewed, dry_run=dry_run)
+    if isinstance(system, System):
+        system = Resolved(system=system)
 
-    if isinstance(system, System | Resolved):
-        resolved = system if isinstance(system, Resolved) else Resolved(system=system)
-        skipped = resolved.commit is None
+    if isinstance(system, Resolved):
+        sources = operations(system.system)
+        first = None
+        reviewed = reviewed and system.commit is None
+    else:
+        sources = OPERATIONS
+        first = _argument(system)
 
-        return {
-            operation.name: _fixed(
-                operation, resolved, f"{prefix}{operation.name}", options
-            )
-            for operation in operations(resolved.system)
-            if not (skipped and _unreviewable(operation.definition, reviewed))
-        }
+    tools: dict[str, CaseBaseTool[V, K]] = {}
 
-    argument = _argument(system)
+    for source in sources:
+        definition = source.definition if isinstance(source, Operation) else source
 
-    return {
-        definition.name: _resolving(
-            system, argument, definition, f"{prefix}{definition.name}", options
+        if reviewed and definition.writes and not definition.reviewed:
+            continue
+
+        tools[source.name] = _tool(
+            source, system, first, prefix=prefix, reviewed=reviewed, dry_run=dry_run
         )
-        for definition in OPERATIONS
-        if not _unreviewable(definition, reviewed)
-    }
+
+    return tools

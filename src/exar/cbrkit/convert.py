@@ -1,6 +1,6 @@
 """Translations between the change records and errors of exar and the copies of them in cbrkit."""
 
-from collections.abc import Callable, Generator, Iterable
+from collections.abc import Callable, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import fields
 from typing import Any, overload
@@ -14,12 +14,14 @@ from ..typing import Add, Change, Edit, Remove, Update
 
 __all__ = ["from_changes", "to_changes", "translated"]
 
-_CBRKIT_CHANGES: dict[type[Change[Any]], Callable[..., Any]] = {
+type _Converters[C, R] = Mapping[type[C], Callable[..., R]]
+
+_CBRKIT_CHANGES: _Converters[Change[Any], cbrkit.typing.Edit[Any, Any]] = {
     Add: cbrkit.typing.Add,
     Update: cbrkit.typing.Update,
     Remove: cbrkit.typing.Remove,
 }
-_EXAR_CHANGES: dict[type[cbrkit.typing.Change[Any]], Callable[..., Any]] = {
+_EXAR_CHANGES: _Converters[cbrkit.typing.Change[Any], Edit[Any, Any]] = {
     cbrkit.typing.Add: Add,
     cbrkit.typing.Update: Update,
     cbrkit.typing.Remove: Remove,
@@ -32,12 +34,9 @@ _EXAR_ERRORS: dict[type[Exception], type[Exception]] = {
 }
 
 
-def _copy(
-    change: Change[Any] | cbrkit.typing.Change[Any],
-    kinds: dict[Any, Callable[..., Any]],
-    /,
-    **values: object,
-) -> Any:
+def _copy[C: Change[Any] | cbrkit.typing.Change[Any], R](
+    change: C, kinds: _Converters[C, R], /, **values: Any
+) -> R:
     """The change as the record that `kinds` maps its class to, with the fields of `values` replaced."""
     return kinds[type(change)](
         **{f.name: getattr(change, f.name) for f in fields(change)} | values
@@ -59,28 +58,20 @@ def to_changes[K, V](changes: Iterable[Edit[K, V]], /) -> cbrkit.model.Changes[K
 
 @overload
 def from_changes[K, V](
-    changes: Iterable[
-        cbrkit.typing.Add[K, V] | cbrkit.typing.Update[K, V] | cbrkit.typing.Remove[K]
-    ],
+    changes: Iterable[cbrkit.typing.Edit[K, V]],
     /,
 ) -> list[Edit[K, V]]: ...
 @overload
 def from_changes[K, V, W](
-    changes: Iterable[
-        cbrkit.typing.Add[K, V] | cbrkit.typing.Update[K, V] | cbrkit.typing.Remove[K]
-    ],
+    changes: Iterable[cbrkit.typing.Edit[K, V]],
     value: Callable[[V], W],
     /,
 ) -> list[Edit[K, W]]: ...
-def from_changes(
-    changes: Iterable[
-        cbrkit.typing.Add[Any, Any]
-        | cbrkit.typing.Update[Any, Any]
-        | cbrkit.typing.Remove[Any]
-    ],
-    value: Callable[[Any], Any] | None = None,
+def from_changes[K, V, W](
+    changes: Iterable[cbrkit.typing.Edit[K, V]],
+    value: Callable[[V], W] | None = None,
     /,
-) -> list[Edit[Any, Any]]:
+) -> list[Edit[K, V]] | list[Edit[K, W]]:
     """cbrkit changes as the changes of a memory, with each value converted if a function is given.
 
     Examples:
