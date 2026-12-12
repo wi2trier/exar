@@ -45,6 +45,7 @@ from exar.typing import (
     Trace,
     Verdict,
 )
+from exar.workflows import Chain
 
 DATA = Path(__file__).parent / "data"
 WORDS = WordCoverage(case_sensitive=False)
@@ -147,7 +148,14 @@ async def test_cycle_and_chain_keep_their_registry_keys() -> None:
     }
     spec = Spec.model_validate({"workflows": workflows}, context=context)
     loaded = Spec.model_validate_json(spec.model_dump_json(), context=context)
-    cycle = build(loaded).workflows["cycle"]
+    app = build(loaded)
+    cycle = app.workflows["cycle"]
+    pipeline = app.workflows["pipeline"]
+
+    assert isinstance(pipeline, Chain) and all(agent is upper for agent in pipeline.agents)
+    assert isinstance(cycle, CbrCycle) and cycle.experience is cases
+    assert cycle.reuse is pipeline
+
     trace = await run(cycle, "a", RunConfig(policy=allow_all))
 
     assert trace.output == "A"

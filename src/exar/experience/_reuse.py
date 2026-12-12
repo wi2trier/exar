@@ -12,16 +12,7 @@ from .._shared.aio import gather
 from ..agents import Invocation, Workflow, call, invocation
 from ..errors import Refused
 from ..helpers import get_name
-from ..schema import (
-    Bound,
-    Derived,
-    Family,
-    Open,
-    PythonOnly,
-    Ref,
-    resolve,
-    serializable,
-)
+from ..schema import Derived, Family, Open, PythonOnly, Ref, serializable
 from ..text import render_example, tagged
 from ..typing import (
     Adaptation,
@@ -221,6 +212,9 @@ HINTS = Family("hints", (Examples, Trajectories, Files))
 """The hints of a spec, which `CbrCycle` renders the retrieved runs with."""
 
 
+type _NamedExperience[I, O] = Annotated[Experience[Any, I, O], Ref("experiences")]
+
+
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
 class CbrCycle[I, O](Workflow[I, O]):
@@ -273,7 +267,7 @@ class CbrCycle[I, O](Workflow[I, O]):
     """
 
     effect: ClassVar[Effect] = "write"
-    experience: Annotated[Bound[Experience[Any, I, O]], Ref("experiences")]
+    experience: _NamedExperience[I, O]
     reuse: Named[I, O]
     revise: Named[Trace[I, O], Assessment[I, O]]
     hints: Annotated[Hints[I, O], Open(HINTS)] = field(default_factory=Examples)
@@ -285,7 +279,7 @@ class CbrCycle[I, O](Workflow[I, O]):
     )
 
     def __post_init__(self) -> None:
-        experience = resolve(self.experience)
+        experience = self.experience
 
         if self.maintain_every is not None and not isinstance(experience, Maintainable):
             raise ValueError(
@@ -293,7 +287,7 @@ class CbrCycle[I, O](Workflow[I, O]):
             )
 
     async def _retain(self, assessment: Assessment[I, O | Failed], /) -> None:
-        experience = resolve(self.experience)
+        experience = self.experience
         await experience.retain([assessment])
 
         if (
@@ -309,17 +303,16 @@ class CbrCycle[I, O](Workflow[I, O]):
 
         if self.augment is not None and (
             text := await recall(
-                resolve(self.experience), self.hints, task, limit=self.limit
+                self.experience, self.hints, task, limit=self.limit
             )
         ):
             content = self.augment(task, text)
 
-        reuse = resolve(self.reuse)
         reused: Invocation[I, O] | None = None
 
         try:
-            async with invocation(reuse, content, record=True) as reused:
-                reused.output = await reuse(content)
+            async with invocation(self.reuse, content, record=True) as reused:
+                reused.output = await self.reuse(content)
         except Refused:
             raise
         except Exception:

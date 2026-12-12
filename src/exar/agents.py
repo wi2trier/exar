@@ -40,15 +40,24 @@ Examples:
 """
 
 from abc import ABC
-from collections.abc import AsyncGenerator
+from collections import defaultdict, deque
+from collections.abc import AsyncGenerator, Mapping, Sequence
 from contextlib import ExitStack, asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from opentelemetry.util.genai.types import InputMessage, OutputMessage, Text
-from pydantic import JsonValue
+from pydantic import (
+    FieldSerializationInfo,
+    JsonValue,
+    SerializerFunctionWrapHandler,
+    ValidationInfo,
+    ValidatorFunctionWrapHandler,
+    field_serializer,
+    field_validator,
+)
 from pydantic_core import to_jsonable_python
 
 from ._shared import aio
@@ -56,7 +65,7 @@ from .errors import Refused
 from .helpers import effect_of, get_name
 from .otel import NAME, SCOPE, Capture, capture, handler, tree, usage_attributes
 from .policy import authorize
-from .schema import Bound, Derived, resolve
+from .schema import Derived
 from .text import as_text
 from .typing import (
     Action,
@@ -88,6 +97,10 @@ __all__ = [
 ]
 
 
+type _Alias = tuple[Any, str | None]
+type _Names = str | list[_Alias] | dict[str, _Alias]
+
+
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Workflow[I, O](Agent[I, O], ABC):
     """An agent that invokes other agents with `call`, recorded as an `invoke_workflow` span by its class variable `operation`.
@@ -104,6 +117,76 @@ class Workflow[I, O](Agent[I, O], ABC):
     operation: ClassVar[Operation] = "invoke_workflow"
     effect: ClassVar[Effect] = "read"
     name: Derived[str | None] = None
+    _aliases: Derived[dict[str, tuple[Any, _Names]]] = field(
+        default_factory=dict, repr=False, compare=False
+    )
+
+    @field_validator("*", mode="wrap")
+    @classmethod
+    def _bind(
+        cls, value: Any, handler: ValidatorFunctionWrapHandler, info: ValidationInfo
+    ) -> Any:
+        result = handler(value)
+        aliases = info.data.get("_aliases")
+
+        if not aliases or info.field_name not in aliases:
+            return result
+
+        if isinstance(value, Mapping):
+            aliases[info.field_name] = (
+                result,
+                {
+                    key: (result[key], name)
+                    for key, name in value.items()
+                    if isinstance(name, str)
+                },
+            )
+        elif isinstance(value, Sequence) and not isinstance(value, str):
+            names = [
+                (agent, raw if isinstance(raw, str) else None)
+                for agent, raw in zip(result, value, strict=True)
+            ]
+            aliases[info.field_name] = (result, names)
+
+        return result
+
+    @field_serializer("*", mode="wrap")
+    def _serialize(
+        self,
+        value: Any,
+        handler: SerializerFunctionWrapHandler,
+        info: FieldSerializationInfo,
+    ) -> Any:
+        binding = self._aliases.get(info.field_name)
+
+        if binding is None or binding[0] is not value:
+            return handler(value)
+
+        alias = binding[1]
+
+        if isinstance(alias, dict) and isinstance(value, Mapping):
+            return handler(
+                {
+                    key: pair[1] if (pair := alias.get(key)) and pair[0] is agent else agent
+                    for key, agent in value.items()
+                }
+            )
+
+        if isinstance(alias, list) and isinstance(value, Sequence):
+            # One agent can occur under several registry names.
+            names: dict[int, deque[str]] = defaultdict(deque)
+
+            for agent, name in alias:
+                names[id(agent)].append(name if name is not None else get_name(agent))
+
+            items = [
+                keys.popleft() if (keys := names.get(id(agent))) else agent
+                for agent in value
+            ]
+
+            return handler(tuple(items) if isinstance(value, tuple) else items)
+
+        return handler(alias)
 
 
 def _no_policy(action: Action, /) -> Decision:
@@ -425,7 +508,7 @@ async def invocation[I, O](
 
 
 async def call[I, O](
-    agent: Bound[Agent[I, O]], task: I, /, *, name: str | None = None
+    agent: Agent[I, O], task: I, /, *, name: str | None = None
 ) -> O:
     """Invokes an agent below the current one and returns its output, see `invocation`, recording no spans in memory.
 
@@ -441,10 +524,8 @@ async def call[I, O](
         >>> trace.output, agents(trace.root)
         (3, ('twice', 'increment'))
     """
-    target = resolve(agent)
-
-    async with invocation(target, task, name=name) as opened:
-        opened.output = await target(task)
+    async with invocation(agent, task, name=name) as opened:
+        opened.output = await agent(task)
 
     return opened.output
 

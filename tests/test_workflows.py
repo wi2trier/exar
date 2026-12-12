@@ -1,5 +1,7 @@
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
 
 import pytest
 from pydantic import TypeAdapter, ValidationError
@@ -16,6 +18,7 @@ from exar.workflows import (
     Chain,
     EvaluateOptimize,
     Grounded,
+    Named,
     Parallel,
     Rag,
     Route,
@@ -185,12 +188,50 @@ def test_bpmn_check_reads_only_the_selected_process(tmp_path: Path) -> None:
         Bpmn(file=file, process="b", agents={"half": HALF}).check(["later"])
 
 
+async def test_named_agents_keep_their_registry_keys_when_renamed() -> None:
+    async def original(task: int) -> int:
+        return task
+
+    context = {"agents": {"original": original, "alias": original}}
+    named = TypeAdapter(Named[int, int])
+    alias = named.validate_python("alias", context=context)
+    adapter = TypeAdapter(Chain[int, int])
+    chain = adapter.validate_python({"agents": ["original"]}, context=context)
+    original.__name__ = "renamed"
+
+    assert await alias(1) == 1
+    assert named.dump_python(alias) == "alias"
+    assert chain.agents[0] is original
+    assert adapter.dump_python(chain)["agents"] == ["original"]
+
+
 def test_chain_resolves_agent_names_from_the_validation_context() -> None:
-    chain = TypeAdapter(Chain[int, int]).validate_python(
-        {"agents": ["half", "half"]}, context={"agents": {"half": HALF}}
+    adapter = TypeAdapter(Chain[int, int])
+    source = {"agents": [HALF, "again"]}
+    chain = adapter.validate_python(
+        source, context={"agents": {"half": HALF, "again": HALF}}
     )
 
+    assert adapter.dump_python(chain)["agents"] == ["half", "again"]
+    assert adapter.dump_python(replace(chain, agents=[HALF]))["agents"] == ["half"]
+
     assert run_sync(chain, 8, RunConfig(policy=allow_all)).output == 2
+    assert isinstance(chain.agents, list)
+    chain.agents.append(TRIPLE)
+    assert adapter.dump_python(chain)["agents"] == ["half", "again", "triple"]
 
     with pytest.raises(ValidationError, match="half"):
         TypeAdapter(Chain[int, int]).validate_python({"agents": ["half"]})
+
+
+def test_route_serializes_current_agents_with_their_registry_names() -> None:
+    adapter = TypeAdapter(Route[int, int])
+    route = adapter.validate_python(
+        {"classifier": classify, "routes": MappingProxyType({"even": "again"})},
+        context={"agents": {"again": HALF}},
+    )
+
+    assert adapter.dump_python(route)["routes"] == {"even": "again"}
+    assert isinstance(route.routes, dict)
+    route.routes["even"] = TRIPLE
+    assert adapter.dump_python(route)["routes"] == {"even": "triple"}

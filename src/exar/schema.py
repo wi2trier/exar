@@ -24,10 +24,9 @@ from ._shared.family import Family, kind_of
 from ._shared.host import get_name
 from ._shared.models import Derived, Model, PythonOnly, derive, serializable
 from .errors import UnknownName
-from .typing import Agent, Experience
+from .typing import Agent
 
 __all__ = [
-    "Bound",
     "Derived",
     "Family",
     "Model",
@@ -37,7 +36,6 @@ __all__ = [
     "derive",
     "describe",
     "kind_of",
-    "resolve",
     "serializable",
 ]
 
@@ -88,19 +86,28 @@ class Open:
 
 @dataclass(slots=True, frozen=True)
 class _Binding[T]:
-    """One occurrence of a registry key and its host value."""
+    """Keep the registry key when there is no workflow to store it on."""
 
-    name: str
-    value: T
+    key: str
+    target: T
+
+    @property
+    def name(self) -> str:
+        return get_name(self.target)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.target, name)
 
 
-type Bound[T] = _Binding[T] | T
-"""A host value supplied directly or bound by a `Ref`."""
+class _BoundAgent[I, O](_Binding[Agent[I, O]]):
+    __slots__ = ()
+
+    async def __call__(self, task: I, /) -> O:
+        return await self.target(task)
 
 
-def resolve[T: Agent[Any, Any] | Experience[Any, Any, Any]](value: Bound[T], /) -> T:
-    """Returns the original host value for execution, including its policy and tracing metadata."""
-    return value.value if isinstance(value, _Binding) else value
+def _reference_name(value: Any) -> str:
+    return value.key if isinstance(value, _Binding) else get_name(value)
 
 
 @dataclass(slots=True, frozen=True)
@@ -108,9 +115,9 @@ class Ref:
     """Annotates a field that holds a value of the host, which serialized forms name and validation resolves.
 
     A name is looked up in the mapping that the validation context holds under the scope,
-    such as `{"agents": {...}}` for `Annotated[Bound[Agent[I, O]], Ref("agents")]`,
+    such as `{"agents": {...}}` for `Annotated[Agent[I, O], Ref("agents")]`,
     other data such as a mapping is refused, and any other value of Python code is taken as it is.
-    A binding serializes as its original key even if several keys name the same value.
+    Each reference serializes by its original registry key, even if several keys name the same value.
     Direct Python values serialize by `exar.helpers.get_name`.
 
     Args:
@@ -124,11 +131,13 @@ class Ref:
     ) -> CoreSchema:
         return core_schema.with_info_plain_validator_function(
             self._resolve,
-            serialization=core_schema.plain_serializer_function_ser_schema(get_name),
+            serialization=core_schema.plain_serializer_function_ser_schema(
+                _reference_name, return_schema=core_schema.str_schema()
+            ),
             json_schema_input_schema=core_schema.str_schema(),
         )
 
-    def _resolve(self, value: object, info: ValidationInfo) -> object:
+    def _resolve(self, value: Any, info: ValidationInfo) -> Any:
         """Bind a name to its host value and leave direct Python values alone."""
         if not isinstance(value, _DATA):
             return value
@@ -141,7 +150,20 @@ class Ref:
                 f"An {what} is named by a string, not {type(value).__name__}"
             )
 
-        if (found := (info.context or {}).get(self.scope, {}).get(value)) is None:
+        context = info.context or {}
+
+        if (found := context.get(self.scope, {}).get(value)) is None:
             raise UnknownName(f"No {what} named {value!r}", [value])
 
-        return _Binding(value, found)
+        # Mark the whole field so a list can name the same agent several ways.
+        aliases = info.data.get("_aliases") if info.data else None
+
+        if aliases is None or not info.field_name:
+            if self.scope == "agents":
+                return _BoundAgent(value, found)
+
+            return _Binding(value, found)
+
+        aliases[info.field_name] = (found, value)
+
+        return found
