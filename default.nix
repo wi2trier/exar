@@ -132,7 +132,8 @@ let
 
               python docs/llms.py > llms.txt
 
-              pdoc \
+              # pdoc reads the module namespaces, which hold lazy exports only once imported
+              EXAR_EAGER_IMPORTS=1 pdoc \
                 -d google \
                 -t ${pdocRepo}/examples/dark-mode \
                 --math \
