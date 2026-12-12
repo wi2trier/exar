@@ -8,7 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from exar.ingest import ProcessPool, WorkerCrashed
+from exar.ingest import ProcessPool, WorkerCrashed, executors
+from exar.ingest.executors import WORKER_TMP_PREFIX
 from exar.ingest.parsers import _run
 
 
@@ -70,6 +71,33 @@ def test_worker_temporary_files_go_with_the_worker() -> None:
             pool.submit(subprocess.run, ["sh", "-c", script]).result()
 
         assert not tmpdir.exists()
+
+
+def test_stale_worker_directories_are_swept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stale, held, fresh = (tmp_path / f"{WORKER_TMP_PREFIX}1-{name}" for name in "abc")
+
+    for path in (stale, held, fresh):
+        path.mkdir()
+
+    old = time.time() - 2 * executors._SWEEP_GRACE
+
+    for path in (stale, held):
+        os.utime(path, (old, old))
+
+    lock = executors._lock(str(held))
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    executors._sweep.cache_clear()
+
+    with ProcessPool(max_workers=1) as pool:
+        pool.submit(int).result()
+
+    os.close(lock)
+
+    assert not stale.exists()
+    assert held.exists()
+    assert fresh.exists()
 
 
 def test_max_tasks_recycles_workers() -> None:

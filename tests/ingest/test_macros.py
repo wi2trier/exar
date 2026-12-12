@@ -8,7 +8,7 @@ from typing import Self
 
 import pytest
 
-from exar.ingest import extract_macros
+from exar.ingest import extract_macros, macros
 
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 
@@ -21,7 +21,7 @@ def _module(source: str) -> bytes:
     return b"\0" * 16 + b"\x01" + struct.pack("<H", 0xB000 | (len(data) - 1)) + data
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True)
 class _Project:
     """The streams of a VBA project as `olefile` lists and opens them."""
 
@@ -35,6 +35,9 @@ class _Project:
 
     def listdir(self) -> list[list[str]]:
         return [["VBA", name] for name in self.modules]
+
+    def get_size(self, path: Sequence[str]) -> int:
+        return len(self.modules[path[-1]])
 
     def openstream(self, path: Sequence[str]) -> io.BytesIO:
         return io.BytesIO(self.modules[path[-1]])
@@ -108,3 +111,26 @@ def test_extract_macros(
     ):
         assert (macro.name, macro.language) == (module, language)
         assert snippet in macro.code
+
+
+def test_decompress_spends_the_budget_on_what_it_unpacks_to() -> None:
+    chunk = b"a" * 200
+    container = b"\x01" + (0x3000 | len(chunk) - 1).to_bytes(2, "little") + chunk
+
+    assert macros._decompress(container, macros._Budget(left=200)) == chunk
+
+    with pytest.raises(ValueError, match="unpack to more than"):
+        macros._decompress(container, macros._Budget(left=100))
+
+
+def test_extract_macros_refuses_a_bomb(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(macros, "_MAX_BYTES", 100)
+    source = tmp_path / "bomb.docm"
+
+    with zipfile.ZipFile(source, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("word/vbaProject.bin", b"\0" * 1000)
+
+    with pytest.raises(ValueError, match="more than 100 bytes"):
+        extract_macros(source)

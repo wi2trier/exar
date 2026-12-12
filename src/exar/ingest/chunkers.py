@@ -2,7 +2,7 @@
 
 A chunker is a callable from text to `Chunk`s that know their character span and line range,
 so a retrieved passage can be traced back to its place in the document.
-Chunkers are synchronous and picklable, so the caller decides where they run.
+Chunkers are synchronous and picklable (`exar.typing.SyncChunker`), so the caller decides where they run with `exar.ingest.Offloaded`.
 The chonkie backends import chonkie on the first call and cache one instance per configuration and process.
 """
 
@@ -12,15 +12,14 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from itertools import accumulate, repeat
 from operator import add
-from typing import Annotated, Protocol
+from typing import Annotated, override
 
 from pydantic import Field
 
-from .._lazy import extra_hint
-from .model import Chunk
+from .._lazy import EXTRAS
+from ..typing import Chunk, SyncChunker
 
 __all__ = [
-    "Chunker",
     "MarkdownChunker",
     "RecursiveChunker",
     "SemanticChunker",
@@ -31,17 +30,6 @@ __all__ = [
     "annotate",
     "overlap",
 ]
-
-
-class Chunker(Protocol):
-    """Splits a document into chunks, in order of their position."""
-
-    def __call__(self, text: str, /) -> Sequence[Chunk]: ...
-
-    def prepare(self) -> None:
-        """Loads every model the first call would download, none unless a chunker overrides it."""
-        # A body beyond the docstring, since a protocol method without one is abstract.
-        return
 
 
 def annotate(text: str, chunks: Iterable[Chunk]) -> list[Chunk]:
@@ -75,7 +63,7 @@ def overlap(
     Chunkers without overlap of their own, such as one of a language model, gain it this way.
     It is applied by chonkie's `OverlapRefinery`, so it needs the `chonkie` extra.
     """
-    with extra_hint("overlap", "chonkie"):
+    with EXTRAS.hint("overlap", "chonkie"):
         from ._chonkie import overlap
 
     return overlap(text, chunks, size=size, tokenizer=tokenizer)
@@ -87,8 +75,8 @@ type _Rows = Annotated[int, Field(ge=1, le=32768)]
 type _Overlap = Annotated[int, Field(ge=0)]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class _Overlapping(Chunker, ABC):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class _Overlapping(SyncChunker, ABC):
     """Splits a document with a chonkie chunker and appends the overlap to every chunk.
 
     The overlap means the same for every chunker: the first `overlap` tokens of the next chunk by `tokenizer`,
@@ -102,6 +90,7 @@ class _Overlapping(Chunker, ABC):
     def _split(self, text: str, /) -> list[Chunk]:
         """The chunks of chonkie without overlap."""
 
+    @override
     def __call__(self, text: str, /) -> list[Chunk]:
         chunks = self._split(text)
 
@@ -111,21 +100,21 @@ class _Overlapping(Chunker, ABC):
 
     def prepare(self) -> None:
         """Loads the tokenizer, which downloads one named after a model of a hub."""
-        with extra_hint(type(self).__name__, "chonkie"):
+        with EXTRAS.hint(type(self).__name__, "chonkie"):
             from ._chonkie import load_tokenizer
 
         _ = load_tokenizer(self.tokenizer)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class _Sized(_Overlapping, ABC):
     """A chonkie chunker of chunks of at most `size` tokens."""
 
     size: _Size = 2048
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Whole(Chunker):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Whole(SyncChunker):
     """Keeps a document as one chunk, such as a generated image description.
 
     Its token count is the number of words.
@@ -135,6 +124,7 @@ class Whole(Chunker):
         [Chunk(text='one two\\nthree', start=0, end=13, tokens=3, start_line=1, end_line=2, hierarchy=(), prefix='', suffix='')]
     """
 
+    @override
     def __call__(self, text: str, /) -> list[Chunk]:
         if not text:
             return []
@@ -144,7 +134,7 @@ class Whole(Chunker):
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TokenChunker(_Sized):
     """Splits a document into chunks of a fixed number of tokens, such as tables in CSV.
 
@@ -154,8 +144,9 @@ class TokenChunker(_Sized):
         tokenizer: The chonkie tokenizer, such as `"character"`, `"gpt2"`, or `"cl100k_base"`.
     """
 
+    @override
     def _split(self, text: str, /) -> list[Chunk]:
-        with extra_hint("TokenChunker", "chonkie"):
+        with EXTRAS.hint("TokenChunker", "chonkie"):
             import chonkie
 
             from ._chonkie import chunk
@@ -165,7 +156,7 @@ class TokenChunker(_Sized):
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class RecursiveChunker(_Sized):
     """Splits a document by paragraphs, then sentences, then words, until chunks fit, such as Markdown.
 
@@ -178,8 +169,9 @@ class RecursiveChunker(_Sized):
 
     min_characters: int = 24
 
+    @override
     def _split(self, text: str, /) -> list[Chunk]:
-        with extra_hint("RecursiveChunker", "chonkie"):
+        with EXTRAS.hint("RecursiveChunker", "chonkie"):
             import chonkie
 
             from ._chonkie import chunk
@@ -193,7 +185,7 @@ class RecursiveChunker(_Sized):
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SentenceChunker(_Sized):
     """Splits a document into chunks of whole sentences, such as prose.
 
@@ -208,8 +200,9 @@ class SentenceChunker(_Sized):
     min_sentences: int = 1
     min_characters: int = 12
 
+    @override
     def _split(self, text: str, /) -> list[Chunk]:
-        with extra_hint("SentenceChunker", "chonkie"):
+        with EXTRAS.hint("SentenceChunker", "chonkie"):
             import chonkie
 
             from ._chonkie import chunk
@@ -224,7 +217,7 @@ class SentenceChunker(_Sized):
         )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SemanticChunker(_Sized):
     """Splits a document where the similarity of consecutive sentences drops, keeping topics together.
 
@@ -245,8 +238,9 @@ class SemanticChunker(_Sized):
     min_sentences: int = 1
     min_characters: int = 24
 
+    @override
     def _split(self, text: str, /) -> list[Chunk]:
-        with extra_hint("SemanticChunker", "semantic"):
+        with EXTRAS.hint("SemanticChunker", "semantic"):
             import chonkie
 
             from ._chonkie import chunk
@@ -262,16 +256,17 @@ class SemanticChunker(_Sized):
             min_characters_per_sentence=self.min_characters,
         )
 
+    @override
     def prepare(self) -> None:
         """Loads the tokenizer of the overlap and the embedding model."""
-        with extra_hint("SemanticChunker", "semantic"):
+        with EXTRAS.hint("SemanticChunker", "semantic"):
             from ._chonkie import load_embeddings, load_tokenizer
 
         _ = load_tokenizer(self.tokenizer)
         _ = load_embeddings(self.model)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TableChunker(_Sized):
     """Splits a Markdown or HTML table into chunks of rows, such as a converted spreadsheet.
 
@@ -287,8 +282,9 @@ class TableChunker(_Sized):
     size: _Rows = 3
     tokenizer: str = "row"
 
+    @override
     def _split(self, text: str, /) -> list[Chunk]:
-        with extra_hint("TableChunker", "chonkie"):
+        with EXTRAS.hint("TableChunker", "chonkie"):
             import chonkie
 
             from ._chonkie import chunk
@@ -297,11 +293,12 @@ class TableChunker(_Sized):
             text, chonkie.TableChunker, tokenizer=self.tokenizer, chunk_size=self.size
         )
 
+    @override
     def __call__(self, text: str, /) -> list[Chunk]:
         return super().__call__(text) or Whole()(text)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class MarkdownChunker(_Sized):
     """Splits Markdown into chunks of whole sections, or of their blocks where a section is too long.
 
@@ -332,8 +329,9 @@ class MarkdownChunker(_Sized):
     min_characters: int = 24
     context: bool = False
 
+    @override
     def _split(self, text: str, /) -> list[Chunk]:
-        with extra_hint("MarkdownChunker", "chonkie"):
+        with EXTRAS.hint("MarkdownChunker", "chonkie"):
             from ._chonkie import markdown
 
         return markdown(

@@ -1,13 +1,12 @@
 """`WebSearch`, which searches the web through a metasearch service."""
 
-from dataclasses import dataclass, field
-from typing import ClassVar, Literal
+from dataclasses import dataclass
+from typing import ClassVar
 
-from pydantic_ai import ToolReturn
-
-from ..._lazy import extra_hint
+from ..._lazy import EXTRAS
 from ...schema import serializable
-from .. import BatchData
+from ...typing import Effect, ToolResult
+from ..batch import BatchData
 from ._fields import WebSearchFields
 from .models import WebMaxResultsArg, WebSearchesArg, WebSearchResults
 
@@ -27,20 +26,21 @@ class WebSearch(WebSearchFields):
     Args:
         client: The client that reaches the service, bound by the host.
         session: The session that learns the URLs of the results, bound by the host.
-        backend: The service and how to talk to it, a `SearchBackendKind` of the spec or any `SearchBackend` of Python code.
+        backend: The service and how to talk to it, one of `SEARCH_BACKENDS` in the spec or any `SearchBackend` of Python code.
         timeout_seconds: Bound of each search as a whole.
         max_response_bytes: Bytes of the answer of the service to a search that are read, a larger answer is refused.
     """
 
-    extra: ClassVar[str | None] = "web"
-    kind: Literal["web_search"] = field(default="web_search", repr=False)
+    effect: ClassVar[Effect] = "read"
     name: str = "web_search"
 
-    async def __call__(
+    extra: ClassVar[str | None] = "web"
+
+    async def run(
         self,
         searches: WebSearchesArg,
         max_results: WebMaxResultsArg = 5,
-    ) -> ToolReturn[BatchData[WebSearchResults]]:
+    ) -> ToolResult[BatchData[WebSearchResults]]:
         """Search the web for up-to-date information.
 
         Every search runs through several search engines at once, so it
@@ -54,7 +54,7 @@ class WebSearch(WebSearchFields):
         of the call left out of the later ones. ``body`` is only a short
         snippet of the page.
         """
-        with extra_hint("WebSearch", "web"):
+        with EXTRAS.hint("WebSearch", "web"):
             from ._search import run_searches
 
         return await run_searches(self, searches, max_results)

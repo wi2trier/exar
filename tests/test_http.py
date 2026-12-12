@@ -1,14 +1,19 @@
 import json
+import socket
 from collections.abc import AsyncIterator
+from pathlib import Path
 
+import anyio
+import httpcore2
 import httpx2
 import pytest
 from pydantic_ai import Agent
 from pydantic_ai.models.test import TestModel
 
+from exar.errors import Retry
 from exar.pydantic_ai import EFFECT, toolset
-from exar.tools import Retry
 from exar.tools.http import OpenApi, OpenApiDocument
+from exar.tools.transport import public_client
 from exar.tools.web import HostClient
 
 DOCUMENT = {
@@ -93,7 +98,7 @@ def api(
     )
 
     return OpenApi(
-        client=HostClient("api", lambda: client),
+        client=HostClient("api", func=lambda: client),
         base_url="https://api.example/v1/",
         document=OpenApiDocument.model_validate(DOCUMENT),
         operations=operations,
@@ -115,20 +120,20 @@ async def test_operations_become_tools() -> None:
         "body": {"type": "object", "properties": {"name": {"type": "string"}}}
     }
 
-    assert await tools["getPet"].call(id=7, verbose=True) == {"ok": True}
+    assert await tools["getPet"](id=7, verbose=True) == {"ok": True}
     assert str(seen[0].url) == "https://api.example/v1/pets/7?verbose=true"
 
-    assert await tools["addPet"].call(body={"name": "a"}) == {"ok": True}
+    assert await tools["addPet"](body={"name": "a"}) == {"ok": True}
     assert json.loads(seen[1].content) == {"name": "a"}
 
     with pytest.raises(Retry, match="missing required arguments id"):
-        await tools["getPet"].call()
+        await tools["getPet"]()
 
     with pytest.raises(Retry, match="unknown arguments x"):
-        await tools["getPet"].call(id=1, x=2)
+        await tools["getPet"](id=1, x=2)
 
     with pytest.raises(Retry, match="HTTP 404: gone"):
-        await tools["deletePet"].call(id=1)
+        await tools["deletePet"](id=1)
 
 
 async def test_sends_headers_and_keeps_path_segments() -> None:
@@ -141,27 +146,27 @@ async def test_sends_headers_and_keeps_path_segments() -> None:
         "verbose": {"type": "boolean", "description": ""},
         "X-Version": {"type": "string", "description": ""},
     }
-    assert await tool.call(id="a/b", **{"X-Version": "2"}) == {"ok": True}
+    assert await tool(id="a/b", **{"X-Version": "2"}) == {"ok": True}
     assert seen[0].url.raw_path == b"/v1/pets/a%2Fb"
     assert seen[0].headers["X-Version"] == "2"
 
     for climb in ("..", "."):
         with pytest.raises(Retry, match="path segment"):
-            await tool.call(id=climb)
+            await tool(id=climb)
 
 
 async def test_host_headers_win_over_arguments() -> None:
     openapi, seen = api("getPet", headers={"x-version": "host"})
     [tool] = openapi.tools()
 
-    assert await tool.call(id=1, **{"X-Version": "model"}) == {"ok": True}
+    assert await tool(id=1, **{"X-Version": "model"}) == {"ok": True}
     assert seen[0].headers.get_list("X-Version") == ["host"]
 
 
 async def test_cuts_response_and_refuses_unknown_operation() -> None:
     openapi, _ = api("getPet", max_response_bytes=5)
 
-    assert await openapi.tools()[0].call(id=1) == '{"ok"\n\n(response cut at 5 bytes)'
+    assert await openapi.tools()[0](id=1) == '{"ok"\n\n(response cut at 5 bytes)'
 
     with pytest.raises(ValueError, match="nope"):
         api("nope")[0].tools()
@@ -178,3 +183,71 @@ async def test_toolset_carries_effects() -> None:
         if tool.metadata
     } == {"getPet": "read", "addPet": "write"}
     assert "ok" in result.output
+
+
+async def test_public_client_refuses_private_addresses() -> None:
+    async with public_client() as client:
+        with pytest.raises(httpx2.NetworkError, match="no public address"):
+            await client.get("http://127.0.0.1:9/")
+
+
+async def test_public_client_tries_every_public_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tried: list[str] = []
+
+    async def getaddrinfo(
+        host: str, port: int, **_: object
+    ) -> list[
+        tuple[socket.AddressFamily, socket.SocketKind, int, str, tuple[str, int]]
+    ]:
+        return [
+            (socket.AF_INET, socket.SOCK_STREAM, 0, "", (address, port))
+            for address in ("10.0.0.1", "93.184.215.14", "93.184.215.15")
+        ]
+
+    async def connect_tcp(
+        self: httpcore2.AnyIOBackend, host: str, *args: object
+    ) -> httpcore2.AsyncNetworkStream:
+        tried.append(host)
+
+        if host.endswith(".14"):
+            raise httpcore2.ConnectError("refused")
+
+        raise httpcore2.ConnectTimeout("slow")
+
+    monkeypatch.setattr(anyio, "getaddrinfo", getaddrinfo)
+    monkeypatch.setattr(httpcore2.AnyIOBackend, "connect_tcp", connect_tcp)
+
+    async with public_client() as client:
+        with pytest.raises(httpx2.TimeoutException):
+            await client.get("http://example.org/")
+
+    assert tried == ["93.184.215.14", "93.184.215.15"]
+
+
+def test_public_client_trusts_the_certificate_bundle_of_the_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("SSL_CERT_FILE", str(tmp_path / "missing.pem"))
+
+    with pytest.raises(FileNotFoundError):
+        public_client()
+
+
+def test_head_returns_only_headers_that_describe_the_resource() -> None:
+    from exar.tools._http import _decode
+    from exar.tools.transport import Response
+
+    openapi, _ = api("getPet")
+    headers = {"content-type": "text/plain", "set-cookie": "s=1", "server": "x"}
+    response = Response(
+        url="https://api.example/",
+        status=200,
+        headers=headers,
+        encoding=None,
+        body=b"",
+        truncated=False,
+    )
+
+    assert _decode(openapi, "HEAD", response) == {"content-type": "text/plain"}

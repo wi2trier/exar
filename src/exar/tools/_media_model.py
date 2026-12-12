@@ -8,15 +8,16 @@ from typing import Annotated, Literal
 
 from pydantic import ConfigDict, Field
 
+from .._tooling import ToolConfig
 from ..ingest.model import MAX_DIMENSION, MAX_FRAMES, MAX_PAGES, vision_media_type
 from ..memory.mounts import Mounts
 from ..schema import PythonOnly
-from . import BaseTool
 from .batch import batch_field
 from .common import Hint, no_hint
 
 __all__ = [
     "MAX_BYTES",
+    "MAX_VIDEO_BYTES",
     "BinaryRead",
     "BinaryReadResult",
     "BinaryReadsArg",
@@ -26,14 +27,18 @@ __all__ = [
 MAX_BYTES = 20 * 1024 * 1024
 """Default cap on the bytes of an image or document read off disk."""
 
+MAX_VIDEO_BYTES = 128 * 1024 * 1024
+"""Default cap on the bytes of a video, which is read whole into memory to be sampled and exceeds the upload cap of hivegent (50 MiB)."""
+
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class ViewFields(BaseTool, ABC):
+class ViewFields(ToolConfig, ABC):
     """The configuration of `exar.tools.media.View`, which its calls read."""
 
     mounts: Mounts
     pdf: Literal["images", "native"] = "images"
     max_bytes: int = MAX_BYTES
+    max_video_bytes: int = MAX_VIDEO_BYTES
     max_pages: int = MAX_PAGES
     max_frames: int = MAX_FRAMES
     max_dimension: int = MAX_DIMENSION
@@ -59,7 +64,7 @@ PagesArg = Annotated[
 ]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BinaryRead:
     """One image, document, or video to attach, with the pages of a PDF or TIFF to take."""
 
@@ -73,7 +78,7 @@ class BinaryRead:
         """The path, plus the page selection when one was made.
 
         Examples:
-            >>> BinaryRead("~/a.pdf", pages="2-3").key
+            >>> BinaryRead(file_path="~/a.pdf", pages="2-3").key
             '~/a.pdf (pages=2-3)'
         """
         pages = f" (pages={self.pages})" if self.pages else ""
@@ -90,7 +95,7 @@ BinaryReadsArg = Annotated[
 ]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BinaryReadResult:
     """Summary of a binary document read."""
 

@@ -4,8 +4,8 @@ from abc import ABC
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from ..._tooling import ToolConfig
 from ...schema import PythonOnly
-from .. import BaseTool
 from .._host import HostClient
 from ..extract import HtmlExtractor
 from .backends import AnySearchBackend
@@ -19,7 +19,7 @@ def _bytes(size: int) -> str:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class WebFetchFields(BaseTool, ABC):
+class WebFetchFields(ToolConfig, ABC):
     """The configuration of `exar.tools.web.WebFetch`, which its calls read."""
 
     client: HostClient
@@ -35,7 +35,7 @@ class WebFetchFields(BaseTool, ABC):
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class WebSearchFields(BaseTool, ABC):
+class WebSearchFields(ToolConfig, ABC):
     """The configuration of `exar.tools.web.WebSearch`, which its calls read."""
 
     client: HostClient

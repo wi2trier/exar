@@ -71,20 +71,18 @@ def test_sample_video(tmp_path: Path) -> None:
         writer.write(numpy.full((32, 64, 3), i * 8, dtype=numpy.uint8))
 
     writer.release()
-    sample = sample_video(source, max_frames=2, max_dimension=16)
+    sample = sample_video(source.read_bytes(), max_frames=2, max_dimension=16)
 
     assert sample.duration == pytest.approx(3.0)
     assert [frame.timestamp for frame in sample.frames] == pytest.approx([0.75, 2.25])
     assert PIL.Image.open(io.BytesIO(sample.frames[0].data)).size == (16, 8)
 
 
-def test_sample_video_refuses_undecodable_files(tmp_path: Path) -> None:
+def test_sample_video_refuses_undecodable_files() -> None:
     pytest.importorskip("cv2")
-    source = tmp_path / "clip.mp4"
-    source.write_bytes(b"no video")
 
     with pytest.raises(ValueError, match="no duration"):
-        sample_video(source)
+        sample_video(b"no video")
 
 
 def test_tiff_pages() -> None:

@@ -1,14 +1,15 @@
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 import sqlalchemy as sa
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy.exc import ArgumentError, OperationalError
 
-from exar.helpers import get_name
-from exar.tools import Retry, SchemaTool, effect_of
-from exar.tools._sql import build_select
-from exar.tools.batch import unpack
+from exar.errors import Retry
+from exar.helpers import effect_of, get_name
+from exar.tools import _sql, as_result
+from exar.tools._sql import _connection, build_select
 from exar.tools.sql import (
     Aggregate,
     Filter,
@@ -19,6 +20,7 @@ from exar.tools.sql import (
     Sql,
     Statement,
 )
+from exar.typing import ToolSpec
 
 
 @pytest.fixture
@@ -40,7 +42,7 @@ def engine(tmp_path: Path) -> Iterator[sa.Engine]:
 
 def sql(engine: sa.Engine, **statements: Statement) -> Sql:
     return Sql(
-        engine=HostEngine("db", lambda: engine),
+        engine=HostEngine("db", func=lambda: engine),
         prefix="sql_",
         max_rows=2,
         tables=("pets",),
@@ -52,11 +54,11 @@ async def test_explore_and_select(engine: sa.Engine) -> None:
     tools = {
         get_name(tool): tool
         for tool in sql(engine).tools()
-        if not isinstance(tool, SchemaTool)
+        if not isinstance(tool, ToolSpec)
     }
 
     assert set(tools) == {"sql_tables", "sql_describe", "sql_select"}
-    assert set(map(effect_of, tools.values())) == {"read"}
+    assert {effect_of(tool) for tool in tools.values()} == {"read"}
     assert await tools["sql_tables"]() == "pets"
     described = str(await tools["sql_describe"]("pets"))
 
@@ -69,7 +71,7 @@ async def test_explore_and_select(engine: sa.Engine) -> None:
     with pytest.raises(Retry, match="unknown table"):
         await tools["sql_select"]("secrets")
 
-    names = unpack(
+    names = as_result(
         await tools["sql_select"](
             "pets", columns=["name"], order_by=[Order(column="id")]
         )
@@ -83,7 +85,7 @@ async def test_explore_and_select(engine: sa.Engine) -> None:
         columns=("name",), rows=(("a|b",), ("c",)), truncated=True
     )
     assert (
-        unpack(
+        as_result(
             await tools["sql_select"](
                 "pets",
                 group_by=["kind"],
@@ -149,7 +151,7 @@ async def test_statements_bind_their_parameters_and_declare_their_effect(
                 params={"name": "string"},
             ),
         ).tools()
-        if isinstance(tool, SchemaTool)
+        if isinstance(tool, ToolSpec)
     }
 
     assert {name: tool.effect for name, tool in tools.items()} == {
@@ -157,21 +159,21 @@ async def test_statements_bind_their_parameters_and_declare_their_effect(
         "sql_named": "read",
     }
     assert tools["sql_rename"].schema["required"] == ["id", "name"]
-    assert unpack(await tools["sql_rename"](id=2, name="x")).data == Rows(affected=1)
-    assert unpack(await tools["sql_named"](name="x")).text == "| id |\n|---|\n| 2 |"
+    assert as_result(await tools["sql_rename"](id=2, name="x")).data == Rows(affected=1)
+    assert as_result(await tools["sql_named"](name="x")).text == "| id |\n|---|\n| 2 |"
 
     with pytest.raises(Retry, match="missing"):
-        await tools["sql_named"].call()
+        await tools["sql_named"]()
 
     (wipe,) = Sql(
-        engine=HostEngine("db", lambda: engine),
+        engine=HostEngine("db", func=lambda: engine),
         statements={"wipe": Statement(sql="delete from pets", description="Wipe.")},
     ).tools()
 
-    assert isinstance(wipe, SchemaTool)
+    assert isinstance(wipe, ToolSpec)
 
     with pytest.raises(Retry, match="readonly"):
-        await wipe.call()
+        await wipe()
 
 
 def test_statements_must_declare_what_they_bind(engine: sa.Engine) -> None:
@@ -183,4 +185,46 @@ def test_statements_must_declare_what_they_bind(engine: sa.Engine) -> None:
             _ = sql(engine, find=statement).tools()
 
     with pytest.raises(ValueError, match="tables or statements"):
-        _ = Sql(engine=HostEngine("db", lambda: engine)).tools()
+        _ = Sql(engine=HostEngine("db", func=lambda: engine)).tools()
+
+
+@pytest.mark.parametrize("dialect", ["mysql+pymysql", "mariadb+pymysql"])
+def test_writes_are_refused_on_mysql_and_mariadb(dialect: str) -> None:
+    engine = sa.create_engine(f"{dialect}://u@h/db", module=sqlite3)
+    host = HostEngine("db", func=lambda: engine)
+    write = Statement(sql="delete from pets", description="Delete.", effect="write")
+
+    with pytest.raises(ValueError, match="no timeout for writes"):
+        _ = Sql(engine=host, statements={"purge": write}).tools()
+
+    with (
+        pytest.raises(ValueError, match="no timeout for writes"),
+        _connection(engine, 5, write=True),
+    ):
+        pass
+
+
+def test_a_failed_restore_does_not_mask_the_error(
+    engine: sa.Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: object, **_kwargs: object) -> Callable[[], None]:
+        def restore() -> None:
+            raise OperationalError("restore", None, Exception("lost"))
+
+        return restore
+
+    monkeypatch.setattr(_sql, "_limit_sqlite", broken)
+
+    with pytest.raises(KeyError, match="original"), _connection(engine, 5, write=False):
+        raise KeyError("original")
+
+
+def test_a_pooled_connection_keeps_its_query_only_setting(engine: sa.Engine) -> None:
+    with engine.connect() as conn:
+        _ = conn.exec_driver_sql("PRAGMA query_only = ON")
+
+    with _connection(engine, 5, write=False):
+        pass
+
+    with engine.connect() as conn:
+        assert conn.exec_driver_sql("PRAGMA query_only").scalar_one() == 1

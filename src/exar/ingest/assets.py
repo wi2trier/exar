@@ -6,22 +6,23 @@ such as an async function returning the output of a pydantic-ai agent for the pr
 grounded in the text around each of its occurrences.
 """
 
-import asyncio
 import bisect
 import io
 import logging
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import Executor
 from dataclasses import replace
-from functools import partial
 
+import anyio.to_thread
 import PIL.Image
 
-from ..helpers import bounded_gather, frozendict
-from ..typing import Agent
+from .._shared.aio import gather
+from ..helpers import run_in_executor
+from ..typing import Agent, Asset, AssetRole, Parsed
 from ._markdown import Image, images
+from .executors import WorkerCrashed
 from .media import visual
-from .model import Asset, AssetRole, Media, Parsed, Sample, Visual, vision_media_type
+from .model import Media, Sample, Visual, vision_media_type
 
 __all__ = [
     "ANIMATION_INSTRUCTIONS",
@@ -31,6 +32,7 @@ __all__ = [
     "caption_assets",
     "contexts",
     "drop_assets",
+    "group_assets",
     "informative",
     "perceptual_key",
     "prompt_parts",
@@ -190,13 +192,11 @@ def drop_assets(parsed: Parsed, /) -> Parsed:
     """A parsed document without its assets and without any image reference, extracted or not.
 
     Examples:
-        >>> dropped = drop_assets(Parsed(markdown="a ![](a.png) b ![](https://x/b.png)", assets=frozendict(a=Asset(data=b""))))
+        >>> dropped = drop_assets(Parsed(markdown="a ![](a.png) b ![](https://x/b.png)", assets={"a": Asset(data=b"")}))
         >>> dropped.markdown, dict(dropped.assets)
         ('a  b ', {})
     """
-    return replace(
-        parsed, markdown=relink(parsed.markdown, lambda _: None), assets=frozendict()
-    )
+    return replace(parsed, markdown=relink(parsed.markdown, lambda _: None), assets={})
 
 
 def contexts(markdown: str, window: int = 400) -> dict[str, list[str]]:
@@ -294,6 +294,28 @@ async def caption(
     return (await describe([task, *prompt_parts(content)])).strip()
 
 
+def group_assets(
+    assets: Mapping[str, Asset], select: Callable[[Asset], bool] = informative
+) -> dict[int | str, list[str]]:
+    """The names of the selected images in the order of the mapping, near duplicates together, the first of each its representative.
+
+    It decodes the images, so it runs off the event loop.
+
+    Examples:
+        >>> same = Asset(data=b"", role=AssetRole.INFORMATIVE)
+        >>> group_assets({"b": same, "a": same, "c": Asset(data=b"")})
+        {'b': ['b'], 'a': ['a']}
+    """
+    groups: dict[int | str, list[str]] = {}
+
+    for name, asset in assets.items():
+        if select(asset):
+            key = perceptual_key(asset.data)
+            groups.setdefault(name if key is None else key, []).append(name)
+
+    return groups
+
+
 async def caption_assets(
     parsed: Parsed,
     describe: Describe,
@@ -313,40 +335,34 @@ async def caption_assets(
         select: Whether an image is worth describing.
         concurrency: Most images described at once.
         executor: Runs the decoders, such as an `exar.ingest.ProcessPool` that isolates them,
-            the default executor of the event loop if None.
+            in a worker thread if None.
 
     Returns:
         The document with the captions of the selected images replaced by their descriptions.
     """
     occurrences = contexts(parsed.markdown)
-    groups: dict[int | str, list[str]] = {}
-
-    for name, asset in parsed.assets.items():
-        if select(asset):
-            groups.setdefault(perceptual_key(asset.data) or name, []).append(name)
+    groups = await anyio.to_thread.run_sync(group_assets, parsed.assets, select)
 
     async def describe_group(names: list[str]) -> str | None:
         first = names[0]
         texts = [text for name in names for text in occurrences.get(name, [])]
 
         try:
-            content = await asyncio.get_running_loop().run_in_executor(
+            content = await run_in_executor(
                 executor,
-                partial(
-                    visual,
-                    parsed.assets[first].data,
-                    vision_media_type(first) or "image/png",
-                    truncate=True,
-                ),
+                visual,
+                parsed.assets[first].data,
+                vision_media_type(first) or "image/png",
+                truncate=True,
             )
-        except ValueError:
+        except (*_DECODE_ERRORS, WorkerCrashed, TimeoutError):
             logger.warning("Keeping the caption of %s, it could not be decoded", first)
 
             return None
 
         return await caption(describe, content, texts)
 
-    captions = await bounded_gather(groups.values(), describe_group, limit=concurrency)
+    captions = await gather(describe_group, groups.values(), limit=concurrency)
     updated = dict(parsed.assets)
 
     for names, text in zip(groups.values(), captions, strict=True):
@@ -354,4 +370,4 @@ async def caption_assets(
             if text is not None:
                 updated[name] = replace(updated[name], caption=text)
 
-    return replace(parsed, assets=frozendict(updated))
+    return replace(parsed, assets=updated)

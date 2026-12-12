@@ -1,54 +1,73 @@
 """Files of mounted folders as documents with frontmatter metadata."""
 
-import asyncio
-import contextlib
+import errno
+import os
 import threading
-from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from copy import replace
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Literal, Self
+from typing import Annotated, Protocol, Self
 
-from ..errors import Conflict
-from ..helpers import frozendict, shield_to_completion, stage_write, sync_directory
-from ..schema import Open, PythonOnly, serializable
+import anyio
+import anyio.to_thread
+
+from .._shared.aio import gather
+from .._shared.files import atomic_write, sync_directory
+from ..errors import Conflict, Refused
+from ..schema import Derived, Family, Open, PythonOnly, serializable
 from ..typing import (
     Add,
-    Changes,
-    Decision,
+    Edit,
     Hit,
     JsonEntry,
-    ListableMemory,
     Measure,
+    Memory,
     Remove,
     Update,
 )
-from ._common import _authorize, _fuse, _search, digest, word_coverage
+from ._common import authorize_changes, digest, fuse, search_entries, word_coverage
 from ._document import Document
-from ._in_memory import InMemoryMemory
-from .mounts import Mount, fold, folds_case, resolve, targets
+from ._in_memory import InMemory
+from .mounts import MAX_FILE_BYTES, Mount, resolve, targets
 
-__all__ = ["FileMemory"]
+__all__ = ["Index", "Mounted"]
 
 _WRITING = threading.Lock()
 """Serializes the checks and the writes of every file memory, so concurrent changes cannot overwrite each other."""
 
 
-@dataclass(frozen=True, slots=True)
-class _File:
-    """A file with its modification time and size, which change with its content."""
+class Index(Memory[str, Document], Protocol):
+    """The memory that searches the documents of a mount for a `Mounted` memory, which keeps it in sync by file key and so needs its keys."""
 
-    path: Path
+    async def keys(self, /) -> Collection[str]:
+        """Keys of all documents."""
+        ...
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class _File:
+    """A file by its path local to its mount with its modification time, change time, and size.
+
+    The first and the last change with its content, the change time also with its permissions.
+    """
+
+    local: str
     mtime_ns: int
+    ctime_ns: int
     size: int
 
     @classmethod
-    def stat(cls, path: Path) -> Self:
-        stat = path.stat()
+    def of(cls, local: str, status: os.stat_result, /) -> Self:
+        return cls(
+            local=local,
+            mtime_ns=status.st_mtime_ns,
+            ctime_ns=status.st_ctime_ns,
+            size=status.st_size,
+        )
 
-        return cls(path=path, mtime_ns=stat.st_mtime_ns, size=stat.st_size)
 
-
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class _Indexed:
     """What an index holds of a file, its stat is None if it was read back from the index."""
 
@@ -56,70 +75,67 @@ class _Indexed:
     digest: JsonEntry
 
 
-@dataclass(frozen=True, slots=True)
-class _Write:
-    """A planned write of a file, a deletion if the document is None, which must not exist if it is new."""
-
-    key: str
-    path: Path
-    document: Document | None
-    new: bool
-
-
 @serializable
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FileMemory:
+@dataclass(slots=True, eq=False, kw_only=True)
+class Mounted:
     """Files of mounted folders, keyed by their address, the target of their mount joined with their relative path.
 
     Entries that a mount excludes, such as hidden files and folders by default, are left out and refused as keys,
-    as are files that are no UTF-8 text and symlinks.
+    as are files that are no UTF-8 text and symlinks, and files larger than 8 MiB are left out of the keys and reads.
+    A write changes one file, which its mount allows, denies, or asks the approver for, see `write`.
     Searching fuses the results of every mount by reciprocal rank fusion weighted by trust.
-    An index is synced before each search: files whose size or modification time changed are read,
+    An index is synced before each search: files whose size, modification time, or change time changed are read,
     those whose digest of text and metadata changed are written to the index with the digest in their metadata,
     and the entries of deleted files are removed.
     A new process reads the keys and digests back from the index,
     so an unchanged mount is not indexed again and files deleted meanwhile are removed.
     The same mounts serve the file tools of `exar.tools.files`.
+    It remembers what the indexes hold of their files, so it is no frozen value to `dataclasses.replace`.
 
     Args:
         mounts: The folders, such as one with the target `/notes` or `~`.
         measure: Scores the documents of mounts without index, the share of the words of the query by default.
         indexes: Searches the documents of the mounts by target, which keeps them in sync by file key,
-            such as an `InMemoryMemory` or any other `ListableMemory` of Python code,
+            such as an `InMemory` or any other `Index` of Python code,
             the measure scores every document of a mount without one.
         trust: Weights of the mounts by target when fusing search results, such as 1 for curated and 0.5 for generated knowledge, 1 if missing.
         name: Name of the memory in the actions of writes to mounts whose write mode is `"ask"`,
-            which the approver of the run answers (`exar.agents.approve`).
+            which the approver of the run answers (`exar.agents.approval`).
 
     Examples:
         >>> import tempfile
         >>> from pathlib import Path
-        >>> memory = FileMemory(mounts=[Mount(source=Path(tempfile.mkdtemp()), target="/notes", write="allow")])
+        >>> memory = Mounted(mounts=[Mount(source=Path(tempfile.mkdtemp()), target="/notes", write="allow")])
         >>> change = Update(key="/notes/sky.md", value=Document(text="The sky is blue"), reason="seen")
-        >>> _ = asyncio.run(memory.write(Changes(items=[change])))
-        >>> [hit.key for hit in asyncio.run(memory.search("sky"))]
+        >>> _ = anyio.run(memory.write, [change])
+        >>> [hit.key for hit in anyio.run(memory.search, "sky")]
         ['/notes/sky.md']
     """
 
-    kind: Literal["file"] = field(default="file", repr=False)
     mounts: Sequence[Mount]
     measure: PythonOnly[Measure] = word_coverage
-    indexes: Mapping[
-        str, Open[InMemoryMemory[str, Document], ListableMemory[str, Document]]
-    ] = field(default_factory=dict)
+    indexes: Mapping[str, Annotated[Index, Open(Family("index", (InMemory,)))]] = field(
+        default_factory=dict
+    )
     trust: Mapping[str, float] = field(default_factory=dict)
     name: str = "memory"
-    _synced: dict[str, dict[str, _Indexed]] = field(
-        init=False, repr=False, compare=False
+    _known: Derived[dict[str, dict[str, _Indexed]]] = field(
+        default_factory=dict, init=False, repr=False
     )
-    _syncing: dict[str, asyncio.Lock] = field(init=False, repr=False, compare=False)
+    _skipped: Derived[dict[str, dict[str, _File]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _locks: Derived[dict[str, anyio.Lock]] = field(
+        default_factory=dict, init=False, repr=False
+    )
 
-    def __post_init__(self) -> None:
-        object.__setattr__(self, "_synced", {})
-        object.__setattr__(self, "_syncing", {})
+    @property
+    def key_type(self) -> type[str]:
+        """Files are keyed by their address."""
+        return str
 
-    def resolve(self, key: str, /) -> tuple[Mount, Path]:
-        """The mount and the file of a key.
+    def _locate(self, key: str, /) -> tuple[Mount, str]:
+        """The mount of a key and the path of its file local to it, as the folder spells it.
 
         Raises:
             ValueError: If the key lies in no mount, leaves its folder, or names an excluded file or folder.
@@ -142,7 +158,7 @@ class FileMemory:
                 f"{key!r} names an excluded file of the mount {mount.target!r}"
             )
 
-        return mount, found[1]
+        return mount, found[0]
 
     def _mount(self, target: str, /) -> Mount:
         """The mount of a target.
@@ -156,23 +172,25 @@ class FileMemory:
 
         raise ValueError(f"{target!r} is no mount of {', '.join(targets(self.mounts))}")
 
-    def _files(self, mount: Mount) -> Iterator[tuple[str, Path]]:
-        root = mount.root()
-
-        for local, _status in mount.walk(root):
-            yield mount.render(local), root / local
-
-    def _scan(self, prefix: str | None) -> dict[str, Path]:
+    def _files(self, mount: Mount) -> dict[str, _File]:
+        """The files of a mount by key, leaving out those too large to read as documents."""
         return {
-            key: path
-            for mount in self.mounts
-            for key, path in self._files(mount)
-            if prefix is None or PurePosixPath(key).is_relative_to(prefix)
+            mount.render(local): _File.of(local, status)
+            for local, status in mount.walk(mount.root())
+            if status.st_size <= MAX_FILE_BYTES
         }
+
+    def _scan(self, prefix: str | None) -> list[str]:
+        return [
+            key
+            for mount in self.mounts
+            for key in self._files(mount)
+            if prefix is None or PurePosixPath(key).is_relative_to(prefix)
+        ]
 
     async def keys(self, prefix: str | None = None, /) -> list[str]:
         """Keys of all files, or of those below a prefix."""
-        return list(await asyncio.to_thread(self._scan, prefix))
+        return await anyio.to_thread.run_sync(self._scan, prefix)
 
     async def read(self, keys: Collection[str], /) -> dict[str, Document]:
         """Reads the documents of the keys, leaving out missing files.
@@ -180,57 +198,53 @@ class FileMemory:
         Raises:
             ValueError: If a key lies in no mount.
         """
-        paths = {key: self.resolve(key)[1] for key in keys}
+        sources = {key: self._locate(key) for key in keys}
 
-        return await asyncio.to_thread(_load, paths)
+        return await anyio.to_thread.run_sync(_load, sources)
 
     async def write(
         self,
-        changes: Changes[str, Document],
+        changes: Iterable[Edit[str, Document]],
         /,
         *,
         expected: Mapping[str, Document] | None = None,
-    ) -> Changes[str, Document]:
-        """Writes, replaces, and deletes files after checking every change, serialized within the process.
+    ) -> Sequence[Edit[str, Document]]:
+        """Writes, replaces, or deletes one file, which the write mode of its mount allows, denies, or asks the approver for.
 
-        Additions need their key, as the key is the path of the file.
-        Every new file is written before any is renamed into place, so a failed serialization or write changes nothing.
+        Each call changes one file, so the change is applied entirely or not at all.
+        The approver is shown the address that the key resolves to.
+        Under a lock of the process, the file and the expected documents must be unchanged since before the approval.
+        An addition never replaces a file, and the key of an addition is the path of the file.
 
         Raises:
-            ValueError: If the changes are applied already, an addition has no key, or a key lies in no mount.
-            exar.errors.Refused: If a mount refuses a change, then nothing is written.
-            exar.errors.Conflict: If destinations overlap, an addition exists, or the expected documents changed.
+            ValueError: If an addition has no key or a key lies in no mount.
+            exar.errors.Refused: If there is not exactly one change or the mount refuses it.
+            exar.errors.Conflict: If an addition exists, or the file or the expected documents changed since the approval.
         """
-        if changes.applied:
-            raise ValueError("The changes are applied already")
+        changes = tuple(changes)
 
-        planned: list[_Write] = []
-        modes: dict[str | None, Decision] = {}
+        if len(changes) != 1:
+            raise Refused("Mounted files change one by one, call once per file")
 
-        for change in changes.items:
-            if (key := change.key) is None:
-                raise ValueError("Additions to files need a key")
+        (change,) = changes
 
-            mount, path = self.resolve(key)
-            modes[key] = mount.write
-            planned.append(
-                _Write(
-                    key=key,
-                    path=path,
-                    document=None if isinstance(change, Remove) else change.value,
-                    new=isinstance(change, Add),
-                )
-            )
+        if change.key is None:
+            raise ValueError("Additions to files need a key")
 
-        await _authorize(changes, lambda action: modes[action.target], self.name)
-        paths = {key: self.resolve(key)[1] for key in expected or {}}
-        await shield_to_completion(
-            asyncio.to_thread(_commit, planned, paths, dict(expected or {}))
+        mount, local = self._locate(change.key)
+        path = mount.root() / local
+        stamp = _stamp(path)
+        sources = {key: self._locate(key) for key in expected or {}}
+        await authorize_changes(
+            changes, lambda _: mount.write, self.name, [mount.render(local)]
+        )
+        await anyio.to_thread.run_sync(
+            _commit, path, stamp, change, sources, dict(expected or {})
         )
 
-        return replace(changes, applied=True)
+        return list(changes)
 
-    async def sync(self, target: str, /) -> Changes[str, Document]:
+    async def sync(self, target: str, /) -> Sequence[Edit[str, Document]]:
         """Writes the changed documents of the mount with a target to its index and returns the changes.
 
         Raises:
@@ -238,13 +252,13 @@ class FileMemory:
         """
         mount = self._mount(target)
 
-        async with self._syncing.setdefault(target, asyncio.Lock()):
+        async with self._locks.setdefault(target, anyio.Lock()):
             if (index := self.indexes.get(target)) is None:
-                return Changes[str, Document]()
+                return []
 
-            if (known := self._synced.get(target)) is None:
+            if (known := self._known.get(target)) is None:
                 stored = await index.read(await index.keys())
-                known = self._synced.setdefault(
+                known = self._known.setdefault(
                     target,
                     {
                         key: _Indexed(file=None, digest=document.meta.get("digest"))
@@ -252,25 +266,28 @@ class FileMemory:
                     },
                 )
 
-            files = await asyncio.to_thread(
-                lambda: {key: _File.stat(path) for key, path in self._files(mount)}
-            )
+            skipped = self._skipped.get(target, {})
+            files = await anyio.to_thread.run_sync(self._files, mount)
             stale = {
-                key: file.path
+                key: (mount, file.local)
                 for key, file in files.items()
-                if key not in known or known[key].file != file
+                if (key not in known or known[key].file != file)
+                and skipped.get(key) != file
             }
-            plan = _plan(known, files, stale, await asyncio.to_thread(_load, stale))
-            changes = (
-                await index.write(Changes(items=plan.items))
-                if plan.items
-                else Changes[str, Document]()
+            plan = _plan(
+                known, files, stale, await anyio.to_thread.run_sync(_load, stale)
             )
+            changes = await index.write(plan.items) if plan.items else []
 
             for key in plan.gone:
                 del known[key]
 
             known.update(plan.indexed)
+            self._skipped[target] = {
+                key: file
+                for key, file in (skipped | plan.skipped).items()
+                if files.get(key) == file
+            }
 
             return changes
 
@@ -279,51 +296,81 @@ class FileMemory:
 
         async def search_mount(mount: Mount) -> Sequence[Hit[str, Document]]:
             if (index := self.indexes.get(mount.target)) is None:
-                documents = await asyncio.to_thread(
-                    lambda: _load(dict(self._files(mount)))
+                documents = await anyio.to_thread.run_sync(
+                    lambda: _load(
+                        {
+                            key: (mount, file.local)
+                            for key, file in self._files(mount).items()
+                        }
+                    )
                 )
 
-                return await _search(documents, queries, str, self.measure, limit)
+                return await search_entries(
+                    documents, queries, str, self.measure, limit
+                )
 
             await self.sync(mount.target)
 
             return await index.search(*queries, limit=limit)
 
-        rankings = await asyncio.gather(*(search_mount(mount) for mount in self.mounts))
+        rankings = await gather(search_mount, self.mounts)
 
-        return _fuse(
+        return fuse(
             rankings,
             weights=[self.trust.get(mount.target, 1.0) for mount in self.mounts],
             limit=limit,
         )
 
 
-def _load(paths: Mapping[str, Path]) -> dict[str, Document]:
-    """The documents of files by key, leaving out missing files and those that are no UTF-8 text."""
+_SKIPPED = frozenset(
+    {errno.EACCES, errno.EFBIG, errno.EINVAL, errno.ELOOP, errno.ENOTDIR, errno.EPERM}
+)
+"""The errors of reading a file that last until it changes, unlike a transient one such as `EIO` or `EMFILE`."""
+
+
+def _check_size(size: int, /) -> None:
+    if size > MAX_FILE_BYTES:
+        raise OSError(errno.EFBIG, f"The file is larger than {MAX_FILE_BYTES} bytes")
+
+
+def _load(sources: Mapping[str, tuple[Mount, str]]) -> dict[str, Document]:
+    """The documents of files by key, each file by its mount and path local to it.
+
+    Files that are missing, symlinks, no regular files, unreadable, too large, or no UTF-8 text are left out.
+
+    Raises:
+        OSError: If a read fails for a reason that may pass, such as `EIO`.
+    """
     documents: dict[str, Document] = {}
 
-    for key, path in paths.items():
-        with contextlib.suppress(
-            FileNotFoundError, IsADirectoryError, UnicodeDecodeError
-        ):
-            documents[key] = Document.parse(path.read_text())
+    for key, (mount, local) in sources.items():
+        try:
+            documents[key] = Document.parse(
+                mount.read_bytes(local, _check_size).decode()
+            )
+        except FileNotFoundError, UnicodeDecodeError:
+            continue
+        except OSError as error:
+            if error.errno not in _SKIPPED:
+                raise
 
     return documents
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class _SyncPlan:
     """The changes that bring an index up to date with its files and what it then knows of them."""
 
-    items: list[Update[str, Document] | Remove[str]]
+    items: list[Edit[str, Document]]
     gone: list[str]
     indexed: dict[str, _Indexed]
+    skipped: dict[str, _File]
 
 
 def _plan(
     known: Mapping[str, _Indexed],
     files: Mapping[str, _File],
-    stale: Mapping[str, Path],
+    stale: Mapping[str, tuple[Mount, str]],
     documents: Mapping[str, Document],
 ) -> _SyncPlan:
     """Plans the updates of the documents whose digest changed and the removal of files that are gone or no text."""
@@ -333,12 +380,10 @@ def _plan(
         for key in known
         if key not in files or (key in stale and key not in documents)
     ]
-    items: list[Update[str, Document] | Remove[str]] = [
+    items: list[Edit[str, Document]] = [
         Update(
             key=key,
-            value=replace(
-                document, meta=frozendict({**document.meta, "digest": digests[key]})
-            ),
+            value=replace(document, meta=document.meta | {"digest": digests[key]}),
             reason="The file changed",
         )
         for key, document in documents.items()
@@ -354,76 +399,45 @@ def _plan(
         indexed={
             key: _Indexed(file=files[key], digest=digests[key]) for key in documents
         },
+        skipped={key: files[key] for key in stale if key not in documents},
     )
 
 
-def _check_writes(planned: Sequence[_Write]) -> None:
-    """Refuse conflicting destinations before making any change."""
-    destinations: set[Path] = set()
-
-    for write in planned:
-        path = write.path
-        identity = Path(fold(path.as_posix())) if folds_case(path.parent) else path
-
-        if identity in destinations:
-            raise Conflict(f"{write.key!r} identifies a file being changed twice")
-
-        destinations.add(identity)
-
-        if path.exists(follow_symlinks=False):
-            if write.new:
-                raise Conflict(f"{write.key!r} exists already")
-
-            if not path.is_file(follow_symlinks=False):
-                raise Conflict(f"{write.key!r} must be a regular file")
-
-    for path in destinations:
-        if any(parent in destinations for parent in path.parents):
-            raise Conflict(f"{path} is below another file being changed")
+def _stamp(path: Path, /) -> _File | None:
+    """The stamp of the file at a path, None if it is missing."""
+    try:
+        return _File.of("", path.lstat())
+    except FileNotFoundError:
+        return None
 
 
 def _commit(
-    planned: Sequence[_Write],
-    paths: Mapping[str, Path],
+    path: Path,
+    stamp: _File | None,
+    change: Edit[str, Document],
+    sources: Mapping[str, tuple[Mount, str]],
     expected: Mapping[str, Document],
 ) -> None:
-    """Stages every new file before renaming any into place, so a failed serialization or write changes nothing.
+    """Writes or removes a file if it still has the stamp of its approval and the expected documents are unchanged.
 
     Raises:
-        exar.errors.Conflict: If destinations overlap, a new file exists already, or the expected documents changed.
+        exar.errors.Conflict: If the file or the documents changed, an addition exists, or the path is a folder.
     """
     with _WRITING:
-        _check_writes(planned)
+        if _stamp(path) != stamp:
+            raise Conflict(f"{change.key!r} changed while it awaited approval")
 
-        if _load(paths) != expected:
-            raise Conflict("The documents changed since the changes were planned")
+        if path.is_dir():
+            raise Conflict(f"{change.key!r} is a folder")
 
-        staged: list[tuple[Path, Path | None]] = []
-        changed: set[Path] = set()
+        if isinstance(change, Add) and stamp is not None:
+            raise Conflict(f"{change.key!r} exists already")
 
-        try:
-            for write in planned:
-                document = write.document
-                partial = (
-                    None
-                    if document is None
-                    else stage_write(write.path, document.dump())
-                )
-                staged.append((write.path, partial))
+        if _load(sources) != expected:
+            raise Conflict("The documents changed while the change awaited approval")
 
-            for path, partial in staged:
-                if partial is not None:
-                    partial.replace(path)
-                elif path.exists(follow_symlinks=False):
-                    path.unlink()
-                else:
-                    continue
-
-                changed.add(path.parent)
-        finally:
-            for _, partial in staged:
-                if partial is not None:
-                    partial.unlink(missing_ok=True)
-
-        for parent in changed:
-            sync_directory(parent)
+        if isinstance(change, Remove):
+            path.unlink(missing_ok=True)
+            sync_directory(path.parent)
+        else:
+            atomic_write(path, change.value.dump())

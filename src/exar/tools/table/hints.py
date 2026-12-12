@@ -15,6 +15,13 @@ _BARE_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 """What SQL takes unquoted; anything else has to be spelled in double quotes."""
 
 
+def _double_quoted(name: str) -> str:
+    """Spell a name as a quoted identifier, whose own quotes are doubled."""
+    escaped = name.replace('"', '""')
+
+    return f'"{escaped}"'
+
+
 def _quoted(name: str) -> str:
     """Spell a column the way a query has to type it.
 
@@ -28,12 +35,26 @@ def _quoted(name: str) -> str:
     >>> _quoted("Zulaufmenge (D)")
     '"Zulaufmenge (D)"'
     """
-    if _BARE_IDENTIFIER.fullmatch(name):
-        return name
+    return name if _BARE_IDENTIFIER.fullmatch(name) else _double_quoted(name)
 
-    escaped = name.replace('"', '""')
 
-    return f'"{escaped}"'
+def _tokens(sql: str) -> list[str]:
+    """The tokens of SQL in lower case, without comments, a quoted identifier or string still in its quotes.
+
+    >>> _tokens('SELECT "Total cost", Menge (kg) -- note')
+    ['select', '"total cost"', ',', 'menge', '(', 'kg', ')']
+    >>> _tokens('SELECT "café", x')
+    ['select', '"café"', ',', 'x']
+    """
+    data = sql.encode()
+    found = duckdb.tokenize(sql)
+    ends = [offset for offset, _ in found[1:]] + [len(data)]
+
+    return [
+        data[start:end].decode().strip().casefold()
+        for (start, kind), end in zip(found, ends, strict=True)
+        if kind != duckdb.token_type.comment
+    ]
 
 
 def _query_mentions(query: str, name: str) -> bool:
@@ -41,18 +62,21 @@ def _query_mentions(query: str, name: str) -> bool:
 
     >>> _query_mentions("SELECT id FROM t", "id")
     True
-    >>> _query_mentions("SELECT paid FROM t", "id")
+    >>> _query_mentions("SELECT paid, 'id' FROM t", "id")
     False
     >>> _query_mentions('SELECT "Total cost" FROM t', "Total cost")
     True
     """
-    if not _BARE_IDENTIFIER.fullmatch(name):
-        return _quoted(name).casefold() in query.casefold()
+    spellings = (name.casefold(), _double_quoted(name).casefold())
 
-    escaped = re.escape(name)
-    pattern = rf'(?<![A-Za-z0-9_])(?:{escaped}|"{escaped}")(?![A-Za-z0-9_])'
+    return any(token in spellings for token in _tokens(query))
 
-    return re.search(pattern, query, flags=re.IGNORECASE) is not None
+
+def _spelled(tokens: Sequence[str], name: Sequence[str]) -> bool:
+    """Whether the tokens of a name occur in a row among the tokens of a query."""
+    return bool(name) and any(
+        tokens[start : start + len(name)] == name for start in range(len(tokens))
+    )
 
 
 def _quoting_hint(query: str, columns: Sequence[str]) -> str:
@@ -68,13 +92,12 @@ def _quoting_hint(query: str, columns: Sequence[str]) -> str:
     >>> _quoting_hint('SELECT "Menge (kg)" FROM t', ["Menge (kg)"])
     ''
     """
-    folded = query.casefold()
+    tokens = _tokens(query)
     example = next(
         (
             name
             for name in columns
-            if _quoted(name) != name
-            and name.casefold() in folded.replace(_quoted(name).casefold(), "")
+            if _quoted(name) != name and _spelled(tokens, _tokens(name))
         ),
         None,
     )
@@ -220,6 +243,11 @@ def _summary(source: Source, name: str, total_rows: int | None) -> str:
 
     if source.encoding is not None:
         parts.append(f"decoded from {source.encoding}")
+
+    if source.nested:
+        parts.append(
+            f"nested columns left out: {', '.join(map(_quoted, source.nested))}"
+        )
 
     return ", ".join(parts)
 

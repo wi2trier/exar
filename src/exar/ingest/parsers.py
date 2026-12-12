@@ -1,14 +1,13 @@
 """Parsers that turn source files into Markdown with the images they contain.
 
-A parser is a callable from the path of a source file to a `Parsed` result.
-Parsers are synchronous and picklable, so the caller decides where they run,
+A parser is a callable from the path of a source file to a `Parsed` result, see `exar.typing.Parser`.
+The parsers here are synchronous and picklable (`exar.typing.SyncParser`), so the caller decides where they run with `exar.ingest.Offloaded`,
 in a thread or a crash-resilient process pool (see `exar.ingest.executors`).
 Backends import their library on the first call, each behind an extra of its own.
-`Route` picks a parser by the suffix of the file, `WithFallback` recovers from a failed or degraded parse,
-and `Repaired` repairs the prose of what a parser produced, see `exar.ingest.repair`.
+`AsyncWithFallback` recovers from a failed or degraded parse and runs each parser as a task of its own,
+while the other wrappers run synchronous parsers, `Repaired` repairs the prose of what a parser produced (`exar.ingest.repair`), so a composition of them runs as one in a worker of `exar.ingest.Offloaded`.
 """
 
-import asyncio
 import json
 import logging
 import re
@@ -20,25 +19,35 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, Protocol, TypeIs
+from typing import Annotated, TypeIs, override
 
 import PIL.Image
+from pydantic import PlainSerializer
 
-from .._lazy import extra_hint
-from ..helpers import frozendict
+from .._lazy import EXTRAS
+from .._shared.aio import gather, run_sync
+from ..errors import MissingExtra
 from ..subprocess import ProcessLimits, SubprocessError, run, sanitized_env
-from ..text import decode, fenced, markdown_cell, markdown_table
-from ..typing import JsonEntry
+from ..text import Decoded, decode, fenced, markdown_cell, markdown_table
+from ..typing import Asset, JsonEntry, Parsed, Parser, SyncParser
+from ._fields import DoclingFields, PdfOxideFields
 from .assets import drop_assets
 from .executors import WorkerCrashed
-from .host import COMPONENT, RUNTIME, Device, IncompleteConversion, RemoteOcr
+from .host import (
+    COMPONENT,
+    RUNTIME,
+    IncompleteConversion,
+    prepare,
+    prepare_sync,
+)
 from .macros import extract_macros, render
 from .media import png
-from .model import Asset, Parsed, collect_assets
+from .model import collect_assets
 from .repair import dehyphenate, inline_footnotes
 
 __all__ = [
     "Anydoc",
+    "AsyncWithFallback",
     "Docling",
     "Email",
     "Json",
@@ -51,8 +60,6 @@ __all__ = [
     "Pdftotext",
     "PlainText",
     "Repaired",
-    "Route",
-    "WithFallback",
     "WithMacros",
     "cut_short",
     "failed",
@@ -62,23 +69,16 @@ __all__ = [
 logger = logging.getLogger(__name__)
 
 
-class Parser(Protocol):
-    """Parses a source file into Markdown.
+def _text(content: bytes, /) -> Decoded:
+    """The decoded content, or a refusal if it is no text."""
+    if (decoded := decode(content)) is None:
+        raise ValueError("The content is not text")
 
-    Raises:
-        ValueError: If the file cannot be parsed.
-    """
-
-    def __call__(self, source: Path, /) -> Parsed: ...
-
-    def prepare(self) -> None:
-        """Loads every model the first call would download, none unless a parser overrides it."""
-        # A body beyond the docstring, since a protocol method without one is abstract.
-        return
+    return decoded
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PlainText(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PlainText(SyncParser):
     """Reads Unicode or Western text as is.
 
     Args:
@@ -88,6 +88,7 @@ class PlainText(Parser):
 
     fence: bool = True
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         return self.parse_bytes(source.read_bytes(), source.suffix)
 
@@ -101,11 +102,7 @@ class PlainText(Parser):
             >>> PlainText().parse_bytes(b"a = 1", ".INI").markdown
             '```ini\\na = 1\\n```\\n'
         """
-        decoded = decode(content)
-
-        if decoded is None:
-            raise ValueError("The content is not text")
-
+        decoded = _text(content)
         text = (
             fenced(decoded.text, suffix.lstrip(".").lower())
             if self.fence
@@ -117,23 +114,55 @@ class PlainText(Parser):
 
 _JSON_LINES = frozenset({".jsonl", ".ndjson"})
 
+_MAX_JSON_COLUMNS = 64
+"""Columns of a table of JSON objects, past which its objects are rendered as key/value rows."""
 
-def _flat(value: JsonEntry, path: str = "") -> Iterator[tuple[str, JsonEntry]]:
+
+def _key(key: object) -> str:
+    r"""A key of an object as part of a key path, quoted as JSON if it is empty, holds a separator, or does not print on one line.
+
+    Examples:
+        >>> [_key(key) for key in ("a", "a.b", "", "a\n## x")]
+        ['a', '"a.b"', '""', '"a\\n## x"']
+    """
+    text = str(key)
+
+    if text and text.isprintable() and not any(char in text for char in '.[]"'):
+        return text
+
+    return json.dumps(text, ensure_ascii=False)
+
+
+def _flat(value: JsonEntry, path: str | None = None) -> Iterator[tuple[str, JsonEntry]]:
     """The leaves of nested objects by their dotted key path, anything else a leaf of its own."""
     if isinstance(value, Mapping) and value:
         for key, item in value.items():
-            yield from _flat(item, f"{path}.{key}" if path else str(key))
+            yield from _flat(item, _key(key) if path is None else f"{path}.{_key(key)}")
     else:
-        yield path, value
+        yield path or "", value
 
 
 def _records(value: JsonEntry) -> TypeIs[list[Mapping[str, JsonEntry]]]:
-    """Whether *value* is a non-empty array of objects."""
+    """Whether *value* is a non-empty array of non-empty objects, which flatten to rows of named columns."""
     return (
         isinstance(value, list)
         and bool(value)
-        and all(isinstance(item, Mapping) for item in value)
+        and all(isinstance(item, Mapping) and item for item in value)
     )
+
+
+def _tabular(rows: list[dict[str, JsonEntry]]) -> bool:
+    """Whether flattened objects make a table of few columns and of no more empty cells than filled ones.
+
+    Objects of differing keys would otherwise render a table that grows with their count times their keys.
+
+    >>> _tabular([{"a": 1}, {"b": 2}]), _tabular([{"a": 1}, {"b": 2}, {"c": 3}])
+    (True, False)
+    """
+    columns = len({key for row in rows for key in row})
+    filled = sum(map(len, rows))
+
+    return columns <= _MAX_JSON_COLUMNS and len(rows) * columns <= 2 * filled
 
 
 def _json_cell(value: JsonEntry) -> str:
@@ -142,12 +171,13 @@ def _json_cell(value: JsonEntry) -> str:
     )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Json(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Json(SyncParser):
     r"""Renders JSON, or JSON Lines by the suffix `.jsonl` or `.ndjson`, as Markdown tables, which chunk by rows under their header.
 
     An array of objects is a table with a column for every key path of its objects, nested objects flattened with dots,
-    so objects of differing keys share one table.
+    so objects of differing keys share one table,
+    unless the table would be too wide or mostly empty, when every key path of every object is a key/value row instead.
     Any other value is a table of key paths and values, every array of objects in it a table of its own under a heading of its path,
     and every other array a cell of JSON.
 
@@ -169,29 +199,32 @@ class Json(Parser):
         | 2 |  |
     """
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         return self.parse_bytes(source.read_bytes(), source.suffix)
 
     def parse_bytes(self, content: bytes, suffix: str, /) -> Parsed:
         """Renders the content of a file with a suffix, which tells JSON Lines apart."""
-        decoded = decode(content)
-
-        if decoded is None:
-            raise ValueError("The content is not text")
-
+        decoded = _text(content)
         value: JsonEntry = (
             [json.loads(line) for line in decoded.text.splitlines() if line.strip()]
             if suffix.lower() in _JSON_LINES
             else json.loads(decoded.text)
         )
         pairs: list[tuple[str, JsonEntry]] = []
-        tables: list[tuple[str, list[Mapping[str, JsonEntry]]]] = []
+        tables: list[tuple[str, list[dict[str, JsonEntry]]]] = []
 
         for path, item in _flat(value):
-            if _records(item):
-                tables.append((path, item))
-            else:
+            if not _records(item):
                 pairs.append((path, item))
+            elif _tabular(flat := [dict(_flat(row)) for row in item]):
+                tables.append((path, flat))
+            else:
+                pairs.extend(
+                    (f"{path}[{index}].{key}", leaf)
+                    for index, row in enumerate(flat)
+                    for key, leaf in row.items()
+                )
 
         blocks: list[str] = []
 
@@ -203,8 +236,7 @@ class Json(Parser):
                 )
             )
 
-        for path, rows in tables:
-            flat = [dict(_flat(row)) for row in rows]
+        for path, flat in tables:
             columns = list(dict.fromkeys(key for row in flat for key in row))
             table = markdown_table(
                 map(markdown_cell, columns),
@@ -224,8 +256,8 @@ class Json(Parser):
 _EMAIL_HEADERS = ("From", "To", "Cc", "Date")
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Email(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Email(SyncParser):
     r"""Parses an email in the MIME format, such as a `.eml` file, into its subject, senders, recipients, date, body, and attachments.
 
     The plain text body is preferred, an HTML one is converted to Markdown with its images dropped,
@@ -241,6 +273,7 @@ class Email(Parser):
         Hello **you**
     """
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         return self.parse_bytes(source.read_bytes())
 
@@ -264,7 +297,7 @@ class Email(Parser):
                 text = bytes(body.get_payload(decode=True)).decode(errors="replace")
 
             if body.get_content_subtype() == "html":
-                with extra_hint("Email", "email"):
+                with EXTRAS.hint("Email", "email"):
                     from markdownify import markdownify
 
                 text = markdownify(text, heading_style="ATX", strip=["img"])
@@ -279,41 +312,6 @@ class Email(Parser):
             )
 
         return Parsed(markdown="\n\n".join(block for block in blocks if block) + "\n")
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Route(Parser):
-    """Parses a file with the parser registered for its lowercase suffix.
-
-    Args:
-        parsers: The parser of each suffix, such as `".pdf"`.
-        default: The parser of every other suffix, files of which are refused if None.
-
-    Examples:
-        >>> route = Route(parsers={".txt": PlainText(fence=False)})
-        >>> route(Path("notes.docx"))
-        Traceback (most recent call last):
-        ValueError: No parser for '.docx'
-    """
-
-    parsers: Mapping[str, Annotated[Parser, COMPONENT]]
-    default: Annotated[Parser, COMPONENT] | None = None
-
-    def __call__(self, source: Path, /) -> Parsed:
-        suffix = source.suffix.lower()
-        parser = self.parsers.get(suffix, self.default)
-
-        if parser is None:
-            raise ValueError(f"No parser for {suffix!r}")
-
-        return parser(source)
-
-    def prepare(self) -> None:
-        for parser in self.parsers.values():
-            parser.prepare()
-
-        if self.default is not None:
-            self.default.prepare()
 
 
 def cut_short(outcome: Parsed | Exception, /) -> bool:
@@ -366,10 +364,40 @@ def garbled(outcome: Parsed | str | Exception, /) -> bool:
     return total > 0 and glyphs / total >= 0.25
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class WithFallback(Parser):
+async def _attempt(parser: Parser, source: Path, /) -> Parsed | Exception:
+    """The result of a parser or the error it raised, for a trigger to judge."""
+    try:
+        return await parser(source)
+    except Exception as error:  # noqa: BLE001
+        return error
+
+
+def _settled(
+    source: Path, outcome: Parsed | Exception, recovery: Parsed | Exception | None, /
+) -> Parsed:
+    """The recovery if it has text, else the outcome of the primary parser, raised if it is an error."""
+    if isinstance(recovery, Parsed) and recovery.markdown.strip():
+        logger.warning(
+            "A fallback parsed %s where the primary parser %s",
+            source.name,
+            "failed" if isinstance(outcome, Exception) else "degraded",
+            exc_info=outcome if isinstance(outcome, Exception) else None,
+        )
+
+        return recovery
+
+    if isinstance(outcome, Exception):
+        raise outcome from (recovery if isinstance(recovery, Exception) else None)
+
+    return outcome
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AsyncWithFallback:
     """Parses with a fallback parser when the outcome of the primary one triggers it.
 
+    Each parser runs as a task of its own,
+    such as in a worker process of its own through `exar.ingest.Offloaded`, so a fallback gets an isolated worker.
     The primary outcome is kept if the fallback fails too or yields no text, so its error is raised.
     A recovery is logged as a warning, since it hides the failure of the primary parser.
 
@@ -380,57 +408,38 @@ class WithFallback(Parser):
             by default when it `failed`, so a conversion `cut_short` is raised rather than replaced.
 
     Examples:
-        >>> parser = WithFallback(primary=Route(parsers={}), fallback=PlainText(fence=False))
-        >>> import tempfile
+        >>> import anyio, tempfile
+        >>> from exar.ingest import Offloaded
+        >>> parser = AsyncWithFallback(primary=Offloaded(Json()), fallback=Offloaded(PlainText(fence=False)))
         >>> with tempfile.TemporaryDirectory() as tmp:
         ...     path = Path(tmp, "a.txt")
         ...     _ = path.write_text("hello")
-        ...     parser(path).markdown
+        ...     anyio.run(parser, path).markdown
         'hello'
     """
 
     primary: Annotated[Parser, COMPONENT]
     fallback: Annotated[Parser, COMPONENT]
-    trigger: Callable[[Parsed | Exception], bool] = failed
+    trigger: Annotated[
+        Callable[[Parsed | Exception], bool],
+        PlainSerializer(lambda trigger: f"{trigger.__module__}.{trigger.__qualname__}"),
+    ] = failed
 
-    def __call__(self, source: Path, /) -> Parsed:
-        outcome: Parsed | Exception
+    async def __call__(self, source: Path, /) -> Parsed:
+        outcome = await _attempt(self.primary, source)
+        recovery = (
+            await _attempt(self.fallback, source) if self.trigger(outcome) else None
+        )
 
-        try:
-            outcome = self.primary(source)
-        except Exception as error:  # noqa: BLE001
-            # The trigger decides whether the error is recovered, else it is raised below.
-            outcome = error
+        return _settled(source, outcome, recovery)
 
-        if self.trigger(outcome):
-            try:
-                recovered = self.fallback(source)
-            except Exception as error:
-                if isinstance(outcome, Exception):
-                    raise outcome from error
-            else:
-                if recovered.markdown.strip():
-                    logger.warning(
-                        "%s parsed %s where %s failed",
-                        type(self.fallback).__name__,
-                        source.name,
-                        type(self.primary).__name__,
-                    )
-
-                    return recovered
-
-        if isinstance(outcome, Exception):
-            raise outcome
-
-        return outcome
-
-    def prepare(self) -> None:
-        self.primary.prepare()
-        self.fallback.prepare()
+    async def prepare(self) -> None:
+        """Prepares both parsers at once."""
+        _ = await gather(prepare, [self.primary, self.fallback])
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Repaired(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Repaired(SyncParser):
     r"""Parses with a parser, then repairs the prose of its Markdown, never code, math, HTML, or link targets.
 
     The repairs run with the parse, such as in its worker process, and before chunking,
@@ -452,10 +461,11 @@ class Repaired(Parser):
         'A Verbindung (A note).\n\n'
     """
 
-    parser: Annotated[Parser, COMPONENT]
+    parser: Annotated[SyncParser, COMPONENT]
     dehyphenate: bool = True
     footnotes: bool = True
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         parsed = self.parser(source)
         markdown = parsed.markdown
@@ -469,11 +479,11 @@ class Repaired(Parser):
         return replace(parsed, markdown=markdown)
 
     def prepare(self) -> None:
-        self.parser.prepare()
+        prepare_sync(self.parser)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class WithMacros(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class WithMacros(SyncParser):
     """Parses with a parser, then appends the macros and scripts the file embeds, such as VBA modules, see `exar.ingest.macros`.
 
     They follow the document under a `## Macros` heading, a code block per module,
@@ -484,14 +494,15 @@ class WithMacros(Parser):
         parser: The parser of the document.
     """
 
-    parser: Annotated[Parser, COMPONENT]
+    parser: Annotated[SyncParser, COMPONENT]
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         parsed = self.parser(source)
 
         try:
             macros = extract_macros(source)
-        except ValueError:
+        except ValueError, MissingExtra:
             logger.warning("Skipping the macros of %s", source.name, exc_info=True)
             macros = ()
 
@@ -504,7 +515,7 @@ class WithMacros(Parser):
         )
 
     def prepare(self) -> None:
-        self.parser.prepare()
+        prepare_sync(self.parser)
 
 
 # Formats whose images pandoc reads from inside the file, so it extracts them.
@@ -547,7 +558,7 @@ def _run(
     env = sanitized_env("LANG", "LC_ALL", "TMPDIR")
 
     try:
-        return asyncio.run(
+        return run_sync(
             run(args, cwd=cwd, env=env, limits=limits, own_group=False)
         ).stdout
     except SubprocessError as error:
@@ -558,8 +569,8 @@ def _run(
         ) from error
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Pandoc(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Pandoc(SyncParser):
     """Parses the many formats of the `pandoc` executable, such as ODT, RST, EPUB, LaTeX, and Org.
 
     pandoc runs with `--sandbox`, so the includes and images a file references, such as an RST `include`,
@@ -579,12 +590,13 @@ class Pandoc(Parser):
         ValueError: If pandoc fails, exceeds its memory, or extracts more than `max_assets` bytes.
     """
 
-    formats: Mapping[str, str] = field(default_factory=frozendict)
+    formats: Mapping[str, str] = field(default_factory=dict)
     extract_assets: bool = True
     timeout: Annotated[float | None, RUNTIME] = 300
     memory: Annotated[int | None, RUNTIME] = _MEMORY
     max_assets: Annotated[int | None, RUNTIME] = _MAX_OUTPUT
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         suffix = source.suffix.lower()
         heap = [] if self.memory is None else ["+RTS", f"-M{self.memory}", "-RTS"]
@@ -619,8 +631,8 @@ class Pandoc(Parser):
             )
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Pdftotext(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Pdftotext(SyncParser):
     """Extracts the text of a PDF with poppler's `pdftotext`.
 
     Poppler maps glyph names to Unicode for fonts without a ToUnicode map,
@@ -639,6 +651,7 @@ class Pdftotext(Parser):
     timeout: Annotated[float | None, RUNTIME] = 300
     memory: Annotated[int | None, RUNTIME] = _MEMORY
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         args = [
             "pdftotext",
@@ -662,31 +675,33 @@ class Pdftotext(Parser):
         return Parsed(markdown=text)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class MarkItDown(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MarkItDown(SyncParser):
     """Parses Office documents, PDFs, HTML, and more with Microsoft's MarkItDown."""
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         from markitdown import MarkItDown as Converter
 
         return Parsed(markdown=str(Converter().convert(source).text_content))
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Anydoc(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Anydoc(SyncParser):
     """Parses Office, OpenDocument, RTF, EPUB, and CSV files with anydoc, fast and without models.
 
     Embedded images are left out, since anydoc renders them as their alternative text only.
     """
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         import anydoc
 
         return Parsed(markdown=anydoc.to_markdown(source))
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PdfInspector(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PdfInspector(SyncParser):
     """Parses PDFs with a text layer with pdf-inspector, layout aware and without OCR.
 
     Args:
@@ -699,6 +714,7 @@ class PdfInspector(Parser):
 
     page_markers: bool = False
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         import pdf_inspector
 
@@ -717,8 +733,8 @@ class PdfInspector(Parser):
         return Parsed(markdown=markdown)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PdfOxide(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PdfOxide(PdfOxideFields, SyncParser):
     """Parses PDFs with pdf_oxide, optionally running OCR on the pages without a text layer.
 
     Args:
@@ -730,20 +746,15 @@ class PdfOxide(Parser):
         threads: Threads of the OCR engine.
     """
 
-    preserve_layout: bool = False
-    detect_headings: bool = True
-    extract_assets: bool = True
-    ocr_models: tuple[Path, Path, Path] | None = None
-    threads: Annotated[int, RUNTIME] = 1
-
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         from ._pdf_oxide import parse
 
         return parse(source, self)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Kreuzberg(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Kreuzberg(SyncParser):
     """Parses more than 75 formats with Kreuzberg, running Tesseract OCR where needed.
 
     Args:
@@ -758,6 +769,7 @@ class Kreuzberg(Parser):
     quality_processing: bool = True
     extract_assets: bool = True
 
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         from kreuzberg import (
             ExtractionConfig,
@@ -778,7 +790,7 @@ class Kreuzberg(Parser):
                 language="+".join(self.ocr_languages),
                 tesseract_config=TesseractConfig(use_cache=False),
             ),
-            images=ImageExtractionConfig(inject_placeholders=True),  # pyright: ignore[reportCallIssue]  # ty: ignore[unknown-argument]
+            images=ImageExtractionConfig(),
         )
         result = extract_file_sync(source, config=config)
         markdown = str(result.content)
@@ -791,7 +803,9 @@ class Kreuzberg(Parser):
         assets: dict[str, Asset] = {}
 
         for image in result.images or []:
-            data: bytes = image["data"]  # pyright: ignore[reportTypedDictNotRequiredAccess]
+            if (data := image.get("data")) is None:
+                continue
+
             index = image.get("image_index", len(assets))
             format = image.get("format", "png")
             # Kreuzberg references each image by its index and original format.
@@ -805,14 +819,14 @@ class Kreuzberg(Parser):
             assets[name] = Asset(data=data, page=None if page is None else int(page))
             markdown = markdown.replace(reference, f"![]({name})")
 
-        return Parsed(markdown=markdown, assets=frozendict(assets))
+        return Parsed(markdown=markdown, assets=dict(assets))
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Docling(Parser):
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Docling(DoclingFields, SyncParser):
     """Parses Office documents, PDFs, images, and HTML with Docling, with layout and table models.
 
-    The two most recent converters are kept per process, since every one holds its own models.
+    Converters are shared per process by the settings that change their models, see `exar.ingest.resources`.
 
     Args:
         ocr: Whether to run OCR on PDFs and images.
@@ -835,17 +849,7 @@ class Docling(Parser):
         IncompleteConversion: When a page was not read in full, locally or by the `RemoteOcr` and Tesseract.
     """
 
-    ocr: bool = True
-    ocr_languages: tuple[str, ...] = ("eng",)
-    skip_ocr_with_text: bool = True
-    remote_ocr: RemoteOcr | None = None
-    extract_assets: bool = True
-    classify_assets: Annotated[bool, RUNTIME] = False
-    threads: Annotated[int, RUNTIME] = 1
-    batch_size: Annotated[int, RUNTIME] = 8
-    device: Annotated[Device, RUNTIME] = "cpu"
-    max_image_pixels: Annotated[int | None, RUNTIME] = None
-
+    @override
     def __call__(self, source: Path, /) -> Parsed:
         from ._docling import parse
 

@@ -7,8 +7,8 @@ import chonkie
 from chonkie.tokenizer import AutoTokenizer
 from chonkie.types import Chunk as ChonkieChunk
 
+from ..typing import Chunk
 from ._markdown import pieces
-from .model import Chunk
 from .resources import load
 
 
@@ -52,12 +52,11 @@ def chunk[**P](
 
 
 def _refinery(tokenizer: str, size: int) -> chonkie.OverlapRefinery:
-    # Chonkie keeps a tokenizer of its own as it is, which its annotations leave out.
-    return chonkie.OverlapRefinery(
-        tokenizer=load_tokenizer(tokenizer),  # pyright: ignore[reportArgumentType]  # ty: ignore[invalid-argument-type]
-        context_size=size,
-        method="suffix",
-    )
+    # The refinery loads the tokenizer of a name anew, so it takes the shared one instead.
+    refinery = chonkie.OverlapRefinery(context_size=size, method="suffix")
+    refinery.tokenizer = load_tokenizer(tokenizer)
+
+    return refinery
 
 
 def overlap(

@@ -11,17 +11,20 @@ the latter two of the `svg` and `heif` extras.
 """
 
 import io
+import tempfile
 import zlib
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from functools import cache, partial
 from pathlib import Path
+from types import MappingProxyType
 from xml.etree import ElementTree
 
 import PIL.Image
 from PIL import ImageOps, ImageSequence
 
-from .._lazy import extra_hint, require
+from .._lazy import EXTRAS
+from ..text import parse_xml
 from .model import (
     ANIMATED_MEDIA_TYPES,
     MAX_DIMENSION,
@@ -38,7 +41,6 @@ from .model import (
 __all__ = [
     "extract_pages",
     "normalize",
-    "parse_pages",
     "png",
     "render_pages",
     "sample_animation",
@@ -131,7 +133,7 @@ def _decoded(data: bytes, media_type: str) -> Generator[PIL.Image.Image]:
         exar.errors.MissingExtra: For a HEIF image without the `heif` extra.
     """
     if media_type in _HEIF_MEDIA_TYPES and not _heif_registered():
-        require("HEIF decoding", "heif")
+        EXTRAS.require("HEIF decoding", "heif")
 
     try:
         with PIL.Image.open(io.BytesIO(data)) as image:
@@ -167,7 +169,7 @@ def _svg_markup(data: bytes) -> str:
             if inflate.unconsumed_tail:
                 raise ValueError(f"SVG exceeds {_MAX_SVG_BYTES} bytes inflated")
 
-        root = ElementTree.fromstring(data)
+        root = parse_xml(data)
     except (zlib.error, ElementTree.ParseError) as error:
         raise ValueError(f"SVG could not be parsed: {error}") from error
 
@@ -181,7 +183,7 @@ def _svg_markup(data: bytes) -> str:
 
 def _render_svg(data: bytes, max_dimension: int) -> PIL.Image.Image:
     """Renders an SVG to fit a square of `max_dimension`, scaling a small one up, since it has no resolution of its own."""
-    with extra_hint("SVG rendering"):
+    with EXTRAS.hint("SVG rendering"):
         import resvg_py
 
     try:
@@ -195,13 +197,15 @@ def _render_svg(data: bytes, max_dimension: int) -> PIL.Image.Image:
 
 
 _JPEG = ("JPEG", "image/jpeg")
-_LOSSY = {
-    "JPEG": _JPEG,
-    "MPO": _JPEG,
-    "HEIF": _JPEG,
-    "AVIF": _JPEG,
-    "WEBP": ("WEBP", "image/webp"),
-}
+_LOSSY = MappingProxyType(
+    {
+        "JPEG": _JPEG,
+        "MPO": _JPEG,
+        "HEIF": _JPEG,
+        "AVIF": _JPEG,
+        "WEBP": ("WEBP", "image/webp"),
+    }
+)
 """The format and media type a lossy source is encoded in by its Pillow format, while any other becomes a PNG."""
 
 
@@ -366,7 +370,7 @@ def render_pages(
     Args:
         data: The document.
         media_type: Its media type, any other than a PDF is decoded by Pillow.
-        spec: The pages as for `parse_pages`, all if None.
+        spec: The 1-based pages, such as `"1,3,5-7"`, all if None.
         max_dimension: Pixels of the longer side of a page.
         max_pages: Pages that may be rendered at once.
         truncate: Whether a document of more pages than `max_pages` is cut to its first ones
@@ -504,7 +508,7 @@ def visual(
     Args:
         data: The encoded file.
         media_type: Its media type, such as from `exar.ingest.vision_media_type`.
-        pages: The pages of a PDF or TIFF as for `parse_pages`, all if None.
+        pages: The 1-based pages of a PDF or TIFF, such as `"1,3,5-7"`, all if None.
         max_pages: Pages that may be rendered at once.
         truncate: Whether a document of more pages than `max_pages` is cut to its first ones
             rather than refused, without a selection.
@@ -550,42 +554,47 @@ def visual(
 
 
 def sample_video(
-    path: Path, *, max_frames: int = MAX_FRAMES, max_dimension: int = MAX_DIMENSION
+    data: bytes, *, max_frames: int = MAX_FRAMES, max_dimension: int = MAX_DIMENSION
 ) -> Sample:
     """Samples about one frame per second from a video, at most `max_frames` spread evenly.
+
+    The decoder reads the bytes from a file in a private temporary directory, since the stubs of OpenCV have no typed reader for memory.
 
     Raises:
         ValueError: If the video cannot be decoded or has no duration.
     """
     import cv2
 
-    # One decoding thread per video bounds the CPU use of many concurrent videos.
-    capture = cv2.VideoCapture(str(path), cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder, "video")
+        path.write_bytes(data)
+        # One decoding thread per video bounds the CPU use of many concurrent videos.
+        capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG, [cv2.CAP_PROP_N_THREADS, 1])
 
-    try:
-        fps = capture.get(cv2.CAP_PROP_FPS)
-        count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
+        try:
+            fps = capture.get(cv2.CAP_PROP_FPS)
+            count = capture.get(cv2.CAP_PROP_FRAME_COUNT)
 
-        if not capture.isOpened() or fps <= 0 or count <= 0:
-            raise ValueError(f"Video {path.name!r} has no duration")
+            if not capture.isOpened() or fps <= 0 or count <= 0:
+                raise ValueError("The video has no duration")
 
-        duration = count / fps
-        wanted = max(1, min(max_frames, round(duration)))
-        frames: list[Frame] = []
+            duration = count / fps
+            wanted = max(1, min(max_frames, round(duration)))
+            frames: list[Frame] = []
 
-        for i in range(wanted):
-            timestamp = duration * (i + 0.5) / wanted
-            capture.set(cv2.CAP_PROP_POS_MSEC, timestamp * 1000)
-            ok, frame = capture.read()
+            for i in range(wanted):
+                timestamp = duration * (i + 0.5) / wanted
+                capture.set(cv2.CAP_PROP_POS_MSEC, timestamp * 1000)
+                ok, frame = capture.read()
 
-            if not ok:
-                raise ValueError(
-                    f"Video {path.name!r} has no frame at {timestamp:.3f}s"
+                if not ok:
+                    raise ValueError(f"The video has no frame at {timestamp:.3f}s")
+
+                image = PIL.Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                frames.append(
+                    Frame(timestamp=timestamp, data=still(image, max_dimension))
                 )
 
-            image = PIL.Image.fromarray(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
-            frames.append(Frame(timestamp=timestamp, data=still(image, max_dimension)))
-
-        return Sample(frames=tuple(frames), duration=duration)
-    finally:
-        capture.release()
+            return Sample(frames=tuple(frames), duration=duration)
+        finally:
+            capture.release()

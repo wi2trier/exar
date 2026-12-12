@@ -4,29 +4,29 @@ Each tool is a keyword-only dataclass like the measures of cbrkit: its fields ar
 and `tool` turns it into the plain function that agent frameworks register, with an effect of `"read"`.
 The `mounts` of the files are plain data, or a function of the run for a host that varies them per run,
 and the wording of a tool is data too: its `description` and the descriptions of its `arguments` replace the neutral defaults.
-Results are pydantic-ai `ToolReturn`s, the text for the model and the typed data for programs and clients.
-The tools need the `pydantic-ai` extra, and the ones that run a binary need it installed: `Ripgrep` needs `rg`, `Jq` needs `jq`.
+Results are `exar.typing.ToolResult`s, the text for the model and the typed data for programs and clients.
+The tools that run a binary need it installed: `Ripgrep` needs `rg`, `Jq` needs `jq`.
 
 - `Grep`: Finds the lines of files that match a pattern, with an `engine` that is pure Python (`Python`) or `rg` (`Ripgrep`).
 - `Jq`: Filters JSON documents with `jq` instead of reading them.
 - `Read`: Reads documents as numbered windows of lines within a budget of characters.
 - `Ls`: Lists the files and folders of a tree with their sizes and dates, by pattern or depth.
-- `file_tools`: The tools of a `FileMemory`.
+- `file_tools`: The tools of a `Mounted` memory.
 """
 
-from dataclasses import replace
+from copy import replace
 
-from ...errors import Conflict, Refused
-from ...memory import FileMemory, memory_tools
+from ..._tooling import as_tool, retry_refused
+from ...memory import Mounted, memory_tools
 from ...text import hint_suffix, limit_hints, replace_once
-from ...typing import Changes, Tool, Update
-from .. import as_tool, retry_on
+from ...typing import Tool, Update
 from .engines import (
+    GREP_ENGINES,
     AnyGrepEngine,
     GrepEngine,
-    GrepEngineKind,
     GrepLine,
     GrepMatch,
+    GrepQuery,
     Python,
     Ripgrep,
 )
@@ -34,36 +34,27 @@ from .grep import (
     BLOCK_SEP,
     GROUP_SEP,
     Grep,
-    GrepCaseSensitiveArg,
     GrepContextArg,
-    GrepGlobArg,
-    GrepLiteralArg,
-    GrepMaxResultsArg,
     GrepOutputMode,
-    GrepOutputModeArg,
     GrepPatternArg,
     format_matches,
 )
-from .jq import SHAPE_FILTER, Jq, JqFilePathsArg, JqFilterArg, JqResult
+from .jq import SHAPE_FILTER, Jq, JqResult
 from .ls import (
     DocumentSummary,
     Ls,
     LsMaxDepthArg,
-    LsMaxResultsArg,
     LsPathArg,
-    LsPatternsArg,
 )
 from .read import (
     DocumentRange,
     DocumentRead,
     Read,
-    ReadFilePathArg,
-    ReadLimitArg,
-    ReadsArg,
 )
 
 __all__ = [
     "BLOCK_SEP",
+    "GREP_ENGINES",
     "GROUP_SEP",
     "SHAPE_FILTER",
     "AnyGrepEngine",
@@ -71,32 +62,20 @@ __all__ = [
     "DocumentRead",
     "DocumentSummary",
     "Grep",
-    "GrepCaseSensitiveArg",
     "GrepContextArg",
     "GrepEngine",
-    "GrepEngineKind",
-    "GrepGlobArg",
     "GrepLine",
-    "GrepLiteralArg",
     "GrepMatch",
-    "GrepMaxResultsArg",
     "GrepOutputMode",
-    "GrepOutputModeArg",
     "GrepPatternArg",
+    "GrepQuery",
     "Jq",
-    "JqFilePathsArg",
-    "JqFilterArg",
     "JqResult",
     "Ls",
     "LsMaxDepthArg",
-    "LsMaxResultsArg",
     "LsPathArg",
-    "LsPatternsArg",
     "Python",
     "Read",
-    "ReadFilePathArg",
-    "ReadLimitArg",
-    "ReadsArg",
     "Ripgrep",
     "file_tools",
     "format_matches",
@@ -104,9 +83,11 @@ __all__ = [
 
 
 def file_tools(
-    memory: FileMemory, /, name: str = "files", max_results: int = 100
+    memory: Mounted, /, name: str = "files", max_results: int = 100
 ) -> list[Tool]:
     """The tools of `exar.memory.memory_tools` plus tools to list, grep, and edit files, named `<name>_list` and so on.
+
+    A write changes one file at a time, and only where its mount allows it.
 
     The `grep` is a `Grep` over the mounts of the memory.
 
@@ -116,8 +97,8 @@ def file_tools(
         max_results: Most keys that `list` returns.
 
     Examples:
-        >>> [tool.__name__ for tool in file_tools(FileMemory(mounts=[]))][3:]
-        ['files_list', 'files_grep', 'files_edit']
+        >>> [tool.__name__ for tool in file_tools(Mounted(mounts=[]))]
+        ['files_search', 'files_read', 'files_write', 'files_list', 'files_grep', 'files_edit']
     """
 
     async def list_(path: str | None = None) -> str:
@@ -142,7 +123,7 @@ def file_tools(
             old: Text to replace, which must occur exactly once.
             new: Replacement.
         """
-        with retry_on(Refused, Conflict, ValueError):
+        with retry_refused():
             document = (await memory.read([key])).get(key)
 
             if document is None:
@@ -154,7 +135,7 @@ def file_tools(
                 value=replace(document, text=text),
                 reason="Edited",
             )
-            await memory.write(Changes(items=[change]), expected={key: document})
+            await memory.write([change], expected={key: document})
 
         return f"Edited {key}."
 

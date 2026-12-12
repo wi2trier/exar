@@ -1,40 +1,45 @@
 """The selections and statements of `Sql` over SQLAlchemy, which is imported only when the tools are built or called."""
 
-import asyncio
+import logging
 import sqlite3
-import threading
 import time
 from collections.abc import Callable, Generator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from types import MappingProxyType
 from typing import Any
 
+import anyio.to_thread
 import sqlalchemy as sa
 from pydantic import TypeAdapter, ValidationError
-from pydantic_ai import ToolReturn
 from sqlalchemy.dialects.mysql.base import MySQLDialect
 from sqlalchemy.exc import NoSuchTableError, SQLAlchemyError
 from sqlalchemy.schema import CreateTable
 from sqlalchemy.sql import operators
 from sqlalchemy.sql.operators import OperatorType
 
+from .._shared.aio import shielded
+from ..errors import Retry
 from ..text import markdown_cell, markdown_table, truncate_line
-from . import Retry
+from ..typing import ToolResult
 from ._host import HostEngine
 from ._sql_model import Aggregate, Filter, Rows, Selection, SqlFields, Statement
-from .batch import tool_return
 
-_OPERATORS: Mapping[str, OperatorType] = {
-    "=": operators.eq,
-    "!=": operators.ne,
-    "<": operators.lt,
-    "<=": operators.le,
-    ">": operators.gt,
-    ">=": operators.ge,
-    "in": operators.in_op,
-    "like": operators.like_op,
-    "is_null": operators.is_,
-    "not_null": operators.is_not,
-}
+logger = logging.getLogger(__name__)
+
+_OPERATORS: Mapping[str, OperatorType] = MappingProxyType(
+    {
+        "=": operators.eq,
+        "!=": operators.ne,
+        "<": operators.lt,
+        "<=": operators.le,
+        ">": operators.gt,
+        ">=": operators.ge,
+        "in": operators.in_op,
+        "like": operators.like_op,
+        "is_null": operators.is_,
+        "not_null": operators.is_not,
+    }
+)
 """The SQLAlchemy operator of each operator of a `Filter`."""
 
 
@@ -50,6 +55,8 @@ def _limit_sqlite(
     deadline = time.monotonic() + timeout_seconds
     raw.set_progress_handler(lambda: time.monotonic() > deadline, 1000)
 
+    previous = conn.exec_driver_sql("PRAGMA query_only").scalar_one()
+
     if read_only:
         _ = conn.exec_driver_sql("PRAGMA query_only = ON")
 
@@ -57,48 +64,54 @@ def _limit_sqlite(
         raw.set_progress_handler(None, 0)
 
         if read_only:
-            _ = conn.exec_driver_sql("PRAGMA query_only = OFF")
+            _ = conn.exec_driver_sql(f"PRAGMA query_only = {int(previous)}")
 
     return undo
 
 
-def _limit_mysql(
-    engine: sa.Engine, conn: sa.Connection, timeout_seconds: float
+def _limit_session(
+    conn: sa.Connection, variable: str, value: float
 ) -> Callable[[], None]:
-    """Kills the statement of a MySQL connection that runs past the timeout, returns what disarms it.
+    """Sets a session variable of a MySQL or MariaDB connection, returns what restores its value for the next user of the pooled connection."""
+    previous = conn.exec_driver_sql(f"SELECT @@SESSION.{variable}").scalar_one()
+    statement = sa.text(f"SET SESSION {variable} = :value")
+    _ = conn.execute(statement, {"value": value})
 
-    MySQL bounds only a `SELECT` by `max_execution_time`, so a write is bounded from a second connection.
-    Disarming waits for a kill under way, so none reaches the next user of the pooled connection.
-    The id of the connection is kept with the pooled connection, so it is queried once per connection.
+    def restore() -> None:
+        _ = conn.execute(statement, {"value": previous})
+
+    return restore
+
+
+def _restoring(conn: sa.Connection, restore: Callable[[], None]) -> Callable[[], None]:
+    """`restore` that never raises, so it cannot replace the error of the statement it follows.
+
+    A connection that cannot be restored is invalidated, so the pool never hands it out with the changed settings.
     """
-    info = conn.connection.info
 
-    if (thread_id := info.get("mysql_connection_id")) is None:
-        thread_id = info["mysql_connection_id"] = int(
-            conn.exec_driver_sql("SELECT CONNECTION_ID()").scalar_one()
+    def safely() -> None:
+        try:
+            restore()
+        except Exception:
+            logger.warning(
+                "Dropping a connection whose session settings were not restored",
+                exc_info=True,
+            )
+            conn.invalidate()
+
+    return safely
+
+
+def _refuse_writes(dialect: str) -> None:
+    """Refuses a write on MySQL and MariaDB, whose timeout bounds a read alone, so a write could run unbounded.
+
+    Raises:
+        ValueError: If the dialect is MySQL or MariaDB.
+    """
+    if dialect in ("mysql", "mariadb"):
+        raise ValueError(
+            f"The {dialect} dialect has no timeout for writes, so its statements must be reads"
         )
-    lock = threading.Lock()
-    disarmed = threading.Event()
-
-    def kill() -> None:
-        with lock:
-            if disarmed.is_set():
-                return
-
-            with engine.connect() as killer:
-                _ = killer.exec_driver_sql(f"KILL QUERY {thread_id}")
-
-    timer = threading.Timer(timeout_seconds, kill)
-    timer.daemon = True
-    timer.start()
-
-    def disarm() -> None:
-        timer.cancel()
-
-        with lock:
-            disarmed.set()
-
-    return disarm
 
 
 @contextmanager
@@ -107,17 +120,18 @@ def _connection(
 ) -> Generator[sa.Connection]:
     """A connection in a transaction with a statement timeout, read-only unless it may `write`, rolled back unless committed.
 
-    PostgreSQL and MariaDB bound every statement on the server and MySQL its reads,
-    while its writes are killed from a second connection and SQLite aborts the statements itself.
+    PostgreSQL bounds every statement on the server, MySQL and MariaDB their reads alone, and SQLite aborts the statements itself.
 
     Raises:
-        ValueError: If the dialect has no read-only mode here.
+        ValueError: If the dialect has no read-only mode here, or a write is for MySQL or MariaDB.
         TypeError: If a SQLite connection is not driven by `sqlite3`.
     """
-    millis = int(timeout_seconds * 1000)
-    undo: Callable[[], None] = lambda: None
+    if write:
+        _refuse_writes(engine.dialect.name)
 
-    with engine.connect() as conn:
+    millis = int(timeout_seconds * 1000)
+
+    with engine.connect() as conn, ExitStack() as undo:
         match engine.dialect.name:
             case "postgresql":
                 if not write:
@@ -125,25 +139,22 @@ def _connection(
 
                 _ = conn.exec_driver_sql(f"SET LOCAL statement_timeout = {millis}")
             case "mysql" | "mariadb":
-                if not write:
-                    _ = conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+                _ = conn.exec_driver_sql("SET TRANSACTION READ ONLY")
 
                 if (
                     isinstance(engine.dialect, MySQLDialect)
                     and engine.dialect.is_mariadb
                 ):
-                    _ = conn.exec_driver_sql(
-                        f"SET SESSION max_statement_time = {timeout_seconds:f}"
+                    restore = _limit_session(
+                        conn, "max_statement_time", timeout_seconds
                     )
                 else:
-                    _ = conn.exec_driver_sql(
-                        f"SET SESSION max_execution_time = {millis}"
-                    )
+                    restore = _limit_session(conn, "max_execution_time", millis)
 
-                    if write:
-                        undo = _limit_mysql(engine, conn, timeout_seconds)
+                undo.callback(_restoring(conn, restore))
             case "sqlite":
-                undo = _limit_sqlite(conn, timeout_seconds, read_only=not write)
+                restore = _limit_sqlite(conn, timeout_seconds, read_only=not write)
+                undo.callback(_restoring(conn, restore))
             case dialect:
                 raise ValueError(f"The {dialect} dialect is not supported")
 
@@ -151,7 +162,6 @@ def _connection(
             yield conn
         finally:
             conn.rollback()
-            undo()
 
 
 def _markdown(
@@ -163,11 +173,14 @@ def _markdown(
     return markdown_table(columns, (map(cell, row) for row in rows), compact=True)
 
 
-def _rows(result: sa.CursorResult[Any], max_rows: int, clip: int) -> ToolReturn[Rows]:
+def _rows(
+    result: sa.CursorResult[*tuple[object, ...]], max_rows: int, clip: int
+) -> ToolResult[Rows]:
     """The rows of a result cut after `max_rows`, for the model as a Markdown table, or the count of rows a statement changed."""
     if not result.returns_rows:
-        return tool_return(
-            Rows(affected=result.rowcount), f"({result.rowcount} rows affected)"
+        return ToolResult(
+            data=Rows(affected=result.rowcount),
+            text=f"({result.rowcount} rows affected)",
         )
 
     fetched = result.fetchmany(max_rows + 1)
@@ -180,10 +193,16 @@ def _rows(result: sa.CursorResult[Any], max_rows: int, clip: int) -> ToolReturn[
         f"\n\n(cut at {max_rows} rows, narrow the selection)" if rows.truncated else ""
     )
 
-    return tool_return(rows, _markdown(rows.columns, rows.rows, clip) + cut)
+    return ToolResult(data=rows, text=_markdown(rows.columns, rows.rows, clip) + cut)
 
 
 def _sqlalchemy(engine: HostEngine) -> sa.Engine:
+    """The engine the host bound.
+
+    Raises:
+        exar.errors.Unbound: If no function is bound to the name.
+        TypeError: If the bound function returns something else than a `sqlalchemy.Engine`.
+    """
     bound = engine()
 
     if not isinstance(bound, sa.Engine):
@@ -192,13 +211,16 @@ def _sqlalchemy(engine: HostEngine) -> sa.Engine:
     return bound
 
 
-def check(engine: HostEngine) -> None:
-    """Checks that the driver of the dialect of the engine is installed.
+def check(engine: HostEngine, *, writes: bool) -> None:
+    """Checks that the driver of the dialect of the engine is installed and that it can run the writes the host declares.
 
     Raises:
-        ValueError: If the dialect has no usable driver.
+        ValueError: If the dialect has no usable driver or no timeout for `writes`.
     """
     dialect = _sqlalchemy(engine).dialect
+
+    if writes:
+        _refuse_writes(dialect.name)
 
     try:
         _ = dialect.import_dbapi()
@@ -238,21 +260,28 @@ async def _run[R](
 
             return done
 
+    running = anyio.to_thread.run_sync(blocking)
+
+    # a write returns once it committed or rolled back, even if the caller is cancelled
     try:
-        return await asyncio.to_thread(blocking)
+        return await (shielded(running) if write else running)
     except SQLAlchemyError as error:
         raise Retry(str(getattr(error, "orig", None) or error)) from error
 
 
-def _reflect(config: SqlFields, conn: sa.Connection, name: str) -> sa.Table:
-    """The allowed table or view *name* as the database describes it."""
+def _reflect(
+    config: SqlFields, conn: sa.Connection, name: str, *, resolve_fks: bool
+) -> sa.Table:
+    """The allowed table or view *name* as the database describes it, with the tables its foreign keys refer to if `resolve_fks`."""
     unknown = Retry(f"unknown table {name!r}, list the tables first.")
 
     if name not in config.tables:
         raise unknown
 
     try:
-        return sa.Table(name, sa.MetaData(), autoload_with=conn)
+        return sa.Table(
+            name, sa.MetaData(), autoload_with=conn, resolve_fks=resolve_fks
+        )
     except NoSuchTableError as error:
         raise unknown from error
 
@@ -273,12 +302,14 @@ async def describe(config: SqlFields, table: str) -> str:
     """The DDL of an allowed table or view in the dialect of the database, with its columns, primary key, and foreign keys."""
 
     def work(conn: sa.Connection) -> str:
-        return str(CreateTable(_reflect(config, conn, table)).compile(conn)).strip()
+        reflected = _reflect(config, conn, table, resolve_fks=True)
+
+        return str(CreateTable(reflected).compile(conn)).strip()
 
     return await _run(config, work)
 
 
-def _column(table: sa.Table, name: str) -> sa.Column[Any]:
+def _column(table: sa.Table, name: str) -> sa.Column[object]:
     try:
         return table.columns[name]
     except KeyError:
@@ -287,7 +318,7 @@ def _column(table: sa.Table, name: str) -> sa.Column[Any]:
         ) from None
 
 
-def _value(column: sa.Column[Any], value: object) -> object:
+def _value(column: sa.Column[object], value: object) -> object:
     """The value the model wrote for a column, a string parsed into the Python type of the column, such as a date."""
     if isinstance(value, list):
         return [_value(column, item) for item in value]
@@ -320,7 +351,7 @@ def _condition(table: sa.Table, condition: Filter) -> sa.ColumnElement[bool]:
     return column.operate(_OPERATORS[condition.op], value)
 
 
-def _aggregate(table: sa.Table, aggregate: Aggregate) -> sa.Label[Any]:
+def _aggregate(table: sa.Table, aggregate: Aggregate) -> sa.Label[object]:
     function = getattr(sa.func, aggregate.function)
     arguments = () if aggregate.column is None else (_column(table, aggregate.column),)
 
@@ -351,7 +382,7 @@ def build_select(table: sa.Table, selection: Selection) -> sa.Select[*tuple[Any,
             f"group by the returned columns {', '.join(ungrouped)} or aggregate them."
         )
 
-    def order(name: str) -> sa.ColumnElement[Any]:
+    def order(name: str) -> sa.ColumnElement[object]:
         return aliases[name] if name in aliases else _column(table, name)
 
     return (
@@ -372,11 +403,12 @@ def build_select(table: sa.Table, selection: Selection) -> sa.Select[*tuple[Any,
     )
 
 
-async def select(config: SqlFields, selection: Selection) -> ToolReturn[Rows]:
+async def select(config: SqlFields, selection: Selection) -> ToolResult[Rows]:
     """The rows of a selection, cut after its limit."""
 
-    def work(conn: sa.Connection) -> ToolReturn[Rows]:
-        statement = build_select(_reflect(config, conn, selection.table), selection)
+    def work(conn: sa.Connection) -> ToolResult[Rows]:
+        table = _reflect(config, conn, selection.table, resolve_fks=False)
+        statement = build_select(table, selection)
 
         return _rows(conn.execute(statement), selection.limit, config.max_cell_chars)
 
@@ -385,10 +417,10 @@ async def select(config: SqlFields, selection: Selection) -> ToolReturn[Rows]:
 
 async def run_statement(
     config: SqlFields, statement: Statement, values: dict[str, object]
-) -> ToolReturn[Rows]:
+) -> ToolResult[Rows]:
     """The rows a statement returns, or the count of rows it changed, committed if it writes."""
 
-    def work(conn: sa.Connection) -> ToolReturn[Rows]:
+    def work(conn: sa.Connection) -> ToolResult[Rows]:
         return _rows(
             conn.execute(sa.text(statement.sql), values),
             config.max_rows,

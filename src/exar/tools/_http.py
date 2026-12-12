@@ -1,14 +1,29 @@
 """The requests of `OpenApi` over HTTPX, which is imported only when the tools are built or called."""
 
 import json
+from collections.abc import Sequence
 from typing import NamedTuple
 from urllib.parse import quote
 
 from pydantic import JsonValue
 
-from . import Retry
+from ..errors import Retry
 from ._openapi import OpenApiFields, OpenApiParameter
-from .transport import Response, client_of, media_type, request
+from .transport import Response, media_type, request
+
+_HEAD_HEADERS = (
+    "content-type",
+    "content-length",
+    "content-language",
+    "content-disposition",
+    "last-modified",
+    "etag",
+    "cache-control",
+    "expires",
+    "accept-ranges",
+    "allow",
+)
+"""The headers a `HEAD` returns, which describe the resource, never cookies, credentials, or the servers in between."""
 
 
 def _text(value: JsonValue) -> str:
@@ -38,28 +53,13 @@ def _segment(parameter: OpenApiParameter, value: JsonValue) -> str:
 def _build(
     config: OpenApiFields,
     path: str,
-    parameters: list[OpenApiParameter],
+    parameters: Sequence[OpenApiParameter],
     arguments: dict[str, JsonValue],
 ) -> Request:
-    """The request of the arguments, which fails with `Retry` if they do not fit the parameters.
+    """The request of the arguments, which `checked_spec` has found to fit the parameters.
 
     A path parameter is required whatever the document says, as OpenAPI demands, and is a single segment.
     """
-    missing = [
-        parameter.name
-        for parameter in parameters
-        if (parameter.required or parameter.location == "path")
-        and arguments.get(parameter.name) is None
-    ]
-
-    if missing:
-        raise Retry(f"missing required arguments {', '.join(missing)}.")
-
-    if unknown := sorted(
-        arguments.keys() - {parameter.name for parameter in parameters} - {"body"}
-    ):
-        raise Retry(f"unknown arguments {', '.join(unknown)}.")
-
     given = [
         (parameter, value)
         for parameter in parameters
@@ -94,7 +94,7 @@ def _build(
 
 
 def _decode(config: OpenApiFields, method: str, response: Response) -> object:
-    """The response as JSON, text, or the headers of a `HEAD`, which fails with `Retry` on an error status.
+    """The response as JSON, text, or the headers of a `HEAD` that describe the resource, which fails with `Retry` on an error status.
 
     The body was streamed, so it is parsed from the bytes read, and a JSON body that does not parse is returned as text.
     """
@@ -104,7 +104,11 @@ def _decode(config: OpenApiFields, method: str, response: Response) -> object:
         raise Retry(f"HTTP {response.status}: {text}")
 
     if method == "HEAD":
-        return dict(response.headers)
+        return {
+            name: value
+            for name in _HEAD_HEADERS
+            if (value := response.headers.get(name)) is not None
+        }
 
     if response.truncated:
         return f"{text}\n\n(response cut at {config.max_response_bytes} bytes)"
@@ -122,7 +126,7 @@ async def send(
     config: OpenApiFields,
     method: str,
     path: str,
-    parameters: list[OpenApiParameter],
+    parameters: Sequence[OpenApiParameter],
     arguments: dict[str, JsonValue],
 ) -> object:
     """Sends a request built from the arguments and returns the response as JSON, text, or the headers of a `HEAD`.
@@ -130,9 +134,9 @@ async def send(
     A header the client of the host sets, such as its credentials, is never replaced by an argument of the model.
     """
     built = _build(config, path, parameters, arguments)
-    client = client_of(config.client)
+    client = config.client()
     response = await request(
-        config.client,
+        client,
         method,
         built.url,
         timeout_seconds=config.timeout_seconds,

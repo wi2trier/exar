@@ -1,24 +1,22 @@
 """Loads files as typed frames, which types what a file stores as text and guesses the header rows of a sheet."""
 
-import re
-import zipfile
-from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, replace
-from functools import lru_cache
-from io import BytesIO
-from itertools import chain
+from collections import Counter, OrderedDict
+from collections.abc import Callable, Hashable, Mapping, Sequence
+from copy import replace
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
+from threading import Lock
 
 import polars as pl
 
+from ..._shared.bounded import zip_size
+from ...errors import Retry
 from ...memory.mounts import Mount, entry_stat
-from .. import Retry
 from ..common import check_read_budget, read_bytes_or_retry, read_text_or_retry
 from ..formats import DELIMITERS
 from .result import HeaderGuess, QueriedTable, TextColumn
 
-__all__ = ["Source", "open_source", "polars_message"]
+__all__ = ["Budget", "Source", "open_source", "polars_message"]
 
 _LEADING_ZERO = r"^[+-]?0\d"
 """Zero-padded digits are an identifier (a zip code, an EAN), not a number."""
@@ -39,11 +37,11 @@ _EXACT_DIGITS = 15
 _UNPARSED_SAMPLE = 3
 """Distinct unparsable values named per column, enough to say what they are."""
 
-_UNNAMED = re.compile(r"(?:_duplicated_|__UNNAMED__)\d+|")
-"""How Polars names a header cell that is empty, in a spreadsheet or a CSV."""
+_UNNAMED_EXCEL = "__UNNAMED__"
+"""How Polars names a spreadsheet column whose header cell is blank, with the column index appended."""
 
-_CACHED_SOURCES = 16
-"""Loaded files kept for the next call, which asks about the same few files again and again."""
+_CACHED_BYTES = 512 * 2**20
+"""Memory that the loaded files kept for the next call may hold together."""
 
 _HEADER_SCAN = 10
 """Leading rows a header guess may span, past which they are data gone odd."""
@@ -153,11 +151,24 @@ def _label(cell: str | None) -> str | None:
     return (cell or "").strip() or None
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Budget:
+    """What a file may hold to be loaded, the fields of `exar.tools.table.Table` of the same names."""
+
+    max_chars: int
+    max_cells: int
+    max_columns: int
+    max_unpacked_bytes: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Source:
     """A loaded table, with what the loading discovered about it."""
 
     frame: pl.LazyFrame
+    labels: tuple[str | None, ...]
+    """Each column's name, None where its header cell was blank."""
+
     file_path: str = ""
     sheet: str | None = None
     sheets: tuple[str, ...] = ()
@@ -173,6 +184,11 @@ class Source:
     """The header rows the frame was loaded with, which a guess counts from."""
 
     header_guess: HeaderGuess | None = None
+    nested: tuple[str, ...] = ()
+    """The nested columns of a parquet file, which the frame leaves out."""
+
+    size: int = 0
+    """Bytes the loaded file holds in memory, the packed ones of a lazy scan."""
 
     @property
     def columns(self) -> tuple[str, ...]:
@@ -189,18 +205,28 @@ class Source:
             encoding=self.encoding,
             text_columns=self.text_columns,
             header_guess=self.header_guess,
+            nested=self.nested,
         )
 
 
-def _column_counts(name: str) -> Iterator[pl.Expr]:
-    """The value counts one text column is judged by, in a fixed order."""
+def _column_counts(name: str) -> pl.Expr:
+    """The value counts one text column is judged by, as a struct of its own named by the column.
+
+    Its fields are `total`, `padded` for the zero-padded values, and the values each coercion parses by its SQL dtype.
+    """
     text = _text(name)
     filled = _filled(text)
-    yield filled.sum()
-    yield (filled & text.str.contains(_LEADING_ZERO)).sum()
 
-    for coercion in _COERCIONS:
-        yield (filled & coercion.matches(text)).sum()
+    return pl.struct(
+        [
+            filled.sum().alias("total"),
+            (filled & text.str.contains(_LEADING_ZERO)).sum().alias("padded"),
+            *(
+                (filled & coercion.matches(text)).sum().alias(coercion.sql)
+                for coercion in _COERCIONS
+            ),
+        ]
+    ).alias(name)
 
 
 def _lead(name: str, coercion: _Coercion) -> pl.Expr:
@@ -222,7 +248,7 @@ def _lead(name: str, coercion: _Coercion) -> pl.Expr:
     return pl.when(unparsed.cum_sum().get(first) == unparsed.sum()).then(first)
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class _Leading:
     """What the first rows of a table say about where its header ends."""
 
@@ -301,7 +327,7 @@ def _header_guess(source: Source, leading: _Leading) -> HeaderGuess | None:
         return None
 
     rows = [
-        tuple(None if _UNNAMED.fullmatch(name) else name for name in source.columns),
+        source.labels,
         *leading.rows[:lead],
     ]
     filled = [sum(1 for cell in row if _label(cell)) for row in rows]
@@ -325,20 +351,17 @@ MAX_STRAY_TEXT = 5
 
 
 def _typed(
-    names: Sequence[str], counts: Sequence[int]
+    counts: Mapping[str, Mapping[str, int]],
 ) -> list[tuple[TextColumn, _Coercion]]:
-    """The best parsing dtype of each text column from the counts of `_column_counts`, none if nothing parses."""
-    stride = 2 + len(_COERCIONS)
+    """The best parsing dtype of each text column from its `_column_counts` by name, none if nothing parses."""
     typed: list[tuple[TextColumn, _Coercion]] = []
 
-    for index, name in enumerate(names):
-        base = index * stride
+    for name, count in counts.items():
         # One zero-padded value makes the whole column an identifier, so it is
         # neither retyped nor reported as a number a cast would recover.
-        padded = counts[base + 1]
         hits = [
-            0 if coercion.numeric and padded else counts[base + 2 + rank]
-            for rank, coercion in enumerate(_COERCIONS)
+            0 if coercion.numeric and count["padded"] else count[coercion.sql]
+            for coercion in _COERCIONS
         ]
         # ``max`` keeps the first of equal counts, so a whole number stays one.
         rank = max(range(len(hits)), key=hits.__getitem__)
@@ -349,7 +372,7 @@ def _typed(
         # table.  Nor is a model name such as `200` among `a4` and `a6`, so a
         # column counts as mixed only where its numbers outweigh its text, or
         # its text is a few stray cells such as header rows or an `N/A`.
-        unparsed = counts[base] - hits[rank]
+        unparsed = count["total"] - hits[rank]
 
         if not hits[rank] or (unparsed > hits[rank] and unparsed > MAX_STRAY_TEXT):
             continue
@@ -359,7 +382,7 @@ def _typed(
             name=name,
             dtype=coercion.sql,
             parsed=hits[rank],
-            total=counts[base],
+            total=count["total"],
         )
         typed.append((column, coercion))
 
@@ -390,17 +413,8 @@ def _coerce(source: Source) -> Source:
     if not names:
         return source
 
-    counts = (
-        frame.select(
-            expr.alias(str(position))
-            for position, expr in enumerate(
-                chain.from_iterable(_column_counts(name) for name in names)
-            )
-        )
-        .collect()
-        .row(0)
-    )
-    typed = _typed(names, counts)
+    counts = frame.select(map(_column_counts, names)).collect().row(0, named=True)
+    typed = _typed(counts)
     sampled, leading = _with_unparsed(frame, typed)
     text_columns = tuple(
         column for column, _ in sampled if source.report_complete or not column.complete
@@ -415,6 +429,16 @@ def _coerce(source: Source) -> Source:
         ),
         text_columns=text_columns,
         header_guess=_header_guess(source, leading),
+    )
+
+
+def _labelled(columns: Sequence[str], header: pl.DataFrame) -> tuple[str | None, ...]:
+    """The `columns` of a frame with None for each whose cell in the one-row `header`, read without names, is blank."""
+    cells = header.select(pl.all().cast(pl.String)).row(0)
+
+    return tuple(
+        column if _label(cell) else None
+        for column, cell in zip(columns, cells, strict=True)
     )
 
 
@@ -455,10 +479,18 @@ def _rehead(source: Source, above: int, below: int) -> Source:
                 f"skip_above_header={above} skips every row of '{source.file_path}'"
             )
 
+        labels = [_label(cell) for cell in cells.row(0)]
         names = _distinct(
-            [_label(cell) or f"__UNNAMED__{i}" for i, cell in enumerate(cells.row(0))]
+            [label or f"{_UNNAMED_EXCEL}{i}" for i, label in enumerate(labels)]
         )
         frame = frame.rename(dict(zip(columns, names, strict=True)))
+        source = replace(
+            source,
+            labels=tuple(
+                None if label is None else name
+                for label, name in zip(labels, names, strict=True)
+            ),
+        )
 
     return replace(
         source,
@@ -468,12 +500,90 @@ def _rehead(source: Source, above: int, below: int) -> Source:
     )
 
 
-def _load_excel(data: bytes, file_path: str, sheet: str | None) -> Source:
-    """Load one worksheet and retain the workbook's sheet names."""
+def _check_columns(file_path: str, columns: int, max_columns: int) -> None:
+    """Refuses a table of more columns than the budget allows, whose typing takes time quadratic in them.
+
+    Raises:
+        Retry: If the table holds too many columns.
+    """
+    if columns > max_columns:
+        raise Retry(
+            f"'{file_path}' is too wide to query here ({columns} columns, "
+            f"and one table may hold at most {max_columns})."
+        )
+
+
+def _check_cells(file_path: str, cells: int, max_cells: int) -> None:
+    """Refuses a table of more cells than the budget allows, known before it is decoded.
+
+    Raises:
+        Retry: If the table holds too many cells.
+    """
+    if cells > max_cells:
+        raise Retry(
+            f"'{file_path}' is too large to query here ({cells} cells, "
+            f"and one table may hold at most {max_cells})."
+        )
+
+
+def _load_parquet(data: bytes, file_path: str, budget: Budget) -> Source:
+    """A lazy scan of a parquet file, which decodes only the columns and row groups a step projects.
+
+    Run-length and dictionary encoding pack any number of cells into a few bytes,
+    so the rows its metadata declare times its columns are bounded before anything is decoded,
+    and a query over the decoded frame runs within the memory limit of DuckDB.
+    A nested column is left out, since a single row of it may unpack to any number of values, which no metadata bound.
+    """
+    frame = pl.scan_parquet(data)
+    schema = frame.collect_schema()
+    nested = tuple(name for name, dtype in schema.items() if dtype.is_nested())
+    rows: int = frame.select(pl.len()).collect().item()
+    _check_cells(file_path, rows * (len(schema) - len(nested)), budget.max_cells)
+
+    return Source(
+        frame=frame.drop(nested),
+        labels=tuple(name for name in schema if name not in nested),
+        file_path=file_path,
+        nested=nested,
+        size=len(data),
+    )
+
+
+def _check_workbook(data: bytes, file_path: str, budget: Budget) -> None:
+    """Refuses a zipped workbook, such as an xlsx, whose parts unpack to more bytes than the budget allows, before it is decoded.
+
+    A workbook that is no zip, such as an xls, is left to the check of its packed size.
+    A sparse sheet of a few packed bytes still decodes into a table of the cells that its farthest value reaches,
+    which only the cells of the decoded table bound, so a host that decodes untrusted workbooks runs the tool in a worker with a memory limit.
+
+    Raises:
+        Retry: If the workbook unpacks beyond the budget.
+    """
+    try:
+        unpacked = zip_size(data)
+    except ValueError:
+        return
+
+    if unpacked > budget.max_unpacked_bytes:
+        raise Retry(
+            f"'{file_path}' is too large to query here (it unpacks to {unpacked} bytes, "
+            f"and one workbook may unpack to at most {budget.max_unpacked_bytes})."
+        )
+
+
+def _load_excel(
+    data: bytes, file_path: str, sheet: str | None, budget: Budget
+) -> Source:
+    """Load one worksheet within the budget and retain the workbook's sheet names."""
     # Deferred, since only spreadsheets need it.
     import fastexcel
 
-    sheets = tuple(fastexcel.read_excel(data).sheet_names)
+    _check_workbook(data, file_path, budget)
+
+    try:
+        sheets = tuple(fastexcel.read_excel(data).sheet_names)
+    except fastexcel.FastExcelError as error:
+        raise Retry(f"could not read the table: {error}.") from error
 
     if sheet is not None and sheet not in sheets:
         raise Retry(
@@ -482,46 +592,34 @@ def _load_excel(data: bytes, file_path: str, sheet: str | None) -> Source:
         )
 
     name = sheet if sheet is not None else sheets[0]
-
-    # Excel has no lazy scan, but only the query result reaches the context.
     # Reading through Polars rather than off `book` narrows a column of whole
     # numbers back to an integer, which Excel stores as a double either way.
+    frame = pl.read_excel(data, sheet_name=name, infer_schema_length=None)
+    _check_cells(file_path, frame.height * frame.width, budget.max_cells)
+
     return Source(
-        frame=pl.read_excel(data, sheet_name=name, infer_schema_length=None).lazy(),
+        frame=frame.lazy(),
+        labels=tuple(
+            None if column.startswith(_UNNAMED_EXCEL) else column
+            for column in frame.columns
+        ),
         file_path=file_path,
         sheet=name,
         sheets=sheets,
+        size=int(frame.estimated_size()),
     )
 
 
-def _check_unpacked(data: bytes, file_path: str, max_chars: int) -> None:
-    """Refuses a zipped workbook, such as an xlsx, whose parts unpack to more bytes than the budget allows.
-
-    The sizes the zip declares are checked before it is decoded, since a zip bomb fits the budget packed.
-    A workbook that is no zip, such as an xls, is left to the check of its packed size.
-
-    Raises:
-        Retry: If the parts cannot fit.
-    """
-    try:
-        archive = zipfile.ZipFile(BytesIO(data))
-    except zipfile.BadZipFile:
-        return
-
-    with archive:
-        unpacked = sum(info.file_size for info in archive.infolist())
-
-    check_read_budget(file_path, unpacked, max_chars)
-
-
 def _load(
-    mount: Mount, local: str, file_path: str, sheet: str | None, max_chars: int
+    mount: Mount, local: str, file_path: str, sheet: str | None, budget: Budget
 ) -> Source:
     """Load the file at *local* of *mount* as a frame, however its format has to be read.
 
-    The file is read once through no symlink within the bytes *max_chars* allows, so every query reads it from memory.
-    Parquet stays a lazy scan of those bytes, so a query decodes only the columns and row groups it needs.
-    A delimited file is decoded whole within *max_chars*, every encoding alike,
+    The file is read once through no symlink within the bytes `max_chars` allows, so every query reads it from memory.
+    A parquet file holds at most `max_cells` cells, and a larger one is refused before it is decoded,
+    and a workbook or a delimited file as soon as it is decoded or parsed.
+    Every table holds at most `max_columns` columns, checked before its columns are typed.
+    A delimited file is decoded whole within `max_chars`, every encoding alike,
     and a larger one refused, then parsed once.
     """
     suffix = PurePosixPath(local).suffix.lower()
@@ -531,31 +629,40 @@ def _load(
             mount,
             local,
             file_path,
-            lambda size: check_read_budget(file_path, size, max_chars),
+            lambda size: check_read_budget(file_path, size, budget.max_chars),
         )
 
         if suffix == ".parquet":
-            return Source(frame=pl.scan_parquet(data), file_path=file_path)
+            return _load_parquet(data, file_path, budget)
 
-        _check_unpacked(data, file_path, max_chars)
+        return _load_excel(data, file_path, sheet, budget)
 
-        return _load_excel(data, file_path, sheet)
+    decoded = read_text_or_retry(mount, local, file_path, budget.max_chars)
 
-    decoded = read_text_or_retry(mount, local, file_path, max_chars)
-
-    if len(decoded.text) > max_chars:
+    if len(decoded.text) > budget.max_chars:
         raise Retry(
             f"'{file_path}' is too large to query here ({len(decoded.text)} characters, "
-            f"and one table may hold at most {max_chars})."
+            f"and one table may hold at most {budget.max_chars})."
         )
 
+    text = decoded.text.encode()
+    frame = pl.read_csv(text, separator=DELIMITERS[suffix], infer_schema=False)
+    header = pl.read_csv(
+        text,
+        separator=DELIMITERS[suffix],
+        has_header=False,
+        infer_schema=False,
+        n_rows=1,
+    )
+    _check_cells(file_path, frame.height * frame.width, budget.max_cells)
+
     return Source(
-        frame=pl.read_csv(
-            decoded.text.encode(), separator=DELIMITERS[suffix], infer_schema=False
-        ).lazy(),
+        frame=frame.lazy(),
+        labels=_labelled(frame.columns, header),
         file_path=file_path,
         encoding=decoded.encoding,
         report_complete=False,
+        size=int(frame.estimated_size()),
     )
 
 
@@ -566,7 +673,7 @@ def _open(
     sheet: str | None,
     above: int,
     below: int,
-    max_chars: int,
+    budget: Budget,
 ) -> Source:
     """Load, rehead, and retype the file.
 
@@ -574,28 +681,46 @@ def _open(
     than mid-query, and the query phase is left with only its own failures to report.
     """
     try:
-        return _coerce(
-            _rehead(_load(mount, local, file_path, sheet, max_chars), above, below)
-        )
+        loaded = _load(mount, local, file_path, sheet, budget)
+        _check_columns(file_path, len(loaded.columns), budget.max_columns)
+
+        return _coerce(_rehead(loaded, above, below))
 
     except pl.exceptions.PolarsError as exc:
         raise Retry(f"could not read the table: {polars_message(exc)}") from exc
 
 
-@lru_cache(maxsize=_CACHED_SOURCES)
-def _open_unchanged(
-    file_path: str,
-    mount: Mount,
-    local: str,
-    sheet: str | None,
-    above: int,
-    below: int,
-    max_chars: int,
-    mtime_ns: int,
-    size: int,
-) -> Source:
-    """`_open` of a local file, remembered for as long as its modification time and size stay."""
-    return _open(file_path, mount, local, sheet, above, below, max_chars)
+@dataclass(slots=True)
+class _Loaded:
+    """The files loaded lately, kept for the next call, which asks about the same few files again and again.
+
+    The least recently used go first once all of them hold more than `max_bytes` in memory.
+    """
+
+    max_bytes: int
+    _sources: OrderedDict[Hashable, Source] = field(default_factory=OrderedDict)
+    _lock: Lock = field(default_factory=Lock)
+
+    def get(self, key: Hashable, load: Callable[[], Source]) -> Source:
+        """The source of the key, loaded with `load` unless it is kept."""
+        with self._lock:
+            if (source := self._sources.get(key)) is not None:
+                self._sources.move_to_end(key)
+
+                return source
+
+        source = load()
+
+        with self._lock:
+            self._sources[key] = source
+
+            while sum(kept.size for kept in self._sources.values()) > self.max_bytes:
+                _ = self._sources.popitem(last=False)
+
+        return source
+
+
+_LOADED = _Loaded(max_bytes=_CACHED_BYTES)
 
 
 def open_source(
@@ -605,25 +730,20 @@ def open_source(
     sheet: str | None,
     above: int,
     below: int,
-    max_chars: int,
+    budget: Budget,
 ) -> Source:
     """Load, rehead, and retype the file, as `_open` does, reusing an earlier load of a file that did not change.
 
-    The modification time and size key the reuse, and a file that is gone meanwhile is refused with `Retry`.
+    The modification time, change time, size, and inode key the reuse, so a replaced file or changed permissions load again, and a file that is gone meanwhile is refused with `Retry`.
     """
     status = entry_stat(mount.root() / local)
 
     if status is None:
         raise Retry(f"'{file_path}' cannot be read.")
 
-    return _open_unchanged(
-        file_path,
-        mount,
-        local,
-        sheet,
-        above,
-        below,
-        max_chars,
-        status.st_mtime_ns,
-        status.st_size,
+    key = (file_path, mount, local, sheet, above, below, budget)
+
+    return _LOADED.get(
+        (*key, status.st_mtime_ns, status.st_ctime_ns, status.st_size, status.st_ino),
+        lambda: _open(*key),
     )

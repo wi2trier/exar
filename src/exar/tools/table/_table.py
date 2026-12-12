@@ -1,33 +1,41 @@
 """The queries of `Table`, which need the `table` extra and are imported only when the tool is built or called."""
 
-import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import MappingProxyType
 
+import anyio
+import anyio.to_thread
 import duckdb
 import polars as pl
-from pydantic_ai import ToolReturn
 
+from ..._shared.aio import gather, task_group
+from ...errors import Retry
 from ...memory.mounts import Mount, current
 from ...text import LineClip, hint_suffix, markdown_cell, markdown_table
-from .. import BatchData, Retry
-from ..batch import BatchShare, serve_batch, tool_return
+from ...typing import ToolResult
+from ..batch import BatchData, BatchShare, serve_batch
 from ..common import line_clip, resolve_file_or_retry
 from ..formats import TABULAR_SUFFIXES
 from ._fields import TableFields
-from .frames import Source, open_source
+from .frames import Budget, Source, open_source
 from .hints import failure_message, result_hints, table_preamble
 from .result import TableResult, relation_name
 
-_LOCKED_DOWN: dict[str, str | bool | int | float | list[str]] = {
-    "enable_external_access": False,
-    "autoinstall_known_extensions": False,
-    "autoload_known_extensions": False,
-    "allow_community_extensions": False,
-    "python_enable_replacements": False,
-}
+_LOCKED_DOWN: Mapping[str, str | bool] = MappingProxyType(
+    {
+        "enable_external_access": False,
+        "autoinstall_known_extensions": False,
+        "autoload_known_extensions": False,
+        "allow_community_extensions": False,
+        "python_enable_replacements": False,
+        # DuckDB allows its temporary directory despite `enable_external_access`, so no query spills to disk.
+        "temp_directory": "",
+        # The default secret directory is below the home of the user, which the settings and errors would reveal.
+        "secret_directory": "/nonexistent",
+    }
+)
 """What a query connection may not do: read or write files, load extensions, or see Python variables by name."""
 
 
@@ -65,7 +73,7 @@ def _connect(
 
 
 def _render(
-    values: Sequence[tuple[Any, ...]],
+    values: Sequence[tuple[object, ...]],
     columns: tuple[str, ...],
     lines: list[str],
     clip: LineClip,
@@ -92,7 +100,7 @@ def _run(
     limit: int,
     full_lines: bool,
     subject: int,
-) -> ToolReturn[TableResult]:
+) -> ToolResult[TableResult]:
     """Run the query over the registered frames and render what it returned.
 
     Every file is registered whether or not the query names it, so a join
@@ -145,7 +153,7 @@ def _run(
         result_hints(result, query, clip, table.max_named_columns)
     )
 
-    return tool_return(result, text)
+    return ToolResult(data=result, text=text)
 
 
 def _answer(
@@ -156,7 +164,7 @@ def _answer(
     limit: int,
     full_lines: bool,
     subject: int,
-) -> ToolReturn[TableResult]:
+) -> ToolResult[TableResult]:
     """Run one query, or describe the *subject* table when there is none, with DuckDB's errors as retries."""
     try:
         return _run(table, connection, sources, query, limit, full_lines, subject)
@@ -181,28 +189,50 @@ async def _bounded(
     limit: int,
     full_lines: bool,
     subject: int = 0,
-) -> ToolReturn[TableResult]:
-    """`_answer` on a connection of its own, interrupted once the timeout passes or the call is cancelled."""
+) -> ToolResult[TableResult]:
+    """`_answer` on a connection of its own, interrupted once the timeout passes or the call is cancelled.
+
+    Interrupting is what stops DuckDB, and the thread is awaited to its end, so it ends before the connection closes.
+    The caller waits in the task group, where its cancellation, a native one of asyncio too, cancels the watchdog,
+    which interrupts the query, while the answer waits on for its thread, whose outcome a cancellation of the caller overrides.
+    """
+    outcome: list[ToolResult[TableResult] | Exception] = []
+
     with _connect(frames, table.threads, table.memory_limit) as connection:
-        work = asyncio.ensure_future(
-            asyncio.to_thread(
-                _answer, table, connection, sources, query, limit, full_lines, subject
-            )
-        )
 
-        # Interrupting is what stops DuckDB, so the thread ends before the connection closes.
-        try:
-            return await asyncio.wait_for(asyncio.shield(work), table.timeout_seconds)
-
-        except TimeoutError:
-            connection.interrupt()
-
-            return await work
-
-        finally:
-            if not work.done():
+        async def watchdog() -> None:
+            try:
+                await anyio.sleep(table.timeout_seconds)
+            finally:
                 connection.interrupt()
-                _ = await asyncio.wait([work])
+
+        async def answer() -> None:
+            try:
+                outcome.append(
+                    await anyio.to_thread.run_sync(
+                        _answer,
+                        table,
+                        connection,
+                        sources,
+                        query,
+                        limit,
+                        full_lines,
+                        subject,
+                    )
+                )
+            except Exception as error:  # noqa: BLE001, raised once the caller is known not to be cancelled
+                outcome.append(error)
+            finally:
+                group.cancel_scope.cancel()
+
+        async with task_group() as group:
+            group.start_soon(watchdog)
+            group.start_soon(answer)
+
+    if isinstance(result := outcome[0], Exception):
+        raise result
+
+    return result
 
 
 async def query_tables(
@@ -214,7 +244,7 @@ async def query_tables(
     skip_below_header: int,
     limit: int,
     full_lines: bool,
-) -> ToolReturn[BatchData[TableResult]]:
+) -> ToolResult[BatchData[TableResult]]:
     """Loads the tables once and runs every query over them, or describes each table without queries."""
     mounts = current(table.mounts)
     resolved: list[tuple[str, Mount, str]] = []
@@ -230,37 +260,39 @@ async def query_tables(
 
         resolved.append((path, mount, local))
 
+    budget = Budget(
+        max_chars=table.max_document_chars,
+        max_cells=table.max_cells,
+        max_columns=table.max_columns,
+        max_unpacked_bytes=table.max_unpacked_bytes,
+    )
     # Polars releases the GIL, but the calls still block, so they stay off
     # the event loop, where the queries of one batch overlap.  The files
     # are loaded and retyped once, and every query runs against what they
     # turned out to be.
     sources = tuple(
-        await asyncio.gather(
-            *(
-                asyncio.to_thread(
-                    open_source,
-                    path,
-                    mount,
-                    local,
-                    sheet,
-                    skip_above_header,
-                    skip_below_header,
-                    table.max_document_chars,
-                )
-                for path, mount, local in resolved
-            )
+        await gather(
+            lambda item: anyio.to_thread.run_sync(
+                open_source,
+                *item,
+                sheet,
+                skip_above_header,
+                skip_below_header,
+                budget,
+            ),
+            resolved,
         )
     )
 
     # Every query reads the same frames, collected once for the call.
-    frames = await asyncio.to_thread(
+    frames = await anyio.to_thread.run_sync(
         lambda: [source.frame.collect() for source in sources]
     )
 
-    async def describe(index: int, _share: BatchShare) -> ToolReturn[TableResult]:
+    async def describe(index: int, _share: BatchShare) -> ToolResult[TableResult]:
         return await _bounded(table, frames, sources, None, limit, full_lines, index)
 
-    async def run(query: str, _share: BatchShare) -> ToolReturn[TableResult]:
+    async def run(query: str, _share: BatchShare) -> ToolResult[TableResult]:
         return await _bounded(table, frames, sources, query, limit, full_lines)
 
     if queries is None:

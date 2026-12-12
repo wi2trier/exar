@@ -7,10 +7,14 @@ with the wording a host can extend through a `Hint`.
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from stat import S_ISDIR, S_ISREG
-from typing import Annotated, Literal
+from types import TracebackType
+from typing import Annotated, Literal, Protocol
 
+import anyio
+from anyio.lowlevel import RunVar
 from pydantic import Field
 
+from ..errors import Retry
 from ..memory.mounts import Mount, entry_stat, resolve, targets
 from ..text import (
     MAX_BYTES_PER_CHAR,
@@ -23,16 +27,14 @@ from ..text import (
     os_reason,
     plural,
 )
-from . import Retry
 
 __all__ = [
     "DEFAULT_EXCLUDE_DIRS",
     "MAX_DOCUMENT_CHARS",
     "FullLinesArg",
     "Hint",
-    "IncludeIgnoredArg",
-    "OffsetArg",
     "Refusal",
+    "WorkerLimiter",
     "check_read_budget",
     "excluded_dirs",
     "is_in_excluded_dir",
@@ -60,6 +62,43 @@ DEFAULT_EXCLUDE_DIRS: tuple[str, ...] = (
 
 MAX_DOCUMENT_CHARS = 5_000_000
 """Default cap on the characters of one document a tool decodes whole."""
+
+DEFAULT_WORKERS = 4
+"""Default number of calls of a heavy tool that work at once, which its limiter allows."""
+
+
+class WorkerLimiter:
+    """Bounds the calls of heavy tools at once, as an `anyio.CapacityLimiter` of its own in each event loop that uses it.
+
+    A `CapacityLimiter` belongs to the loop that first uses it,
+    so a host with several loops or threads would break on one shared by its tools.
+    A heavy tool has one of its own, which bounds its calls only, and tools bound together are given one limiter.
+    """
+
+    def __init__(self, total_tokens: int = DEFAULT_WORKERS) -> None:
+        self._total_tokens = total_tokens
+        self._limiter = RunVar[anyio.CapacityLimiter]("worker_limiter")
+
+    def _current(self) -> anyio.CapacityLimiter:
+        try:
+            return self._limiter.get()
+        except LookupError:
+            limiter = anyio.CapacityLimiter(self._total_tokens)
+            self._limiter.set(limiter)
+
+            return limiter
+
+    async def __aenter__(self) -> None:
+        await self._current().acquire()
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self._current().release()
+
 
 IncludeIgnoredArg = Annotated[
     bool,
@@ -89,11 +128,14 @@ OffsetArg = Annotated[
 type Refusal = Literal["directory", "format", "binary", "media"]
 """What a tool refused: a directory where a file is needed, a file of a format it does not take, a glob or file of binary files, or a file that cannot be shown."""
 
-type Hint = Callable[[Refusal, str], str]
-"""What a host adds to a refusal of a path, such as the tool to use instead, starting with a space, empty for none.
 
-The refusal of a file that cannot be shown ends with a full stop unless the hint replaces it.
-"""
+class Hint(Protocol):
+    """What a host adds to a refusal of a path, such as the tool to use instead, starting with a space, empty for none.
+
+    The refusal of a file that cannot be shown ends with a full stop unless the hint replaces it.
+    """
+
+    def __call__(self, refusal: Refusal, path: str, /) -> str: ...
 
 
 def no_hint(refusal: Refusal, path: str, /) -> str:
@@ -181,7 +223,7 @@ def refuse_nul(path: str, /) -> None:
         >>> refuse_nul("a/b.md")
         >>> refuse_nul("a\x00b.md")
         Traceback (most recent call last):
-        exar.tools.Retry: 'a\x00b.md' holds a NUL byte, which no file name can.
+        exar.errors.Retry: 'a\x00b.md' holds a NUL byte, which no file name can.
     """
     if "\0" in path:
         raise Retry(f"{path!r} holds a NUL byte, which no file name can.")

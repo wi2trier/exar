@@ -1,12 +1,20 @@
+import asyncio
 import zipfile
 from pathlib import Path
 
 import pytest
 
-from exar.helpers import get_name
+from exar.errors import Retry
+from exar.helpers import effect_of, get_name
 from exar.memory import Mount
-from exar.tools import ItemFailure, Retry, effect_of
+from exar.tools import ItemFailure
 from exar.tools.table import Table
+
+
+def ok[R](item: R | ItemFailure) -> R:
+    assert not isinstance(item, ItemFailure)
+
+    return item
 
 
 def table(path: Path) -> Table:
@@ -18,28 +26,26 @@ async def test_table(tmp_path: Path) -> None:
     (tmp_path / "a.md").write_text("no table")
     tool = table(tmp_path)
 
-    described = await tool(["a.csv"])
-    assert described.metadata[0].columns == ("region", "amount")
-    assert described.metadata[0].total_rows == 3
-    assert "amount: VARCHAR" in str(described.return_value)
-    assert "mixed text, wrap in TRY_CAST" in str(described.return_value)
+    described = await tool.run(["a.csv"])
+    assert ok(described.data[0]).columns == ("region", "amount")
+    assert ok(described.data[0]).total_rows == 3
+    assert "amount: VARCHAR" in str(described.text)
+    assert "mixed text, wrap in TRY_CAST" in str(described.text)
 
-    answered = await tool(
+    answered = await tool.run(
         ["a.csv"],
         [
             "SELECT region, SUM(TRY_CAST(amount AS DOUBLE)) AS n FROM t GROUP BY region ORDER BY region",
             "SELECT nope FROM t",
         ],
     )
-    rows, failure = answered.metadata
-    assert rows.rows == (("EU", "5.0"), ("US", "7.0"))
+    rows, failure = answered.data
+    assert ok(rows).rows == (("EU", "5.0"), ("US", "7.0"))
     assert isinstance(failure, ItemFailure)
-    assert "==> SELECT nope FROM t <==\nfailed: query failed" in str(
-        answered.return_value
-    )
+    assert "==> SELECT nope FROM t <==\nfailed: query failed" in str(answered.text)
 
     with pytest.raises(Retry, match="not a tabular file"):
-        await tool(["a.md"])
+        await tool.run(["a.md"])
 
     for query in (
         "SELECT * FROM read_csv('a.csv')",
@@ -51,12 +57,17 @@ async def test_table(tmp_path: Path) -> None:
         with pytest.raises(
             Retry, match="disabled|Cannot change configuration|Permission"
         ):
-            await tool(["a.csv"], [query])
+            await tool.run(["a.csv"], [query])
 
-    allowed = await tool(["a.csv"], ["SELECT 'read_only' AS read_count FROM t LIMIT 1"])
-    assert allowed.metadata[0].rows == (("read_only",),)
+    allowed = await tool.run(
+        ["a.csv"], ["SELECT 'read_only' AS read_count FROM t LIMIT 1"]
+    )
+    assert ok(allowed.data[0]).rows == (("read_only",),)
 
-    assert (get_name(tool.tool()), effect_of(tool.tool())) == ("query_table", "read")
+    assert (get_name(tool.tool()), effect_of(tool.tool())) == (
+        "query_table",
+        "read",
+    )
 
 
 async def test_table_hints_name_only_mixed_columns(tmp_path: Path) -> None:
@@ -66,13 +77,41 @@ async def test_table_hints_name_only_mixed_columns(tmp_path: Path) -> None:
     )
     tool = table(tmp_path)
 
-    assert "mixed text" not in str((await tool(["cars.csv"])).return_value)
+    assert "mixed text" not in str((await tool.run(["cars.csv"])).text)
 
     with pytest.raises(Retry) as failed:
-        await tool(["cars.csv"], ["SELECT nope, make FROM t"])
+        await tool.run(["cars.csv"], ["SELECT nope, make FROM t"])
 
     assert "Table t has the columns: make, price." in str(failed.value)
     assert "TRY_CAST" not in str(failed.value)
+
+
+async def test_table_guesses_the_header_rows_above_a_blank_header_cell(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.csv").write_text(
+        "Title,,\n,,\nname,,qty\nA,x,1\nB,y,2\nC,z,3\nD,w,4\n"
+    )
+
+    text = str((await table(tmp_path).run(["a.csv"])).text)
+
+    assert (
+        "skip_above_header=2, skip_below_header=0 to name the columns: name, qty"
+        in text
+    )
+
+
+async def test_table_quotes_hints_by_the_tokens_of_the_query(tmp_path: Path) -> None:
+    (tmp_path / "a.csv").write_text("Menge (kg),id\n1,2\n")
+    tool = table(tmp_path)
+
+    with pytest.raises(Retry, match=r"as in `SELECT \"Menge \(kg\)\" FROM t`"):
+        await tool.run(["a.csv"], ["SELECT Menge (kg) FROM t"])
+
+    with pytest.raises(Retry) as failed:
+        await tool.run(["a.csv"], ['SELECT "Menge (kg)", nope FROM t'])
+
+    assert "double-quoted" not in str(failed.value)
 
 
 async def test_table_interrupts_a_slow_query(tmp_path: Path) -> None:
@@ -80,7 +119,23 @@ async def test_table_interrupts_a_slow_query(tmp_path: Path) -> None:
     tool = Table(mounts=[Mount(source=tmp_path)], timeout_seconds=0.5)
 
     with pytest.raises(Retry, match="took longer than 0.5 seconds"):
-        await tool(["a.csv"], ["SELECT count(*) FROM t, t AS u, t AS v"])
+        await tool.run(["a.csv"], ["SELECT count(*) FROM t, t AS u, t AS v"])
+
+
+async def test_a_cancelled_query_is_interrupted_before_its_connection_closes(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.csv").write_text("n\n" + "\n".join(map(str, range(5000))))
+    tool = table(tmp_path)
+    # cancelled natively, as pydantic-ai cancels the task of a tool
+    query = asyncio.ensure_future(
+        tool.run(["a.csv"], ["SELECT count(*) FROM t, t AS u, t AS v"])
+    )
+    await asyncio.sleep(0.5)
+    _ = query.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(query, 5)
 
 
 async def test_table_coercion(tmp_path: Path) -> None:
@@ -90,7 +145,7 @@ async def test_table_coercion(tmp_path: Path) -> None:
         f"{'1' * 41},1.5\n"
         "2024-01-02T10:00:00Z,2024-01-02 10:00:00,+4915112346,1E3,NaN,2,2\n"
     )
-    result = (await table(tmp_path)(["a.csv"])).metadata[0]
+    result = ok((await table(tmp_path).run(["a.csv"])).data[0])
 
     assert dict(zip(result.columns, result.dtypes, strict=True)) == {
         "aware": "TIMESTAMP WITH TIME ZONE",
@@ -108,9 +163,22 @@ async def test_table_refuses_a_delimited_file_beyond_its_budget(tmp_path: Path) 
     tool = Table(mounts=[Mount(source=tmp_path)], max_document_chars=20)
 
     with pytest.raises(Retry, match="too large"):
-        await tool(["a.csv"])
+        await tool.run(["a.csv"])
 
-    assert "decoded from" in str((await table(tmp_path)(["a.csv"])).return_value)
+    assert "decoded from" in str((await table(tmp_path).run(["a.csv"])).text)
+
+
+async def test_table_reads_a_workbook_with_an_empty_column(tmp_path: Path) -> None:
+    xlsxwriter = pytest.importorskip("xlsxwriter")
+
+    with xlsxwriter.Workbook(tmp_path / "gap.xlsx") as book:
+        sheet = book.add_worksheet()
+        sheet.write_row(0, 0, ["a", None, "c"])
+        sheet.write_row(1, 0, [1, None, 3])
+
+    described = await table(tmp_path).run(["gap.xlsx"])
+
+    assert ok(described.data[0]).columns == ("a", "c")
 
 
 async def test_table_refuses_a_workbook_that_unpacks_beyond_its_budget(
@@ -119,7 +187,113 @@ async def test_table_refuses_a_workbook_that_unpacks_beyond_its_budget(
     with zipfile.ZipFile(tmp_path / "bomb.xlsx", "w", zipfile.ZIP_DEFLATED) as archive:
         archive.writestr("xl/worksheets/sheet1.xml", b"\0" * 1_000_000)
 
-    tool = Table(mounts=[Mount(source=tmp_path)], max_document_chars=10_000)
+    tool = Table(mounts=[Mount(source=tmp_path)], max_unpacked_bytes=10_000)
 
-    with pytest.raises(Retry, match="too large"):
-        await tool(["bomb.xlsx"])
+    with pytest.raises(Retry, match="unpacks to 1000000 bytes"):
+        await tool.run(["bomb.xlsx"])
+
+
+async def test_table_refuses_tables_that_decode_beyond_their_budget(
+    tmp_path: Path,
+) -> None:
+    pl = pytest.importorskip("polars")
+    rows = "".join(
+        f'<row r="{n}"><c r="A{n}"><v>{n}</v></c><c r="B{n}"><v>{n}</v></c></row>'
+        for n in range(1, 1502)
+    )
+    sheet = (
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f"<sheetData>{rows}</sheetData></worksheet>"
+    )
+
+    with zipfile.ZipFile(tmp_path / "dense.xlsx", "w") as archive:
+        archive.writestr(
+            "[Content_Types].xml",
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/></Types>',
+        )
+        archive.writestr(
+            "_rels/.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        )
+        archive.writestr(
+            "xl/workbook.xml",
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            '<sheets><sheet name="s" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        archive.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
+
+    with zipfile.ZipFile(tmp_path / "binary.xlsb", "w") as archive:
+        archive.writestr("xl/workbook.bin", b"")
+
+    pl.DataFrame({"a": [7] * 5000}).write_parquet(tmp_path / "long.parquet")
+    pl.DataFrame({"id": [1], "tags": [[1, 2]]}).write_parquet(
+        tmp_path / "nested.parquet"
+    )
+    tool = Table(mounts=[Mount(source=tmp_path)], max_cells=2000)
+
+    for name, reason in [
+        ("dense.xlsx", "3000 cells"),
+        ("long.parquet", "5000 cells"),
+    ]:
+        with pytest.raises(Retry, match=reason):
+            await tool.run([name])
+
+    with pytest.raises(Retry, match="could not read the table"):
+        await tool.run(["binary.xlsb"])
+
+    nested = await tool.run(["nested.parquet"], ["SELECT * FROM t"])
+    assert ok(nested.data[0]).columns == ("id",)
+    assert "nested columns left out: tags" in str(nested.text)
+
+    (tmp_path / "wide.csv").write_text("a,b,c\n1,2,3\n")
+
+    with pytest.raises(Retry, match="3 columns"):
+        await Table(mounts=[Mount(source=tmp_path)], max_columns=2).run(["wide.csv"])
+
+    with pytest.raises(Retry, match="3 cells"):
+        await Table(mounts=[Mount(source=tmp_path)], max_cells=2).run(["wide.csv"])
+
+
+def test_queries_reach_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    from exar.tools.table._table import _connect
+
+    monkeypatch.chdir(tmp_path)
+
+    with (
+        _connect([], 1, "64MB") as connection,
+        pytest.raises(duckdb.PermissionException),
+    ):
+        _ = connection.execute("COPY (SELECT 1) TO '.tmp/planted.csv'")
+
+
+def test_queries_reveal_no_home() -> None:
+    pytest.importorskip("duckdb")
+    from exar.tools.table._table import _connect
+
+    with _connect([], 1, "64MB") as connection:
+        directory = connection.execute("SELECT current_setting('secret_directory')")
+
+        assert directory.fetchone() == ("/nonexistent",)
+
+
+async def test_table_reloads_a_replaced_file(tmp_path: Path) -> None:
+    tool = table(tmp_path)
+    (tmp_path / "a.csv").write_text("n\n1\n")
+    first = await tool.run(["a.csv"], ["SELECT n FROM t"])
+    (tmp_path / "b.csv").write_text("n\n2\n")
+    (tmp_path / "b.csv").replace(tmp_path / "a.csv")
+    second = await tool.run(["a.csv"], ["SELECT n FROM t"])
+
+    assert ok(first.data[0]).rows == (("1",),)
+    assert ok(second.data[0]).rows == (("2",),)

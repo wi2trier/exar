@@ -1,11 +1,11 @@
-"""Data of ingestion: parsed documents, the images they contain, their chunks, the images decoded from media, and the defaults and media types of decoding."""
+"""Data of media ingestion: the images decoded from media, and the defaults and media types of decoding, see `exar.typing` for parsed documents and their chunks."""
 
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from enum import StrEnum
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 
-from ..helpers import frozendict
+from ..typing import Asset, Parsed
 
 __all__ = [
     "ANIMATED_MEDIA_TYPES",
@@ -16,14 +16,9 @@ __all__ = [
     "MAX_PAGES",
     "PAGED_MEDIA_TYPES",
     "VISION_MEDIA_TYPES",
-    "Asset",
-    "AssetRole",
-    "BBox",
-    "Chunk",
     "Frame",
     "Media",
     "PageImage",
-    "Parsed",
     "Sample",
     "Visual",
     "binary_media_type",
@@ -41,7 +36,7 @@ MAX_FRAMES = 8
 MAX_DIMENSION = 1024
 """Default of the longest side of a rendered page or sampled frame in pixels."""
 
-VISION_MEDIA_TYPES: frozendict[str, str] = frozendict(
+VISION_MEDIA_TYPES: Mapping[str, str] = MappingProxyType(
     {
         ".pdf": "application/pdf",
         # An Illustrator file embeds a PDF, which is what a reader is shown.
@@ -102,7 +97,7 @@ def vision_media_type(file_path: str, /) -> str | None:
 MARKUP_SUFFIXES = frozenset({".svg"})
 """The suffixes of the vision media that is markup, which a reader of text reads too."""
 
-BINARY_MEDIA_TYPES: frozendict[str, str] = frozendict(
+BINARY_MEDIA_TYPES: Mapping[str, str] = MappingProxyType(
     {
         suffix: kind
         for suffix, kind in VISION_MEDIA_TYPES.items()
@@ -122,7 +117,7 @@ def binary_media_type(file_path: str, /) -> str | None:
     return BINARY_MEDIA_TYPES.get(PurePosixPath(file_path).suffix.lower())
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Frame:
     """A still PNG image at a point of a timeline in seconds."""
 
@@ -130,7 +125,7 @@ class Frame:
     data: bytes
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Sample:
     """Frames sampled evenly from a video or animation, with its duration in seconds."""
 
@@ -138,7 +133,7 @@ class Sample:
     duration: float
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class PageImage:
     """A PNG image of a page of a document, with its 1-based number."""
 
@@ -146,7 +141,7 @@ class PageImage:
     data: bytes
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Media:
     """An encoded image or document in a prompt to a vision model."""
 
@@ -158,94 +153,7 @@ type Visual = Media | Sample | tuple[PageImage, ...]
 """What a vision model is shown of a file: an image, the frames of an animation, or the pages of a document."""
 
 
-class AssetRole(StrEnum):
-    """What an extracted image is for, mapped by each backend from its own labels."""
-
-    DECORATIVE = "decorative"
-    """Icons, logos, signatures, stamps, and page chrome, rarely worth describing."""
-
-    INFORMATIVE = "informative"
-    """Charts, diagrams, photographs, screenshots, and maps, usually worth describing."""
-
-    UNKNOWN = "unknown"
-    """The backend has no signal for the image."""
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class BBox:
-    """Bounding box of an image on its page, normalized to `[0, 1]` from the top left corner."""
-
-    x_min: float
-    y_min: float
-    x_max: float
-    y_max: float
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Asset:
-    """An image extracted from a source file.
-
-    Args:
-        data: The encoded image.
-        role: What the image is for, if the backend knows.
-        bbox: Where it lies on its page, if the backend knows.
-        page: The 1-based page it lies on, if the backend knows.
-        caption: Its caption in the source, or a description added later.
-    """
-
-    data: bytes
-    role: AssetRole = AssetRole.UNKNOWN
-    bbox: BBox | None = None
-    page: int | None = None
-    caption: str | None = None
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Parsed:
-    """The Markdown of a source file and the images it references.
-
-    Args:
-        markdown: The content of the source as Markdown.
-        assets: The extracted images by the relative path the Markdown references them with.
-        encoding: The encoding the source was decoded from, if it was not UTF-8.
-    """
-
-    markdown: str
-    assets: frozendict[str, Asset] = field(default_factory=frozendict)
-    encoding: str | None = None
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class Chunk:
-    """A passage of a document, its text the span of the document between a prefix and a suffix.
-
-    The prefix and the suffix are context the chunker adds, so the text is `prefix + document[start:end] + suffix`.
-
-    Args:
-        text: The passage.
-        start: Offset of its first character in the document.
-        end: Offset after its last character in the document.
-        tokens: Its length in tokens of the chunker.
-        start_line: The 1-based line of the document its first character lies on.
-        end_line: The 1-based line of the document its last character lies on.
-        hierarchy: The titles of the parts of the document it lies in, outermost first, such as the headings of its sections,
-            where the chunker knows them.
-        prefix: What its text starts with before its span, such as the headings above it or the header of its table.
-        suffix: What its text ends with after its span, such as the start of the next chunk as overlap.
-    """
-
-    text: str
-    start: int
-    end: int
-    tokens: int
-    start_line: int = 0
-    end_line: int = 0
-    hierarchy: tuple[str, ...] = ()
-    prefix: str = ""
-    suffix: str = ""
-
-
-def collect_assets(root: Path, *, limit: int | None = None) -> frozendict[str, Asset]:
+def collect_assets(root: Path, *, limit: int | None = None) -> dict[str, Asset]:
     """Reads every regular file below a directory as an asset keyed by its relative POSIX path.
 
     Symbolic links are skipped, since one left by a backend could name any file of the host.
@@ -265,10 +173,10 @@ def collect_assets(root: Path, *, limit: int | None = None) -> frozendict[str, A
     ):
         raise ValueError(f"The assets hold {size} bytes, more than {limit}")
 
-    return frozendict(
-        (file.relative_to(root).as_posix(), Asset(data=file.read_bytes()))
+    return {
+        file.relative_to(root).as_posix(): Asset(data=file.read_bytes())
         for file in files
-    )
+    }
 
 
 def link_images(
@@ -296,5 +204,5 @@ def link_images(
             part if name is None else f"![]({name}){part}"
             for name, part in zip(references, tail, strict=False)
         ),
-        assets=frozendict(zip(names, named, strict=True)),
+        assets=dict(zip(names, named, strict=True)),
     )

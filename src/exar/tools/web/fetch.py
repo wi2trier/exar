@@ -1,13 +1,12 @@
 """`WebFetch`, which fetches pages as readable text numbered by line."""
 
-from dataclasses import dataclass, field
-from typing import ClassVar, Literal
+from dataclasses import dataclass
+from typing import ClassVar
 
-from pydantic_ai import ToolReturn
-
-from ..._lazy import extra_hint
+from ..._lazy import EXTRAS
 from ...schema import serializable
-from .. import BatchData
+from ...typing import Effect, ToolResult
+from ..batch import BatchData
 from ..common import FullLinesArg
 from ._fields import WebFetchFields
 from .models import WebPage, WebReadsArg
@@ -20,7 +19,7 @@ __all__ = ["WebFetch"]
 class WebFetch(WebFetchFields):
     """Fetches web pages and returns their readable content, a tool of effect `"read"`.
 
-    Only a URL in the known URLs of the session is fetched, and every page a fetched page links to joins it.
+    Only a URL in the known URLs of the session is fetched, and every page a fetched page links to on its own host joins it.
     The session also holds the pages of the run, so reading on from an offset neither downloads nor extracts a page again.
     A call keeps at most `concurrency` requests in flight.
 
@@ -40,17 +39,18 @@ class WebFetch(WebFetchFields):
         size: Writes the byte count of the download cap in a hint.
     """
 
-    extra: ClassVar[str | None] = "web"
-    kind: Literal["web_fetch"] = field(default="web_fetch", repr=False)
+    effect: ClassVar[Effect] = "read"
     name: str = "web_fetch"
 
-    async def __call__(
+    extra: ClassVar[str | None] = "web"
+
+    async def run(
         self, pages: WebReadsArg, full_lines: FullLinesArg = False
-    ) -> ToolReturn[BatchData[WebPage]]:
+    ) -> ToolResult[BatchData[WebPage]]:
         """Fetch one or more web pages as readable text.
 
-        Only a URL that appeared in the conversation can be fetched: one the
-        user wrote, a search result, or a link on a fetched page.
+        Only a URL the user wrote, a search result, or a link of a fetched
+        page to the host of that page can be fetched, not a link to another host.
         HTML is reduced to its main content as markdown, without navigation,
         ads, or comments.  Plain-text and JSON responses pass through
         unchanged.  Each content line is numbered
@@ -62,7 +62,7 @@ class WebFetch(WebFetchFields):
         under the URL it was asked for, and a URL redirecting to a page
         already fetched is not shown twice.
         """
-        with extra_hint("WebFetch", "web"):
+        with EXTRAS.hint("WebFetch", "web"):
             from ._fetch import fetch
 
         return await fetch(self, pages, full_lines)

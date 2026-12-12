@@ -1,93 +1,105 @@
-"""A memory whose writes a policy checks."""
+"""The memory that wraps another memory, checking its writes with a policy and running a hook before them."""
 
-from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Annotated, Any, Literal
-
-from pydantic import Field, GetPydanticSchema
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Collection,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from dataclasses import dataclass
+from typing import Annotated, Any
 
 from ..policy import AnyPolicy
-from ..schema import Open, serializable
-from ..typing import Changes, Hit, ListableMemory, Memory
-from ._common import _authorize
-from ._files import FileMemory
-from ._in_memory import InMemoryMemory
+from ..schema import Family, Open, PythonOnly, serializable
+from ..typing import Edit, Hit, Memory
+from ._common import authorize_changes
+from ._files import Mounted
+from ._in_memory import InMemory
 
-__all__ = ["AnyMemory", "GatedMemory", "MemoryKind"]
+__all__ = ["MEMORIES", "AnyMemory", "Gated"]
 
 
 @serializable
-@dataclass(frozen=True, slots=True, kw_only=True)
-class GatedMemory[K, V]:
-    """Applies a policy to every change written to a memory, searching, reading, and listing stay unchecked.
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Gated[K, V]:
+    """Wraps a memory to check its writes with a policy and to run a hook before them, searching and reading stay unchecked.
 
     Each change is an action of kind `"tool"` named `name` with effect `"write"` and its key as target,
-    and the approver of the run answers the changes the policy asks about (`exar.agents.approve`).
+    and the approver of the run answers the changes the policy asks about (`exar.agents.approval`).
+    The hook runs once the policy and the approver allowed every change,
+    so it only sees writes that go through, such as to materialize what they depend on.
+    A policy that denies every write makes the memory read-only, `Effect(write="deny")`.
 
     Args:
-        memory: The gated memory, a `MemoryKind` of the spec or any `Memory` of Python code.
-        policy: Decides on every change.
+        memory: The wrapped memory, one of `MEMORIES` in a spec or any `Memory` of Python code.
+        policy: Decides on every change, none if the memory only hooks.
         name: Name of the memory in the actions, for policies by name.
+        before: Awaited with the changes before they are written, it may raise to stop them.
 
     Examples:
         >>> import asyncio
         >>> from exar.typing import Add
-        >>> from exar.memory import InMemoryMemory
-        >>> from exar.policy import EffectPolicy
-        >>> memory = GatedMemory(memory=InMemoryMemory[int, str](), policy=EffectPolicy(write="deny"))
-        >>> asyncio.run(memory.keys())
-        []
-        >>> asyncio.run(memory.write(Changes(items=[Add(value="x", reason="note")])))
+        >>> from exar.memory import InMemory
+        >>> from exar.policy import Effect
+        >>> memory = Gated(memory=InMemory[int, str](key_type=int), policy=Effect(write="deny"))
+        >>> asyncio.run(memory.write([Add(value="x", reason="note")]))
         Traceback (most recent call last):
         ...
         exar.errors.Refused: The policy denied tool 'memory'
+        >>> seen: list[int] = []
+        >>> async def record(changes: Sequence[Edit[int, str]]) -> None:
+        ...     seen.append(len(changes))
+        >>> hooked = Gated(memory=InMemory[int, str](key_type=int), before=record)
+        >>> _ = asyncio.run(hooked.write([Add(value="x", reason="note")]))
+        >>> seen
+        [1]
     """
 
-    kind: Literal["gated"] = field(default="gated", repr=False)
-    # Python code sees a memory of its keys and values, serialized forms an `AnyMemory`.
-    memory: Annotated[
-        Memory[K, V], GetPydanticSchema(lambda _, handler: handler(AnyMemory))
-    ]
-    policy: AnyPolicy
+    memory: Annotated[Memory[K, V], Open(Family("memory"))]
+    policy: AnyPolicy | None = None
     name: str = "memory"
+    before: PythonOnly[Callable[[Sequence[Edit[K, V]]], Awaitable[None]] | None] = None
+
+    @property
+    def key_type(self) -> type[K]:
+        """The type of the keys of the wrapped memory."""
+        return self.memory.key_type
 
     async def search(self, *queries: str, limit: int = 10) -> Sequence[Hit[K, V]]:
-        """Searches the gated memory."""
+        """Searches the wrapped memory."""
         return await self.memory.search(*queries, limit=limit)
 
     async def read(self, keys: Collection[K], /) -> Mapping[K, V]:
-        """Reads from the gated memory."""
+        """Reads from the wrapped memory."""
         return await self.memory.read(keys)
 
-    async def keys(self, /) -> Collection[K]:
-        """Keys of all entries of the gated memory.
-
-        Raises:
-            TypeError: If the gated memory lists no keys, see `exar.typing.ListableMemory`.
-        """
-        if not isinstance(self.memory, ListableMemory):
-            raise TypeError(f"{type(self.memory).__name__} lists no keys")
-
-        return await self.memory.keys()
-
     async def write(
-        self, changes: Changes[K, V], /, *, expected: Mapping[K, V] | None = None
-    ) -> Changes[K, V]:
-        """Writes the changes once the policy allows or the approver of the run grants each of them.
+        self,
+        changes: Iterable[Edit[K, V]],
+        /,
+        *,
+        expected: Mapping[K, V] | None = None,
+    ) -> Sequence[Edit[K, V]]:
+        """Writes the changes once the policy allows or the approver of the run grants each of them, and the hook ran.
 
         Raises:
             exar.errors.Refused: If a change is refused, then nothing is written.
         """
-        await _authorize(changes, self.policy, self.name)
+        changes = tuple(changes)
+
+        if self.policy is not None:
+            await authorize_changes(changes, self.policy, self.name)
+
+        if self.before is not None:
+            await self.before(changes)
 
         return await self.memory.write(changes, expected=expected)
 
 
-type MemoryKind = Annotated[
-    InMemoryMemory[Any, Any] | FileMemory | GatedMemory[Any, Any],
-    Field(discriminator="kind"),
-]
-"""The memories of a spec, which a `GatedMemory` wraps."""
+MEMORIES = Family("memory", (InMemory, Mounted, Gated))
+"""The memories of a spec, which a `Gated` memory wraps."""
 
-type AnyMemory = Open[MemoryKind, Memory[Any, Any]]
-"""A `MemoryKind` or any other `Memory` of Python code, which serialized forms and JSON Schemas only know as `MemoryKind`."""
+type AnyMemory = Annotated[Memory[Any, Any], Open(MEMORIES)]
+"""One of `MEMORIES` or any other `Memory` of Python code, which serialized forms and JSON Schemas only know as one of `MEMORIES`."""

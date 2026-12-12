@@ -1,27 +1,21 @@
 """`Table`, which runs DuckDB SQL over the tables below mounts, loaded and typed by Polars, which it imports when it is built or called."""
 
 from dataclasses import dataclass, field
-from typing import Annotated, ClassVar, Literal
+from typing import Annotated, ClassVar
 
 from pydantic import Field
-from pydantic_ai import ToolReturn
 
-from ..._lazy import extra_hint
-from ...schema import serializable
-from .. import BatchData
-from ..batch import batch_field
-from ..common import FullLinesArg
+from ..._lazy import EXTRAS
+from ...schema import Derived, serializable
+from ...typing import Effect, ToolResult
+from ..batch import BatchData, batch_field
+from ..common import FullLinesArg, WorkerLimiter
 from ._fields import TableFields
 from .result import RELATION, TableResult
 
 __all__ = [
     "Table",
-    "TableFilePathsArg",
     "TableLimitArg",
-    "TableQueriesArg",
-    "TableSheetArg",
-    "TableSkipAboveHeaderArg",
-    "TableSkipBelowHeaderArg",
 ]
 
 _DEFAULT_LIMIT = 100
@@ -119,11 +113,18 @@ class Table(TableFields):
         max_rows: Most rows a query returns whatever its `limit`, since a join can return far more rows than its tables hold.
         max_cell_chars: Characters per cell before it is clipped in the text of the result.
         max_named_columns: Most columns a hint spells out before it is noise itself.
-        max_document_chars: Most characters of a delimited file, which is decoded whole in any encoding, a larger one refused.
+        max_document_chars: Most characters of a delimited file, which is decoded whole in any encoding, a larger one refused,
+            and the bytes of a Parquet file or a spreadsheet at four per character.
+        max_cells: Most cells of a table, which a Parquet file declares in its metadata before it is decoded,
+            while a spreadsheet is checked once it is decoded, so a host that reads untrusted spreadsheets decodes them in a memory-limited worker.
+            A nested column of a Parquet file is left out, since a single row of it may unpack to any number of values.
+        max_columns: Most columns of a table, which typing them takes time quadratic in.
+        max_unpacked_bytes: Most bytes the parts of a zipped spreadsheet, such as an xlsx, unpack to, a zip bomb refused.
         timeout_seconds: Bound of a query, after which DuckDB is interrupted.
         threads: Threads a query may use.
         memory_limit: Memory a query may use, in DuckDB's notation, past which it fails rather than spills.
         hint: What to add to a refusal of a directory or a file of another format, a tool to use instead.
+        limiter: Bounds the calls that load and query tables at once, four by default, and is shared between tools by passing it to each.
 
     Examples:
         >>> import asyncio, tempfile
@@ -132,7 +133,7 @@ class Table(TableFields):
         >>> _ = (folder / "a.csv").write_text("id,amount\\n1,5\\n2,7\\n")
         >>> from exar.memory import Mount
         >>> table = Table(mounts=[Mount(source=folder)])
-        >>> print(asyncio.run(table(["a.csv"], ["SELECT SUM(amount) AS total FROM t"])).return_value)
+        >>> print(asyncio.run(table.run(["a.csv"], ["SELECT SUM(amount) AS total FROM t"])).text)
         ==> SELECT SUM(amount) AS total FROM t <==
         t: a.csv
         | total |
@@ -140,11 +141,15 @@ class Table(TableFields):
         | 12 |
     """
 
-    extra: ClassVar[str | None] = "table"
-    kind: Literal["table"] = field(default="table", repr=False)
+    effect: ClassVar[Effect] = "read"
     name: str = "query_table"
 
-    async def __call__(
+    extra: ClassVar[str | None] = "table"
+    limiter: Derived[WorkerLimiter] = field(
+        default_factory=WorkerLimiter, repr=False, compare=False
+    )
+
+    async def run(
         self,
         file_paths: TableFilePathsArg,
         queries: TableQueriesArg = None,
@@ -153,7 +158,7 @@ class Table(TableFields):
         skip_below_header: TableSkipBelowHeaderArg = 0,
         limit: TableLimitArg = _DEFAULT_LIMIT,
         full_lines: FullLinesArg = False,
-    ) -> ToolReturn[BatchData[TableResult]]:
+    ) -> ToolResult[BatchData[TableResult]]:
         """Query one or more spreadsheets or delimited documents with SQL.
 
         Runs DuckDB SQL SELECTs against the files and returns the resulting
@@ -176,16 +181,17 @@ class Table(TableFields):
         units row, is read with ``skip_above_header`` and ``skip_below_header``,
         which the result suggests when the first rows look like that.
         """
-        with extra_hint("Table", "table"):
+        with EXTRAS.hint("Table", "table"):
             from ._table import query_tables
 
-        return await query_tables(
-            self,
-            file_paths,
-            queries,
-            sheet,
-            skip_above_header,
-            skip_below_header,
-            min(limit, self.max_rows),
-            full_lines,
-        )
+        async with self.limiter:
+            return await query_tables(
+                self,
+                file_paths,
+                queries,
+                sheet,
+                skip_above_header,
+                skip_below_header,
+                min(limit, self.max_rows),
+                full_lines,
+            )

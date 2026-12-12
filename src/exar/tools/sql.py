@@ -7,20 +7,21 @@ and it calls the `statements` the host wrote, one tool each, passing their bound
 A selection and a statement of effect `"read"` run in a read-only transaction with a statement timeout,
 and a statement of effect `"write"` commits, so policies ask before it runs.
 The engine is not serialized but bound by name (`HostEngine`), so the host owns the URL with its credentials and the pool.
-It needs the `sql` extra only when the tools are built or called, and supports PostgreSQL, MySQL, and SQLite.
+It needs the `sql` extra only when the tools are built or called, and supports PostgreSQL and SQLite, and MySQL and MariaDB for reads alone.
 """
 
-from dataclasses import dataclass, field
-from typing import Annotated, Literal
+from dataclasses import dataclass
+from typing import Annotated
 
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError
-from pydantic_ai import ToolReturn
 
-from .._lazy import extra_hint
+from .._lazy import EXTRAS
+from .._tooling import as_tool
+from ..errors import Retry
 from ..schema import serializable
 from ..text import first_line
-from ..typing import Tool
-from . import Retry, SchemaTool, as_tool
+from ..typing import Tool, ToolResult, ToolSpec
+from ._describe import checked_spec
 from ._host import Engine, HostEngine
 from ._sql_model import (
     PARAM_TYPES,
@@ -93,8 +94,6 @@ class Sql(SqlFields):
         notes: What to add to the description of the select tool, such as the meaning of the data.
     """
 
-    kind: Literal["sql"] = field(default="sql", repr=False)
-
     def instructions(self) -> str:
         """What to tell the model about the tools, naming them after `prefix`."""
         lines: list[str] = []
@@ -120,13 +119,20 @@ class Sql(SqlFields):
         Raises:
             exar.errors.MissingExtra: If the `sql` extra is missing.
             exar.errors.Unbound: If no engine is bound to its name.
-            ValueError: If the dialect of the engine has no usable driver, there are neither tables nor statements,
+            TypeError: If the bound function returns something else than a `sqlalchemy.Engine`.
+            ValueError: If the dialect of the engine has no usable driver or, as MySQL and MariaDB, none for a write statement,
+                there are neither tables nor statements,
                 or a statement has an unusable name or parameters that differ from those of its text.
         """
-        with extra_hint("Sql", "sql"):
+        with EXTRAS.hint("Sql", "sql"):
             from ._sql import check, check_statement
 
-        check(self.engine)
+        check(
+            self.engine,
+            writes=any(
+                statement.effect == "write" for statement in self.statements.values()
+            ),
+        )
 
         if not self.tables and not self.statements:
             raise ValueError("A database needs tables or statements")
@@ -162,19 +168,13 @@ class Sql(SqlFields):
             ),
         ]
 
-    def _statement_tool(self, name: str, statement: Statement) -> SchemaTool:
+    def _statement_tool(self, name: str, statement: Statement) -> ToolSpec:
         adapters = {
             param: TypeAdapter(PARAM_TYPES[kind])
             for param, kind in statement.params.items()
         }
 
-        async def call(**arguments: JsonValue) -> ToolReturn[Rows]:
-            if unknown := sorted(arguments.keys() - adapters.keys()):
-                raise Retry(f"unknown arguments {', '.join(unknown)}.")
-
-            if missing := sorted(adapters.keys() - arguments.keys()):
-                raise Retry(f"missing arguments {', '.join(missing)}.")
-
+        async def call(**arguments: JsonValue) -> ToolResult[Rows]:
             try:
                 values = {
                     param: adapter.validate_python(arguments[param])
@@ -183,12 +183,12 @@ class Sql(SqlFields):
             except ValidationError as error:
                 raise Retry(str(error)) from error
 
-            with extra_hint("Sql", "sql"):
+            with EXTRAS.hint("Sql", "sql"):
                 from ._sql import run_statement
 
             return await run_statement(self, statement, values)
 
-        return SchemaTool(
+        return checked_spec(
             name=f"{self.prefix}{name}",
             description=statement.description,
             schema={
@@ -205,14 +205,14 @@ class Sql(SqlFields):
 
     async def list_tables(self) -> str:
         """List the tables and views of the database."""
-        with extra_hint("Sql", "sql"):
+        with EXTRAS.hint("Sql", "sql"):
             from ._sql import list_tables
 
         return await list_tables(self)
 
     async def describe(self, table: TableArg) -> str:
         """Describe a table with its columns, their types, its primary key, and its foreign keys."""
-        with extra_hint("Sql", "sql"):
+        with EXTRAS.hint("Sql", "sql"):
             from ._sql import describe
 
         return await describe(self, table)
@@ -226,7 +226,7 @@ class Sql(SqlFields):
         aggregates: AggregatesArg = None,
         order_by: OrderByArg = None,
         limit: LimitArg = None,
-    ) -> ToolReturn[Rows]:
+    ) -> ToolResult[Rows]:
         """Read the rows of a table as a Markdown table, filtered, grouped, aggregated, and sorted.
 
         Select the columns and filter or aggregate, since the result is cut after a number of rows.
@@ -241,7 +241,7 @@ class Sql(SqlFields):
             limit=min(limit or self.max_rows, self.max_rows),
         )
 
-        with extra_hint("Sql", "sql"):
+        with EXTRAS.hint("Sql", "sql"):
             from ._sql import select
 
         return await select(self, selection)

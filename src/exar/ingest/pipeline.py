@@ -10,13 +10,12 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from ..memory import digest
-from .host import AsyncChunker
-from .model import Chunk
+from ..typing import Chunk, Chunker
 
 __all__ = ["ChunkStore", "Ingested", "index_document"]
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Ingested:
     """The chunks a document was indexed as, the digest of its text, and the fingerprint of its chunker."""
 
@@ -39,7 +38,7 @@ class ChunkStore[K](Protocol):
 async def index_document[K](
     key: K,
     text: str,
-    chunk: AsyncChunker,
+    chunk: Chunker,
     store: ChunkStore[K],
     /,
     *,
@@ -51,7 +50,7 @@ async def index_document[K](
         key: The document.
         text: Its content, such as the Markdown of a parsed document.
         chunk: Splits the content, such as a language model,
-            or a synchronous `exar.ingest.chunkers.Chunker` run off the event loop with `exar.ingest.Offloaded`.
+            or a synchronous chunker of `exar.ingest.chunkers`, which runs with `exar.ingest.Offloaded` in a worker thread or an executor.
         store: Indexes the chunks.
         fingerprint: What `chunk` was configured as, such as `exar.ingest.fingerprint` of the chunker it runs.
 

@@ -67,3 +67,27 @@ def test_bounded_and_released() -> None:
     loader.release()
 
     assert loader(list, "a") is not a
+
+
+def test_a_load_that_a_release_overtook_is_not_kept() -> None:
+    loader = Loader()
+    started, finished = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def blocking(name: str) -> object:
+        calls.append(name)
+        started.set()
+        assert finished.wait(timeout=5)
+
+        return object()
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(loader, blocking, "a")
+        assert started.wait(timeout=5)
+
+        loader.release()
+        finished.set()
+        first = future.result()
+
+    assert loader(blocking, "a") is not first
+    assert calls == ["a", "a"]

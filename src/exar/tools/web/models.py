@@ -9,20 +9,12 @@ from ..batch import batch_field
 from ..common import OffsetArg
 
 __all__ = [
-    "WebCategoryArg",
-    "WebLanguageArg",
-    "WebMaxResultsArg",
     "WebPage",
     "WebQuery",
-    "WebQueryArg",
     "WebRead",
-    "WebReadsArg",
     "WebSearchHit",
     "WebSearchResults",
-    "WebSearchesArg",
     "WebTimeRange",
-    "WebTimeRangeArg",
-    "WebUrlArg",
 ]
 
 WebTimeRange = Literal["day", "week", "month", "year"]
@@ -72,7 +64,7 @@ WebMaxResultsArg = Annotated[
 WebUrlArg = Annotated[str, Field(description="HTTP or HTTPS URL to fetch.")]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class WebRead:
     """One page to fetch, and the line of its text to read on from."""
 
@@ -86,7 +78,7 @@ class WebRead:
         """The URL, plus the offset when it is not the first line.
 
         Examples:
-            >>> WebRead("https://a.example", offset=40).key
+            >>> WebRead(url="https://a.example", offset=40).key
             'https://a.example (offset=40)'
         """
         return self.url if self.offset == 1 else f"{self.url} (offset={self.offset})"
@@ -102,7 +94,7 @@ WebReadsArg = Annotated[
 ]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class WebQuery:
     """One search: the query, and the filters to run it with."""
 
@@ -124,7 +116,7 @@ WebSearchesArg = Annotated[
 ]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class WebSearchHit:
     """One page a search found, with its snippet and publication date."""
 
@@ -134,20 +126,15 @@ class WebSearchHit:
     published: str | None = None
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class WebSearchResults:
     """The pages one search found that no earlier search of the call had."""
 
     query: str
     hits: tuple[WebSearchHit, ...]
 
-    @property
-    def urls(self) -> tuple[str, ...]:
-        """The pages the model may fetch next."""
-        return tuple(hit.href for hit in self.hits)
 
-
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class WebPage:
     """The window of readable text a call shows of a fetched web page.
 
@@ -168,8 +155,3 @@ class WebPage:
     truncated: bool
     published: str | None = None
     links: tuple[str, ...] = ()
-
-    @property
-    def urls(self) -> tuple[str, ...]:
-        """The pages the model may fetch next."""
-        return (self.url, *self.links)

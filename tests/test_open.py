@@ -4,42 +4,29 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from exar.memory import GatedMemory
-from exar.policy import EffectPolicy
+from exar.memory import Gated
+from exar.policy import Effect
 from exar.spec import Spec
-from exar.tools.files import Grep, GrepMatch
+from exar.tools.files import Grep, GrepMatch, GrepQuery
 from exar.tools.web import HostClient, HostSession, SearchPage, WebQuery, WebSearch
-from exar.typing import Changes, Hit
+from exar.typing import Edit, Hit
 
 
 class StubEngine:
     async def count(
-        self,
-        pattern: str,
-        root: Path,
-        *,
-        glob: str | None,
-        case_sensitive: bool,
-        literal: bool,
-        exclude_dirs: tuple[str, ...],
+        self, query: GrepQuery, root: Path, files: Sequence[str]
     ) -> dict[str, int]:
         return {}
 
     async def search(
-        self,
-        pattern: str,
-        root: Path,
-        files: Sequence[str],
-        *,
-        context_lines: int,
-        max_count: int,
-        case_sensitive: bool,
-        literal: bool,
+        self, query: GrepQuery, root: Path, files: Sequence[str]
     ) -> list[GrepMatch]:
         return []
 
 
 class StubMemory:
+    key_type = str
+
     async def search(self, *queries: str, limit: int = 10) -> Sequence[Hit[str, str]]:
         return []
 
@@ -48,11 +35,11 @@ class StubMemory:
 
     async def write(
         self,
-        changes: Changes[str, str],
+        changes: Sequence[Edit[str, str]],
         /,
         *,
         expected: Mapping[str, str] | None = None,
-    ) -> Changes[str, str]:
+    ) -> Sequence[Edit[str, str]]:
         return changes
 
 
@@ -69,7 +56,7 @@ class StubBackend:
 def test_python_code_opens_the_kinds() -> None:
     engine, memory, backend = StubEngine(), StubMemory(), StubBackend()
     grep = Grep(mounts=[], engine=engine)
-    gated = GatedMemory(memory=memory, policy=EffectPolicy())
+    gated = Gated(memory=memory, policy=Effect())
     search = WebSearch(
         client=HostClient("c"), session=HostSession("s"), backend=backend
     )
@@ -81,9 +68,9 @@ def test_python_code_opens_the_kinds() -> None:
     defs = Spec.model_json_schema()["$defs"]
 
     for name, kind in (
-        ("AnyGrepEngine", "GrepEngineKind"),
-        ("AnySearchBackend", "SearchBackendKind"),
-        ("AnyMemory", "MemoryKind"),
+        ("AnyGrepEngine", "GrepEngine"),
+        ("AnySearchBackend", "SearchBackend"),
+        ("AnyMemory", "Memory"),
     ):
         assert defs[name]["oneOf"] == [{"$ref": f"#/$defs/{kind}"}]
 

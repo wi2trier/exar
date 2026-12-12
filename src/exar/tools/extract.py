@@ -1,12 +1,12 @@
 """The readable content of an HTML page, which `WebFetch` windows by line, without the dependencies of the extractor."""
 
-from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Protocol
 
 __all__ = ["Extract", "HtmlExtractor"]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Extract:
     """The readable content of an HTML page, which `WebFetch` windows by line.
 
@@ -23,5 +23,7 @@ class Extract:
     links: tuple[str, ...] = ()
 
 
-type HtmlExtractor = Callable[[bytes, str], Extract]
-"""Reduces the bytes of an HTML page at a URL to its main content, which is CPU-bound and so runs in a thread."""
+class HtmlExtractor(Protocol):
+    """Reduces the bytes of an HTML page at a URL to its main content, which is CPU-bound and so runs in a thread."""
+
+    def __call__(self, html: bytes, url: str, /) -> Extract: ...

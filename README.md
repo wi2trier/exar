@@ -189,17 +189,17 @@ A process is checked for unsupported elements, unknown agents, invalid condition
 
 ### Memory
 
-Every memory searches, reads, and writes entries, and writes carry their reasons as `Changes`, which return the scored entries as `Hit`s (`exar.typing`).
-A search takes several queries at once and fuses their rankings by reciprocal rank fusion before its limit applies.
-`memory_tools` exposes a memory to language models as plain async functions, and `file_tools` the files of a `FileMemory` (see Tools).
+Every memory searches, reads, and writes entries, and writes are sequences of `Edit`s (`Add`, `Update`, `Remove`) that carry their reasons and return the applied ones, while searches return the scored entries as `Hit`s (`exar.typing`).
+A search takes several queries at once and fuses their rankings by reciprocal rank fusion before its limit applies, which `exar.memory.fuse` exposes for memories of your own.
+`memory_tools` exposes a memory to language models as plain async functions, and `file_tools` the files of a `Mounted` memory (see Tools).
 
 ```python
 >>> import asyncio
->>> from exar.memory import InMemoryMemory, memory_tools
->>> from exar.typing import Add, Changes, Update
->>> notes = InMemoryMemory[int, str](entries={0: "Paris is the capital of France"})
+>>> from exar.memory import InMemory, memory_tools
+>>> from exar.typing import Add, Update
+>>> notes = InMemory[int, str](key_type=int, entries={0: "Paris is the capital of France"})
 >>> change = Add(value="Berlin is the capital of Germany", reason="Told by the user")
->>> _ = asyncio.run(notes.write(Changes(items=[change])))
+>>> _ = asyncio.run(notes.write([change]))
 >>> [hit.value for hit in asyncio.run(notes.search("capital of Germany", limit=1))]
 ['Berlin is the capital of Germany']
 >>> [tool.__name__ for tool in memory_tools(notes, "notes")]
@@ -207,19 +207,20 @@ A search takes several queries at once and fuses their rankings by reciprocal ra
 
 ```
 
-A `FileMemory` keeps documents as files of mounted folders, with metadata such as confidence and provenance as YAML frontmatter.
-A `Mount` (`exar.memory.mounts`) is one frozen, serializable access record that memories and file tools share: its `source`, the local folder where the files live, its `target`, the mount point that addresses them (`/notes/sky.md`), and whether writes are allowed, need approval, or are refused.
+A `Mounted` memory keeps documents as files of mounted folders, with metadata such as confidence and provenance as YAML frontmatter.
+A `Mount` (`exar.memory.mounts`) is one frozen, serializable access record that memories and file tools share: its `source`, the local folder where the files live, its `target`, the mount point that addresses them (`/notes/sky.md`), and its `write` mode, which refuses (`"deny"`, the default), asks the approver about, or allows (`"allow"`) the writes of a memory.
 Its `include`, `exclude`, and `hidden` globs say which entries exist, which never exist (hidden files by default), and which tools skip unless asked, and its pure methods (`render`, `excludes`, `hides`, `canonical`, `walk`) apply them, while plain functions over a sequence of mounts (`resolve`, `narrow`, `targets`) find the mount of an address.
-What a `FileMemory` keeps per mount, its search `indexes` and `trust` weights, is keyed by the target of the mount.
+What a `Mounted` memory keeps per mount, its search `indexes` and `trust` weights, is keyed by the target of the mount.
 
 ```python
 >>> import tempfile
 >>> from pathlib import Path
->>> from exar.memory import Document, FileMemory, Mount
->>> files = FileMemory(mounts=[Mount(source=Path(tempfile.mkdtemp()), target="/notes", write="allow")])
->>> note = Document(text="The sky is blue.", meta={"confidence": 0.9, "source": "observation"})
+>>> from exar.helpers import frozendict
+>>> from exar.memory import Document, Mount, Mounted
+>>> files = Mounted(mounts=[Mount(source=Path(tempfile.mkdtemp()), target="/notes", write="allow")])
+>>> note = Document(text="The sky is blue.", meta=frozendict(confidence=0.9, source="observation"))
 >>> change = Update(key="/notes/sky.md", value=note, reason="Seen")
->>> _ = asyncio.run(files.write(Changes(items=[change])))
+>>> _ = asyncio.run(files.write([change]))
 >>> print(asyncio.run(files.read(["/notes/sky.md"]))["/notes/sky.md"].dump())
 ---
 confidence: 0.9
@@ -230,46 +231,56 @@ The sky is blue.
 ```
 
 A `source` is a local folder, so a host mirrors a remote store into one, which keeps every tool, the case folding, and atomic writes working.
+A write changes exactly one file, so each `write` call carries one change and a mount refuses it unless its `write` mode allows it or the approver agrees.
+`file_tools` adds `list`, `grep`, and `edit` (`files_edit`, which replaces the one occurrence of a text in a file) to the tools of `memory_tools`.
 
 Memories without an index score their entries by a `Measure`, the word coverage of the query by default, or any pair measure of cbrkit such as `Levenshtein()`.
 With the `cbrkit` extra, `exar.cbrkit.StorageMemory` scores the current cases of any cbrkit storage with cbrkit retrievers built per search limit,
-and `exar.cbrkit.IndexMemory` lets a storage search its own text index instead, such as a scoped pgvector retriever of more candidates and a reranker, and reads the hits as typed values through a `select` scoped by the same filter.
-`GatedMemory` applies a policy to the writes of another memory, a `MemoryKind` of a spec or any `Memory` of Python code, and the approver of the run answers what the policy asks about, as it does for the writes to a mount whose write mode is `ask`.
+and `exar.cbrkit.IndexMemory` lets a storage search its own text index instead, such as a scoped pgvector retriever of more candidates and a reranker, and reads the hits as typed values from the storage with `get_cases`, which `IndexMemory.of` builds from a storage, its retrieval, and an optional reranker.
+A `Gated` memory applies a policy to the writes of another memory, one of `MEMORIES` in a spec or any `Memory` of Python code, and the approver of the run answers what the policy asks about, as it does for the writes to a mount whose write mode is `ask`, while `Gated(memory=..., policy=Effect(write="deny"))` refuses every write.
+Its optional `before` hook runs once the policy and the approver allowed every change, such as to materialize what the writes depend on.
 
 ### Tools
 
-Tools that need configuration are serializable classes, keyword-only dataclasses like the measures of cbrkit deriving from `BaseTool`: the fields are plain data, `__call__` is the tool, and `tool()` turns it into the plain function that frameworks register, with its effect.
-Every configured class lists its functions with `tools()`, one tool for most and several for `Sql` and `OpenApi`, whose `instructions()` tell the model about them.
-The files of a tool are its `mounts`, the same `Mount` records as those of a `FileMemory`, so memory search and file tools share them.
+Tools that need configuration are serializable classes, keyword-only dataclasses like the measures of cbrkit with the shared fields of `ToolConfig`: the fields are plain data, the async method `run` is the tool, and `tool()` turns it into the plain function that frameworks register, with the effect and extra its class variables declare.
+A class that offers several functions, such as `Sql` and `OpenApi`, lists them with `tools()` and tells the model about them with `instructions()`.
+The files of a tool are its `mounts`, the same `Mount` records as those of a `Mounted` memory, so memory search and file tools share them.
 They are a plain sequence, which serializes, or for a host whose mounts vary per run, such as the workspaces of a user, a function that returns them when the tool is called (`Mounts`).
 A tool that takes a list, such as the documents to read, serves each item on its own, at most `concurrency` at once and `max_items` per call, and a failed item is reported in its place without failing the others.
 The wording of a tool is data as well, `description` and `arguments` replace its neutral defaults, and `guidance` and `notes` extend them.
 
-A tool returns a plain value or, to be richer, a `tool_return(data, text, files)`, a pydantic-ai `ToolReturn` with the text and files for the model and the typed data for programs and clients, as a cbrkit measure returns a float or a result that implements `__float__`.
-The integrations normalize once at their boundary, `exar.pydantic_ai.toolset` wraps a plain value into a `ToolReturn` as pydantic-ai does, so the model reads and the history stores the same as before, and everything that consumes a result reads it with `unpack(result)`, as `float(sim)`, whether it is plain or rich: its `text`, `files`, and `data`.
-A tool whose input schema is data, such as an operation of an API, is a `SchemaTool`, which is a tool itself, and `schema_tool` turns any tool into one, with the schema of its signature, so the MCP `server` and the Claude Agent SDK serve every tool the same way, mapping its text and files to the content of the call (`tool_content`).
+A tool returns a plain value or, to be richer, an `exar.typing.ToolResult(text=..., data=..., files=...)` with the text and files for the model and the typed data for programs and clients.
+The records are neutral, so tools and their extras need no agent framework.
+The integrations convert once at their boundary, `exar.pydantic_ai.toolset` wraps a result into a `ToolReturn` (`as_return`) as pydantic-ai does for a plain value, and everything that consumes a result reads it with `exar.tools.as_result(result)`, which keeps the type of a `ToolResult[T]`, or `exar.pydantic_ai.from_return(result)` in the hooks of pydantic-ai, whether it is plain or rich: its `text`, `files`, and `data`.
+`to_spec(tool)` normalizes any tool into a `ToolSpec`, its name, description, input schema, effect, and call, deriving them from the signature and docstring of a plain tool, a `ToolSpec` staying as it is.
+A tool whose input schema is data, such as an operation of an API, is a `ToolSpec` itself, so a configured tool never reaches a framework as its raw `run` and the MCP `server` and the Claude Agent SDK serve every tool the same way, mapping its text and files to the content of the call (`tool_content`).
 
-`Grep` searches files with an `engine` that does not change the name or the schema of the tool: `Python` needs nothing installed, and `Ripgrep` runs `rg`, which is faster on large trees, and Python code passes any other `GrepEngine`.
+`Grep` searches files with an `engine` that does not change the name or the schema of the tool: `Python` needs nothing installed and runs its scans in worker processes of a `LazyPool` of its own, and `Ripgrep` runs `rg`, which is faster on large trees, and Python code passes any other `GrepEngine`.
+`Grep` lists the files with `Mount.walk` and hands the same files to either engine.
 `Jq` filters JSON documents with `jq` instead of reading them.
 `Read` reads documents as numbered windows of lines within a budget of characters, and `Ls` lists a tree with sizes and dates by pattern or depth, both naming what they left out.
 `View` (`exar.tools.media`) attaches images, PDFs, SVGs, and videos to its result for models that see, with what a model sees of a file decided by `exar.ingest.visual`: the pages of a PDF or TIFF rendered (or a PDF forwarded), animations and videos sampled to frames, and any other image encoded anew by `exar.ingest.normalize`.
-It needs the `media` extra besides the `pydantic-ai` one, plus the `svg` extra for SVG and the `heif` extra for HEIC, its decoders running in the `executor` of the host, such as a `ProcessPool` that isolates them.
+It needs the `media` extra, plus the `svg` extra for SVG and the `heif` extra for HEIC, its decoders running in the `executor` of the host, such as a `ProcessPool` that isolates them.
 `Table` (`exar.tools.table`) runs DuckDB SQL over spreadsheets, delimited files, and Parquet files loaded and typed by Polars, on a database locked away from files, extensions, and settings, interrupted after `timeout_seconds` and cut after `max_rows`, and needs the `table` extra.
+A zipped spreadsheet such as an xlsx is bounded by the size its parts unpack to (`max_unpacked_bytes`) and not by the cells it decodes to, so a host that reads untrusted spreadsheets decodes them in a memory-limited worker.
 `WebSearch` and `WebFetch` (`exar.tools.web`) search the web through a metasearch service (`Searxng`, `Openserp`) and fetch pages as numbered, pageable text.
 The host binds the HTTP client (`HostClient`), where it enforces its URL policy, and the session of the run (`HostSession`), whose `KnownUrls` limit a fetch to URLs the user wrote or a web tool returned, and HTML is reduced to its main content by `trafilatura` (`fast` skips its backup extractors) or by a host's `html` extractor, and the `notes` of a tool extend its description.
 `Sql` (`exar.tools.sql`) lets the model list, describe, and `select` from the allowed `tables` of a database and run the `statements` the host wrote, and needs the `sql` extra.
 The model never writes SQL: a selection names a table, columns, filters, groups, aggregates, and an order, which SQLAlchemy compiles against the reflected table with every value bound, and a `Statement` is a tool of its own whose arguments are its typed bound parameters.
-Selections and statements of effect `read` run in a thread in a read-only transaction with a statement timeout (PostgreSQL, MySQL, SQLite), statements of effect `write` commit, so policies ask first, and rows come back as a Markdown table cut after `max_rows`, with the typed `Rows` as the data of the result.
+Selections and statements of effect `read` run in a thread in a read-only transaction with a statement timeout (PostgreSQL, MySQL, MariaDB, SQLite), statements of effect `write` commit, so policies ask first, and rows come back as a Markdown table cut after `max_rows`, with the typed `Rows` as the data of the result.
 The host binds the engine by name (`HostEngine`), so the URL and its credentials never serialize, and the privileges of the account remain the boundary of what a statement may touch.
-`OpenApi` (`exar.tools.http`) offers the operations of an OpenAPI 3 document that its `operations` allow, one `SchemaTool` each, named by the `operationId` with the schema of the operation, and sends them through the client the host binds (`HostClient`), which owns the origin, authentication, and egress.
-A `GET` or `HEAD` has the effect `read` and any other method `write`, and `exar.pydantic_ai.toolset` serves them to pydantic-ai, and it needs the `http` extra.
-All need the `pydantic-ai` extra, and `WebSearch` and `WebFetch` the `web` one, and an optional tool needs its extra only when it is built or called and otherwise raises `MissingExtra` naming it, `WebSearch` takes a `SearchBackendKind` of a spec or any other `SearchBackend`, and a tool that runs a binary fails when it is built if the binary is missing, not on every call.
+Breaking change: `Sql` refuses statements of effect `write` on MySQL and MariaDB when it is built, and reads stay supported.
+Their statement timeouts (`max_execution_time`, `max_statement_time`) bound only a read, and the workaround that killed a running write from a second connection is gone, so a write there could run without a bound.
+Run such writes through PostgreSQL or SQLite, or outside of `Sql`.
+`OpenApi` (`exar.tools.http`) offers the operations of an OpenAPI 3 document that its `operations` allow, one `ToolSpec` each, named by the `operationId` with the schema of the operation, and sends them through the client the host binds (`HostClient`), which owns the origin, authentication, and egress.
+A `GET` or `HEAD` has the effect `read` and any other method `write`, and it needs the `http` extra.
+Their extras need no agent framework, `WebSearch` and `WebFetch` need the `web` one, and an optional tool needs its extra only when it is built or called and otherwise raises `MissingExtra` naming it, `WebSearch` takes one of `SEARCH_BACKENDS` in a spec or any other `SearchBackend`, and a tool that runs a binary fails when it is built if the binary is missing, not on every call.
 
 ```python
 >>> from exar.tools.files import Grep, file_tools
 >>> grep = Grep(mounts=files.mounts)
->>> result = asyncio.run(grep("BLUE", context=0))
->>> result.return_value
+>>> result = asyncio.run(grep.run("BLUE", context=0))
+>>> result.text
 '/notes/sky.md\n5:The sky is blue.'
 >>> grep.tool().__name__, [tool.__name__ for tool in file_tools(files, "notes")][3:]
 ('grep', ['notes_list', 'notes_grep', 'notes_edit'])
@@ -278,17 +289,17 @@ All need the `pydantic-ai` extra, and `WebSearch` and `WebFetch` the `web` one, 
 
 ```python
 sql = Sql(
-    engine=HostEngine("erp", lambda: engine),
+    engine=HostEngine("erp", func=lambda: engine),
     tables=("orders",),
     statements={"close": Statement(sql="update orders set closed = true where id = :id", description="Close an order.", params={"id": "integer"}, effect="write")},
 )
 toolset = exar.pydantic_ai.toolset(sql.tools())
 
-api = OpenApi(client=HostClient("crm", lambda: client), base_url="https://crm.example/v1", document=document, operations=("getContact", "addNote"))
+api = OpenApi(client=HostClient("crm", func=lambda: client), base_url="https://crm.example/v1", document=document, operations=("getContact", "addNote"))
 toolset = exar.pydantic_ai.toolset(api.tools())
 ```
 
-`exar.subprocess` holds the subprocess runner and the typed wrappers of `rg` and `jq` that these tools use, which stops a child at the time, CPU, memory, and output of its `ProcessLimits`.
+`exar.subprocess` holds the subprocess runner, which stops a child at the time, CPU, memory, and output of its `ProcessLimits`, and the `rg` and `jq` wrappers that `Grep` and `Jq` use live next to them in `exar.tools.files`.
 
 ### Experience
 
@@ -394,15 +405,18 @@ trace = run(app.workflows["pipeline"], 1, app.config)
 The `overlap` of every chunker appends the first tokens of the next chunk to a chunk, counted by its `tokenizer`, so a chunk keeps its own span.
 Parsers and chunkers are frozen, picklable dataclasses, which `ProcessPool` (`exar.ingest.executors`) runs in worker processes that keep their models warm.
 A host builds them with `configure` from the facts of its `Host` they have a field for, such as threads, OCR languages, or device, and then the options of its operator, refusing an option no field takes, and `offloaded` also runs them on the executor of the host as async components (`exar.ingest.host`).
-Every component can `prepare`, loading ahead of its first call every model that call would download, such as the layout and table models of `Docling` or a tokenizer of a model hub, so a host fetches them once and then runs offline, and an `Offloaded` one prepares where it runs.
+A parser or chunker can have an optional `prepare` (`Preparable` of `exar.typing`, a coroutine function), loading ahead of its first call every model that call would download, such as the layout and table models of `Docling` or a tokenizer of a model hub, so a host fetches them once and then runs offline (`prepare`, or `prepare_sync` for the `SyncPreparable` components of synchronous wrappers), and an `Offloaded` one prepares where it runs.
 `WithMacros` appends the macros and scripts an Office or OpenDocument file embeds to the Markdown of any parser, a code block per module under a `## Macros` heading, read without running them: VBA projects of legacy and Open XML files, decompressed as MS-OVBA specifies with the `macros` extra, Python in Excel, and the Basic and Python macros of OpenDocument files (`exar.ingest.macros`).
+`Repaired` repairs the prose of any parser, never its code, math, HTML, or link targets, before chunking: it joins the words a hyphen at the end of a line split and inlines footnotes at their references, which suits the PDF parsers (`exar.ingest.repair`).
 A host may offer a `RemoteOcr`, a vision-language model behind an OpenAI-compatible API, which reads pages in place of Tesseract, such as LightOnOCR through its Docling preset.
 `Docling` sends it only the pages of a PDF that need OCR, keeping its local conversion of the others, and an image whole, over a connection to the configured URL or socket alone, which follows no redirect and takes no proxy from the environment.
 Tesseract reads a page the model fails on, such as one it loops on, which vLLM ends early through its repetition detection, if `Docling` has an OCR language.
 A page that `Docling` does not read in full, locally or remotely, such as for a failed OCR, a timeout, or a truncated answer, raises `IncompleteConversion` instead of leaving the page out, which a host takes for a transient failure.
-`cut_short` tells such a conversion, a crashed worker, or a timeout from a parser that `failed` on its document, such as a malformed file, and only the latter makes `WithFallback` fall back by default, since a fallback would read less of a document that may be fine.
+`cut_short` tells such a conversion, a crashed worker, or a timeout from a parser that `failed` on its document, such as a malformed file, and only the latter makes `AsyncWithFallback` fall back by default, since a fallback would read less of a document that may be fine.
 A crash of a worker fails its task alone, and a task that times out or is cancelled is killed with its worker and the processes it started, such as `pandoc`, while `max_tasks=1` runs every task in a fresh process.
 The workers contain crashes and hangs but are no security boundary, as they run with the privileges of the caller, which unpickles their replies.
+`LazyPool` starts its pool with the first task and again after a shutdown, so a host builds its components once while each lifespan of its server shuts down the pool.
+The synchronous wrappers `Repaired` and `WithMacros` hold a synchronous parser (`SyncParser` of `exar.typing`, and `SyncChunker` for chunkers), which `Offloaded` runs as a coroutine function, `AsyncWithFallback` runs a fallback parser as a task of its own, such as in a worker of its own, and a `Registry`, a mapping of extensions to `Registration`s, routes a file to the first available component that claims its extension (`Registry.route`).
 
 ## Integrations
 

@@ -1,22 +1,23 @@
 """The metasearch services behind `WebSearch`."""
 
-from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import PurePosixPath
-from typing import Annotated, ClassVar, Literal, Protocol, override
+from types import MappingProxyType
+from typing import Annotated, ClassVar, Protocol
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-from ...schema import Open, serializable
+from ...schema import Family, Open, serializable
 from .models import WebQuery, WebSearchHit, WebTimeRange
 
 __all__ = [
+    "SEARCH_BACKENDS",
     "AnySearchBackend",
     "Openserp",
     "SearchBackend",
-    "SearchBackendKind",
     "SearchPage",
     "Searxng",
 ]
@@ -37,7 +38,7 @@ def _hit(
     )
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SearchPage:
     """What a backend answered one search with.
 
@@ -69,8 +70,8 @@ class SearchBackend(Protocol):
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class _Backend(ABC):
-    """A metasearch service `WebSearch` queries over its HTTP JSON API.
+class _Backend:
+    """The fields of a metasearch service `WebSearch` queries over its HTTP JSON API, whose subclasses implement `SearchBackend`.
 
     A backend only translates: a search into a request to its endpoint, and the response body into a `SearchPage`.
     The tool owns the request, its errors, and everything done with the results.
@@ -89,23 +90,19 @@ class _Backend(ABC):
 
         return base._replace(path=str(PurePosixPath(base.path, self.path))).geturl()
 
-    @abstractmethod
-    def params(self, search: WebQuery, max_results: int) -> dict[str, str | None]:
-        """The query parameters that run a search, `None` for one left out."""
 
-    @abstractmethod
-    def parse(self, content: bytes) -> SearchPage:
-        """Reads a response body, raising `ValidationError` on a foreign one."""
+class _Parsed(BaseModel):
+    model_config = ConfigDict(frozen=True)
 
 
-class _SearxngResult(BaseModel):
+class _SearxngResult(_Parsed):
     url: str | None = None
     title: str = ""
     content: str = ""
     published_date: str | None = Field(default=None, alias="publishedDate")
 
 
-class _SearxngResponse(BaseModel):
+class _SearxngResponse(_Parsed):
     results: tuple[_SearxngResult, ...] = ()
     unresponsive_engines: tuple[tuple[str, str], ...] = ()
 
@@ -119,9 +116,7 @@ class Searxng(_Backend):
     """
 
     path: ClassVar[str] = "search"
-    kind: Literal["searxng"] = field(default="searxng", repr=False)
 
-    @override
     def params(self, search: WebQuery, max_results: int) -> dict[str, str | None]:
         return {
             "q": search.query,
@@ -131,7 +126,6 @@ class Searxng(_Backend):
             "time_range": search.time_range,
         }
 
-    @override
     def parse(self, content: bytes) -> SearchPage:
         payload = _SearxngResponse.model_validate_json(content)
         hits = (
@@ -147,27 +141,29 @@ class Searxng(_Backend):
         )
 
 
-class _OpenserpResult(BaseModel):
+class _OpenserpResult(_Parsed):
     url: str | None = None
     title: str = ""
     snippet: str = ""
 
 
-class _OpenserpMeta(BaseModel):
+class _OpenserpMeta(_Parsed):
     engines_failed: tuple[str, ...] = ()
 
 
-class _OpenserpResponse(BaseModel):
+class _OpenserpResponse(_Parsed):
     results: tuple[_OpenserpResult, ...] = ()
     meta: _OpenserpMeta = _OpenserpMeta()
 
 
-_TIME_RANGE_DAYS: dict[WebTimeRange, int] = {
-    "day": 1,
-    "week": 7,
-    "month": 31,
-    "year": 365,
-}
+_TIME_RANGE_DAYS: Mapping[WebTimeRange, int] = MappingProxyType(
+    {
+        "day": 1,
+        "week": 7,
+        "month": 31,
+        "year": 365,
+    }
+)
 
 
 @serializable
@@ -180,9 +176,7 @@ class Openserp(_Backend):
     """
 
     path: ClassVar[str] = "mega/search"
-    kind: Literal["openserp"] = field(default="openserp", repr=False)
 
-    @override
     def params(self, search: WebQuery, max_results: int) -> dict[str, str | None]:
         language, _, region = (search.language or "").partition("-")
         today = datetime.now(UTC).date()
@@ -199,7 +193,6 @@ class Openserp(_Backend):
             "date": since,
         }
 
-    @override
     def parse(self, content: bytes) -> SearchPage:
         payload = _OpenserpResponse.model_validate_json(content)
         hits = (
@@ -212,8 +205,8 @@ class Openserp(_Backend):
         )
 
 
-type SearchBackendKind = Annotated[Searxng | Openserp, Field(discriminator="kind")]
+SEARCH_BACKENDS = Family("search backend", (Searxng, Openserp))
 """The backends of `WebSearch` a spec names."""
 
-type AnySearchBackend = Open[SearchBackendKind, SearchBackend]
-"""A `SearchBackendKind` or any other `SearchBackend` of Python code, which serialized forms and JSON Schemas only know as `SearchBackendKind`."""
+type AnySearchBackend = Annotated[SearchBackend, Open(SEARCH_BACKENDS)]
+"""One of `SEARCH_BACKENDS` or any other `SearchBackend` of Python code, which serialized forms and JSON Schemas only know as one of `SEARCH_BACKENDS`."""

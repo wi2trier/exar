@@ -1,21 +1,20 @@
-"""Helpers shared by the memories: digests, the default measure, the ranking of searches, and the authorization of writes."""
+"""Helpers shared by the memories: digests, the default measure, the ranking and fusion of searches, and the authorization of writes."""
 
-import asyncio
 import hashlib
 import re
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from heapq import nlargest
 
-from ..agents import approve
+from .._shared.aio import to_thread
+from .._shared.fusion import RRF_K, reciprocal_rank_fusion
+from .._tooling import tool_action
+from ..agents import approval
 from ..policy import authorize
-from ..tools import tool_action
-from ..typing import Action, Changes, Decision, Hit, Measure
+from ..typing import Action, Decision, Edit, Hit, Measure
 
-__all__ = ["digest", "top_hits", "word_coverage"]
+__all__ = ["RRF_K", "digest", "fuse", "top_hits", "word_coverage"]
 
 _WORDS = re.compile(r"\w+")
-_RRF_K = 60
-"""Smoothing constant of reciprocal rank fusion, larger values narrow the gap between top ranks."""
 
 
 def digest(text: str) -> str:
@@ -50,7 +49,12 @@ def word_coverage(text: str, query: str, /) -> float:
 def top_hits[K, V](
     scores: Mapping[K, float], values: Mapping[K, V], limit: int | None
 ) -> list[Hit[K, V]]:
-    """The entries of the highest scores as hits, ties in mapping order, all if `limit` is None."""
+    """The entries of the highest scores as hits, ties in mapping order, all if `limit` is None, for memories of your own.
+
+    Examples:
+        >>> [hit.key for hit in top_hits({"a": 0.5, "b": 0.9}, {"a": 1, "b": 2}, 1)]
+        ['b']
+    """
     ranked = (
         sorted(scores, key=scores.__getitem__, reverse=True)
         if limit is None
@@ -60,19 +64,21 @@ def top_hits[K, V](
     return [Hit(key=key, value=values[key], score=scores[key]) for key in ranked]
 
 
-def _fuse[K, V](
+def fuse[K, V](
     rankings: Iterable[Sequence[Hit[K, V]]],
     /,
     *,
     weights: Sequence[float] | None = None,
     limit: int,
+    k: int = RRF_K,
 ) -> list[Hit[K, V]]:
-    """Fuses rankings by weighted reciprocal rank fusion, an entry scores the sum of `weight / (60 + rank)`.
+    """Fuses rankings by weighted reciprocal rank fusion, an entry scores the sum of `weight / (k + rank)`.
 
-    Ranks stay comparable when scores are not, such as across several queries or memories.
+    Ranks stay comparable when scores are not, such as across several queries or memories,
+    so a memory of your own fuses the rankings of the several queries of its `search` with it.
 
     Examples:
-        >>> fused = _fuse(
+        >>> fused = fuse(
         ...     [
         ...         [Hit(key="a", value=1, score=0.9), Hit(key="b", value=2, score=0.1)],
         ...         [Hit(key="b", value=2, score=0.8), Hit(key="c", value=3, score=0.5)],
@@ -82,18 +88,11 @@ def _fuse[K, V](
         >>> [hit.key for hit in fused]
         ['b', 'a']
     """
-    scores: dict[K, float] = {}
-    values: dict[K, V] = {}
-    weighted = (
-        zip(rankings, weights, strict=True)
-        if weights is not None
-        else ((ranking, 1.0) for ranking in rankings)
+    rankings = list(rankings)
+    values = {hit.key: hit.value for ranking in rankings for hit in ranking}
+    scores = reciprocal_rank_fusion(
+        ([hit.key for hit in ranking] for ranking in rankings), weights, k
     )
-
-    for ranking, weight in weighted:
-        for rank, hit in enumerate(ranking, start=1):
-            scores[hit.key] = scores.get(hit.key, 0.0) + weight / (_RRF_K + rank)
-            values.setdefault(hit.key, hit.value)
 
     return top_hits(scores, values, limit)
 
@@ -115,10 +114,10 @@ def _rank[K, V](
         for query in queries
     ]
 
-    return rankings[0] if len(rankings) == 1 else _fuse(rankings, limit=limit)
+    return rankings[0] if len(rankings) == 1 else fuse(rankings, limit=limit)
 
 
-async def _search[K, V](
+async def search_entries[K, V](
     cases: Mapping[K, V],
     queries: Sequence[str],
     text: Callable[[V], str],
@@ -127,24 +126,41 @@ async def _search[K, V](
 ) -> list[Hit[K, V]]:
     """The entries whose text the measure scores highest for the queries, in a worker thread.
 
-    The rankings of several queries are fused by reciprocal rank fusion, see `_fuse`.
+    The rankings of several queries are fused by reciprocal rank fusion, see `fuse`.
     """
-    return await asyncio.to_thread(lambda: _rank(cases, queries, text, measure, limit))
+    return await to_thread(_rank, cases, queries, text, measure, limit)
 
 
-async def _authorize[K, V](
-    changes: Changes[K, V], decision_of: Callable[[Action], Decision], name: str
+async def authorize_changes[K, V](
+    changes: Sequence[Edit[K, V]],
+    decision_of: Callable[[Action], Decision],
+    name: str,
+    targets: Sequence[str] | None = None,
 ) -> None:
     """Lets every change pass if its decision allows it or asks and the approver of the run approves it.
 
-    Each change is an action of kind `"tool"` named after the memory with effect `"write"` and its key as target,
-    and outside a run nothing that is asked about passes, see `exar.agents.approve`.
+    Each change is an action of kind `"tool"` named after the memory with effect `"write"`, its key as target, or the matching one of `targets` if given,
+    and its operation, reason, rule, similarity, and related keys as details,
+    and outside a run nothing that is asked about passes, see `exar.agents.approval`.
 
     Raises:
         exar.errors.Refused: If a change does not pass.
     """
-    for change in changes.items:
+    for change, target in zip(
+        changes,
+        targets or [None if c.key is None else str(c.key) for c in changes],
+        strict=True,
+    ):
         action = tool_action(
-            name, "write", target=None if change.key is None else str(change.key)
+            name,
+            "write",
+            {
+                "op": change.op,
+                "reason": change.reason,
+                "rule": change.rule,
+                "score": change.score,
+                "related": change.related,
+            },
+            target=target,
         )
-        await authorize(decision_of(action), action, approve)
+        await authorize(decision_of(action), action, approval)

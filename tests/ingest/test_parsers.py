@@ -14,6 +14,7 @@ import PIL.Image
 import pytest
 
 from exar.ingest import (
+    AsyncWithFallback,
     Docling,
     Email,
     IncompleteConversion,
@@ -21,40 +22,37 @@ from exar.ingest import (
     Kreuzberg,
     Offloaded,
     Pandoc,
-    Parsed,
-    Parser,
     PdfOxide,
     Pdftotext,
     PlainText,
     RemoteOcr,
     Repaired,
-    Route,
-    WithFallback,
     WithMacros,
     fingerprint,
     garbled,
     png,
 )
+from exar.typing import Parsed, SyncParser
 
 
-@dataclass(frozen=True, slots=True)
-class Fixed(Parser):
+@dataclass(slots=True, frozen=True)
+class Fixed(SyncParser):
     markdown: str
 
     def __call__(self, source: Path, /) -> Parsed:
         return Parsed(markdown=self.markdown)
 
 
-@dataclass(frozen=True, slots=True)
-class Failing(Parser):
+@dataclass(slots=True, frozen=True)
+class Failing(SyncParser):
     error: Exception = field(default_factory=lambda: ValueError("unreadable"))
 
     def __call__(self, source: Path, /) -> Parsed:
         raise self.error
 
 
-@dataclass(frozen=True, slots=True)
-class Recording(Parser):
+@dataclass(slots=True, frozen=True)
+class Recording(SyncParser):
     name: str
     prepared: list[str]
 
@@ -80,34 +78,30 @@ def test_plain_text_decodes_legacy_text(tmp_path: Path) -> None:
         PlainText()(source)
 
 
-def test_route_and_fallback(tmp_path: Path) -> None:
+async def test_fallback(tmp_path: Path) -> None:
     source = tmp_path / "scan.PDF"
     source.touch()
-    garbled_pdf = Fixed("/G56/G6F/G6C/G75/G6D/G65")
-    parser = Route(
-        parsers={
-            ".pdf": WithFallback(
-                primary=garbled_pdf, fallback=Fixed("Volume"), trigger=garbled
-            )
-        },
-        default=WithFallback(primary=Failing(), fallback=Failing()),
-    )
+    garbled_pdf = Offloaded(Fixed("/G56/G6F/G6C/G75/G6D/G65"))
 
-    assert parser(source).markdown == "Volume"
-    assert WithFallback(primary=garbled_pdf, fallback=Failing(), trigger=garbled)(
-        source
-    ) == Parsed(markdown=garbled_pdf.markdown)
+    assert (
+        await AsyncWithFallback(
+            primary=garbled_pdf, fallback=Offloaded(Fixed("Volume")), trigger=garbled
+        )(source)
+    ).markdown == "Volume"
+    assert await AsyncWithFallback(
+        primary=garbled_pdf, fallback=Offloaded(Failing()), trigger=garbled
+    )(source) == Parsed(markdown="/G56/G6F/G6C/G75/G6D/G65")
 
     with pytest.raises(ValueError, match="unreadable"):
-        parser(tmp_path / "notes.docx")
-
-    with pytest.raises(ValueError, match="unreadable"):
-        WithFallback(primary=Failing(), fallback=Fixed(" \n"))(source)
+        await AsyncWithFallback(
+            primary=Offloaded(Failing()), fallback=Offloaded(Fixed(" \n"))
+        )(source)
 
     # A conversion cut short is raised rather than replaced by a fallback reading less.
     with pytest.raises(IncompleteConversion):
-        WithFallback(
-            primary=Failing(IncompleteConversion("page 2")), fallback=Fixed("Native")
+        await AsyncWithFallback(
+            primary=Offloaded(Failing(IncompleteConversion("page 2"))),
+            fallback=Offloaded(Fixed("Native")),
         )(source)
 
 
@@ -128,21 +122,45 @@ def test_with_macros_appends_the_macros_of_a_document(tmp_path: Path) -> None:
     assert parser(note).markdown == "# Sheet\n"
 
 
-async def test_wrappers_prepare_every_parser_they_run_where_it_runs() -> None:
-    prepared: list[str] = []
-    parser = Route(
-        parsers={
-            ".pdf": WithFallback(
-                primary=Recording("primary", prepared),
-                fallback=Repaired(parser=Recording("repaired", prepared)),
-            )
-        },
-        default=Recording("default", prepared),
+def test_repaired_joins_hyphenated_words_and_inlines_footnotes(tmp_path: Path) -> None:
+    source = tmp_path / "scan.pdf"
+    markdown = "A Verbin-\ndung[^1], `co-\nde`.\n\n[^1]: A note.\n"
+
+    assert (
+        Repaired(parser=Fixed(markdown))(source).markdown
+        == "A Verbindung (A note), `co-\nde`.\n\n"
+    )
+    assert (
+        Repaired(parser=Fixed(markdown), dehyphenate=False, footnotes=False)(
+            source
+        ).markdown
+        == markdown
     )
 
-    await Offloaded(parser).prepare()
 
-    assert prepared == ["primary", "repaired", "default"]
+async def test_wrappers_prepare_every_parser_they_run_where_it_runs() -> None:
+    prepared: list[str] = []
+
+    for parser in (
+        WithMacros(parser=Recording("wrapped", prepared)),
+        Repaired(parser=Recording("repaired", prepared)),
+    ):
+        await Offloaded(parser).prepare()
+
+    assert prepared == ["wrapped", "repaired"]
+
+
+async def test_async_fallback_runs_each_parser_as_a_task_of_its_own(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "scan.pdf"
+    source.touch()
+
+    parser = AsyncWithFallback(
+        primary=Offloaded(Failing()), fallback=Offloaded(Fixed("Volume"))
+    )
+
+    assert (await parser(source)).markdown == "Volume"
 
 
 @pytest.mark.skipif(shutil.which("pandoc") is None, reason="needs pandoc")
@@ -273,6 +291,16 @@ def test_docling_runs_ocr_only_where_it_changes_the_conversion(tmp_path: Path) -
     assert not _ocr_locally(tmp_path / "photo.png", Docling(ocr=False))
 
 
+def test_docling_shares_a_converter_between_settings_that_change_no_model() -> None:
+    pytest.importorskip("docling")
+    from exar.ingest._docling import _models
+
+    other = Docling(skip_ocr_with_text=False, ocr_languages=("deu",))
+
+    assert _models(Docling(), False) == _models(other, False)
+    assert _models(Docling(), True) != _models(other, True)
+
+
 def test_docling_prepares_the_converter_it_reads_pdfs_with(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -307,7 +335,7 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
         VlmPipelineOptions,
     )
 
-    from exar.ingest._docling import _build, _EngineOptions, _RemotePipeline
+    from exar.ingest._docling import _build, _EngineOptions, _models, _RemotePipeline
 
     remote = RemoteOcr(
         preset="lightonocr3_4b",
@@ -315,9 +343,10 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
         model="lightonocr-3-4b",
         api_key="secret",
         unix_socket="/run/ocr.sock",
+        proxy="http://proxy:3128",
     )
     config = Docling(remote_ocr=remote)
-    scanned = _build(config, True, remote).format_to_options
+    scanned = _build(_models(config, True, remote)).format_to_options
 
     assert scanned[InputFormat.PDF].pipeline_cls is _RemotePipeline
     assert scanned[InputFormat.IMAGE].pipeline_cls is _RemotePipeline
@@ -331,6 +360,7 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
     assert engine.headers == {"Authorization": "Bearer secret"}
     assert engine.params == {"model": "lightonocr-3-4b"}
     assert engine.unix_socket == "/run/ocr.sock"
+    assert engine.proxy == "http://proxy:3128"
 
     # The endpoint and its key name no output, unlike the preset and the model.
     moved = replace(remote, base_url="http://other/v1", api_key=None, unix_socket=None)
@@ -339,6 +369,30 @@ def test_docling_reads_pages_needing_ocr_with_a_remote_model() -> None:
         Docling(remote_ocr=replace(remote, model="m"))
     )
     assert "secret" not in repr(config)
+
+
+def test_docling_remote_ocr_connects_through_its_proxy_unless_it_has_a_socket() -> None:
+    pytest.importorskip("docling")
+    import httpcore2
+    import httpx2
+    from docling.datamodel.vlm_engine_options import VlmEngineType
+    from pydantic import AnyUrl
+
+    from exar.ingest._docling import _client, _EngineOptions
+
+    url = httpx2.URL("http://localhost:8000/v1/chat/completions")
+    options = _EngineOptions(
+        engine_type=VlmEngineType.API, url=AnyUrl(str(url)), proxy="http://proxy:3128"
+    )
+    proxied = _client(options)._transport_for_url(url)
+    direct = _client(
+        options.model_copy(update={"unix_socket": "/run/ocr.sock"})
+    )._transport_for_url(url)
+
+    assert isinstance(proxied, httpx2.HTTPTransport)
+    assert isinstance(proxied._pool, httpcore2.HTTPProxy)
+    assert isinstance(direct, httpx2.HTTPTransport)
+    assert not isinstance(direct._pool, httpcore2.HTTPProxy)
 
 
 def _remote_ocr(
@@ -352,7 +406,7 @@ def _remote_ocr(
 
     from exar.ingest import _docling, resources
 
-    monkeypatch.setattr(resources, "_LOADER", resources.Loader())
+    monkeypatch.setattr(resources, "SHARED", resources.Loader())
     requests: list[dict[str, object]] = []
 
     def handle(request: httpx2.Request) -> httpx2.Response:
@@ -365,7 +419,7 @@ def _remote_ocr(
     monkeypatch.setattr(
         _docling,
         "_client",
-        lambda options, unix_socket: httpx2.Client(
+        lambda options: httpx2.Client(
             transport=httpx2.MockTransport(handle), headers=options.headers
         ),
     )
@@ -417,7 +471,7 @@ def test_docling_reads_a_page_the_remote_model_failed_on_with_tesseract(
     document = DoclingDocument(name="local")
     _ = document.add_text(label=DocItemLabel.TEXT, text="Tesseract text")
 
-    @dataclass(frozen=True, slots=True)
+    @dataclass(slots=True, frozen=True)
     class Local:
         document: DoclingDocument
         status: ConversionStatus = ConversionStatus.SUCCESS
@@ -453,7 +507,7 @@ def test_docling_raises_instead_of_dropping_pages_it_did_not_read(
     document = DoclingDocument(name="native")
     _ = document.add_text(label=DocItemLabel.TEXT, text="Native text")
 
-    @dataclass(frozen=True, slots=True)
+    @dataclass(slots=True, frozen=True)
     class Local:
         document: DoclingDocument
         status: ConversionStatus = ConversionStatus.SUCCESS
@@ -527,13 +581,13 @@ def test_docling_sends_only_the_pages_needing_ocr_to_the_remote_model(
         ),
     )
 
-    @dataclass(frozen=True, slots=True)
+    @dataclass(slots=True, frozen=True)
     class Converted:
         document: DoclingDocument
         status: ConversionStatus = ConversionStatus.SUCCESS
         errors: tuple[()] = ()
 
-    @dataclass(frozen=True, slots=True)
+    @dataclass(slots=True, frozen=True)
     class Local:
         def convert(self, source: Path) -> Converted:
             return Converted(native)
@@ -621,7 +675,7 @@ def _scan_pdf(path: Path) -> Path:
 )
 def test_images_are_dropped_with_their_references_unless_extracted(
     tmp_path: Path,
-    parser: Callable[..., Parser],
+    parser: Callable[..., Callable[[Path], Parsed]],
     backend: str | None,
     write: Callable[[Path], Path],
 ) -> None:
@@ -650,6 +704,39 @@ def test_json_lines_of_differing_keys_share_a_table(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError):
         Json()(source)
+
+
+def test_json_keeps_colliding_and_unusual_keys_apart(tmp_path: Path) -> None:
+    source = tmp_path / "data.json"
+    source.write_text(
+        json.dumps(
+            {
+                "a.b": 1,
+                "a": {"b": 2},
+                "x\n## injected": 3,
+                "empty": [{}, {}],
+                "wide": [{f"k{index}": index for index in range(65)}, {"k0": 0}],
+            }
+        )
+    )
+
+    assert Json()(source).markdown == (
+        "| key | value |\n| --- | --- |\n"
+        '| "a.b" | 1 |\n| a.b | 2 |\n| "x\\n## injected" | 3 |\n'
+        + "| empty | [{}, {}] |\n"
+        + "".join(f"| wide[0].k{index} | {index} |\n" for index in range(65))
+        + "| wide[1].k0 | 0 |\n"
+    )
+
+
+def test_a_fallback_parser_has_a_fingerprint() -> None:
+    primary = Offloaded(PlainText())
+
+    assert fingerprint(
+        AsyncWithFallback(primary=primary, fallback=Offloaded(PlainText()))
+    ) != fingerprint(
+        AsyncWithFallback(primary=primary, fallback=Offloaded(PlainText(fence=False)))
+    )
 
 
 def test_email_prefers_plain_text_and_lists_attachments() -> None:

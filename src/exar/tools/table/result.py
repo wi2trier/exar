@@ -25,7 +25,7 @@ def relation_name(index: int) -> str:
     return RELATION if not index else f"{RELATION}{index + 1}"
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TextColumn:
     """A column the file stores as text, and the dtype its values parse as."""
 
@@ -44,7 +44,7 @@ class TextColumn:
         return self.parsed == self.total
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class HeaderGuess:
     """The header rows that would put a table's column names where they seem to be.
 
@@ -59,7 +59,7 @@ class HeaderGuess:
     """The column names that skipping those rows would give."""
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class QueriedTable:
     """One file the query was run against, under the SQL name it took."""
 
@@ -76,9 +76,11 @@ class QueriedTable:
     """Text columns that hold numbers or dates, retyped where every value did."""
 
     header_guess: HeaderGuess | None = None
+    nested: tuple[str, ...] = ()
+    """The nested columns of a parquet file, which a query cannot read, since one row of them may unpack to any number of values."""
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TableResult:
     """The rows a query returned, with the tables they came from.
 

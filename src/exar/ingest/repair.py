@@ -8,7 +8,7 @@ from collections.abc import Iterable
 
 from tree_sitter import Node, Parser, Query, QueryCursor
 
-from ._markdown import _BLOCK, _INLINE, _inlines, _spans, _text, prose
+from ._markdown import BLOCK, INLINE, char_spans, inline_blocks, node_text, prose
 
 __all__ = ["dehyphenate", "inline_footnotes"]
 
@@ -18,10 +18,10 @@ _SUSPENDED = frozenset({"and", "or", "nor", "und", "oder", "bzw", "sowie"})
 _CONTINUATION = frozenset(" \t>")
 """What may lie between a line break and the next word of a paragraph, its indentation and the markers of its quotes."""
 
-_LINKS = Query(_INLINE, "(shortcut_link) @link")
+_LINKS = Query(INLINE, "(shortcut_link) @link")
 """The shortcut links of inline text, such as the reference `[^1]` to a footnote."""
 
-_DEFINITIONS = Query(_BLOCK, "(link_reference_definition) @definition")
+_DEFINITIONS = Query(BLOCK, "(link_reference_definition) @definition")
 """The link reference definitions, such as a footnote of one word, `[^1]: Word`."""
 
 
@@ -86,7 +86,7 @@ def _label(node: Node | None) -> str | None:
     if node is None or node.type != "shortcut_link":
         return None
 
-    label = _text(node.named_child(0))
+    label = node_text(node.named_child(0))
 
     return label[1:] if label.startswith("^") and len(label) > 1 else None
 
@@ -108,8 +108,8 @@ def inline_footnotes(markdown: str, /) -> str:
         return markdown
 
     data = markdown.encode()
-    root = Parser(_BLOCK).parse(data).root_node
-    inlines = _inlines(data, root)
+    root = Parser(BLOCK).parse(data).root_node
+    inlines = inline_blocks(data, root)
     definitions: dict[str, str] = {}
     removed: list[tuple[int, int]] = []
 
@@ -134,7 +134,7 @@ def inline_footnotes(markdown: str, /) -> str:
 
     # A footnote of one word parses as a link reference definition, its word the destination.
     for node in QueryCursor(_DEFINITIONS).captures(root).get("definition", []):
-        if (label := _text(node.named_child(0))).startswith("[^") and (
+        if (label := node_text(node.named_child(0))).startswith("[^") and (
             target := node.named_child(1)
         ) is not None:
             definitions.setdefault(
@@ -161,7 +161,7 @@ def inline_footnotes(markdown: str, /) -> str:
         if (words := definitions.get(_label(node) or "")) is not None
     ]
     edits = sorted([*references, *((start, end, "") for start, end in removed)])
-    spans = _spans(data, ((start, end) for start, end, _ in edits))
+    spans = char_spans(data, ((start, end) for start, end, _ in edits))
 
     return _apply(
         markdown,

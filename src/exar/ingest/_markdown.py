@@ -7,9 +7,21 @@ from types import CapsuleType
 import tree_sitter_markdown
 from tree_sitter import Language, Node, Parser, Query, QueryCursor
 
-from .model import Chunk
+from ..typing import Chunk
 
-__all__ = ["Image", "Piece", "Split", "images", "pieces", "prose"]
+__all__ = [
+    "BLOCK",
+    "INLINE",
+    "Image",
+    "Piece",
+    "Split",
+    "char_spans",
+    "images",
+    "inline_blocks",
+    "node_text",
+    "pieces",
+    "prose",
+]
 
 
 def _language(capsule: CapsuleType) -> Language:
@@ -17,19 +29,19 @@ def _language(capsule: CapsuleType) -> Language:
     return Language(capsule)
 
 
-_BLOCK = _language(tree_sitter_markdown.language())
-_INLINE = _language(tree_sitter_markdown.inline_language())
+BLOCK = _language(tree_sitter_markdown.language())
+INLINE = _language(tree_sitter_markdown.inline_language())
 
-_TEXTS = Query(_BLOCK, "[(inline) (pipe_table_cell)] @text")
+_TEXTS = Query(BLOCK, "[(inline) (pipe_table_cell)] @text")
 """The inline text of the blocks, which the inline grammar parses."""
 
 _IMAGES = Query(
-    _INLINE, "(image (image_description)? @alt (link_destination) @path) @image"
+    INLINE, "(image (image_description)? @alt (link_destination) @path) @image"
 )
 """The inline images, without the references, whose path lies elsewhere."""
 
 _VERBATIM = Query(
-    _INLINE,
+    INLINE,
     "[(code_span) (email_autolink) (html_tag) (latex_block) (link_destination) (uri_autolink)] @verbatim",
 )
 """The inline nodes that are no prose, such as code, math, HTML, and the targets of links."""
@@ -61,7 +73,7 @@ type Split = Callable[[str, int, bool], Sequence[Chunk]]
 """Splits a block into parts of at most a number of tokens, or a table into rows under its header."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Heading:
     """The heading of a section, its title, the byte offset it starts at, and its line as written."""
 
@@ -70,7 +82,7 @@ class Heading:
     line: str
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Piece:
     """A span of a document to chunk as one, with the headings of the sections it lies in, and its tokens.
 
@@ -95,7 +107,7 @@ class Piece:
         return tuple(heading.title for heading in self.headings)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Image:
     """An inline image of a document, its character span, alternative text, and path."""
 
@@ -120,7 +132,7 @@ def _measured[T: (str, bytes)](
     return result
 
 
-def _spans(data: bytes, spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+def char_spans(data: bytes, spans: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
     """Increasing byte *spans* of the UTF-8 *data* as character spans, measuring every slice once."""
     offsets = iter(_measured(data, (o for span in spans for o in span), _decoded))
 
@@ -135,7 +147,7 @@ def _decoded(data: bytes) -> int:
     return len(data.decode())
 
 
-def _text(node: Node | None) -> str:
+def node_text(node: Node | None) -> str:
     return "" if node is None or node.text is None else node.text.decode()
 
 
@@ -151,10 +163,10 @@ def _title(section: Node) -> str:
         return ""
 
     # Its marker comes first, then its text, which an empty heading lacks.
-    return " ".join(_text(heading.named_child(1)).split())
+    return " ".join(node_text(heading.named_child(1)).split())
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True)
 class _Walk:
     """Splits the nodes of a document, its UTF-8 *data*, into pieces by byte offsets, counting each block once."""
 
@@ -172,10 +184,10 @@ class _Walk:
         alone: bool = False,
     ) -> Piece:
         return Piece(
-            start,
-            end,
-            headings,
-            self.count(self.data[start:end].decode()),
+            start=start,
+            end=end,
+            headings=headings,
+            tokens=self.count(self.data[start:end].decode()),
             alone=alone,
         )
 
@@ -191,7 +203,10 @@ class _Walk:
         if node.type == "section" and (title := _title(node)):
             heading = node.children[0]
             line = self.data[heading.start_byte : heading.end_byte].decode().strip()
-            headings = (*headings, Heading(title, heading.start_byte, line))
+            headings = (
+                *headings,
+                Heading(title=title, start=heading.start_byte, line=line),
+            )
 
         # No tokenizer yields more tokens than bytes, so a node of at most `size` bytes fits without a descent.
         if node.end_byte - start <= self.size:
@@ -240,7 +255,12 @@ class _Walk:
 
             if tokens <= self.size:
                 # Built directly, since `replace` is slow on this hot path.
-                result[-1] = Piece(last.start, piece.end, last.headings, tokens)
+                result[-1] = Piece(
+                    start=last.start,
+                    end=piece.end,
+                    headings=last.headings,
+                    tokens=tokens,
+                )
                 return
 
         result.append(piece)
@@ -250,7 +270,7 @@ class _Walk:
     ) -> list[Piece]:
         """The parts of a block too long for one piece, the first one from *lead* where it still fits."""
         table = node.type == "pipe_table"
-        block = _text(node)
+        block = node_text(node)
         limit = self.size if lead is None else self.size - self.size // _LEAD_RESERVE
         parts = self.split(block, limit, table)
         bounds = iter(
@@ -260,12 +280,12 @@ class _Walk:
         )
         pieces = [
             Piece(
-                node.start_byte + start,
-                node.start_byte + end,
-                headings,
-                part.tokens,
-                part.text if table else None,
-                table,
+                start=node.start_byte + start,
+                end=node.start_byte + end,
+                headings=headings,
+                tokens=part.tokens,
+                text=part.text if table else None,
+                alone=table,
             )
             for part, start, end in zip(parts, bounds, bounds, strict=True)
         ]
@@ -305,9 +325,9 @@ def pieces(
     """
     data = markdown.encode()
     found = _Walk(data, size, count, split).children(
-        Parser(_BLOCK).parse(data).root_node, (), None
+        Parser(BLOCK).parse(data).root_node, (), None
     )
-    spans = _spans(data, ((piece.start, piece.end) for piece in found))
+    spans = char_spans(data, ((piece.start, piece.end) for piece in found))
 
     return [
         replace(
@@ -338,10 +358,10 @@ def images(markdown: str) -> list[Image]:
     if b"![" not in data:
         return []
 
-    inline = Parser(_INLINE)
+    inline = Parser(INLINE)
     texts = (
         QueryCursor(_TEXTS)
-        .captures(Parser(_BLOCK).parse(data).root_node)
+        .captures(Parser(BLOCK).parse(data).root_node)
         .get("text", [])
     )
     found: list[tuple[Node, Node | None, Node]] = []
@@ -356,22 +376,24 @@ def images(markdown: str) -> list[Image]:
             alt = match.get("alt")
             found.append((match["image"][0], alt[0] if alt else None, match["path"][0]))
 
-    spans = _spans(data, ((image.start_byte, image.end_byte) for image, _, _ in found))
+    spans = char_spans(
+        data, ((image.start_byte, image.end_byte) for image, _, _ in found)
+    )
 
     return [
         Image(
-            start,
-            end,
-            _text(alt),
-            _text(path).strip().removeprefix("<").removesuffix(">"),
+            start=start,
+            end=end,
+            alt=node_text(alt),
+            path=node_text(path).strip().removeprefix("<").removesuffix(">"),
         )
         for (_, alt, path), (start, end) in zip(found, spans, strict=True)
     ]
 
 
-def _inlines(data: bytes, root: Node) -> list[tuple[Node, Node]]:
+def inline_blocks(data: bytes, root: Node) -> list[tuple[Node, Node]]:
     """The blocks of inline text below *root*, a block tree of the UTF-8 *data*, in order, each with its root of the inline grammar."""
-    inline = Parser(_INLINE)
+    inline = Parser(INLINE)
     texts = QueryCursor(_TEXTS).captures(root).get("text", [])
     result: list[tuple[Node, Node]] = []
 
@@ -395,7 +417,7 @@ def prose(markdown: str) -> str:
     data = markdown.encode()
     texts: list[tuple[int, int]] = []
 
-    for _, root in _inlines(data, Parser(_BLOCK).parse(data).root_node):
+    for _, root in inline_blocks(data, Parser(BLOCK).parse(data).root_node):
         position = root.start_byte
         verbatim = QueryCursor(_VERBATIM).captures(root).get("verbatim", [])
 
@@ -410,7 +432,7 @@ def prose(markdown: str) -> str:
     parts: list[str] = []
     position = 0
 
-    for start, end in _spans(data, texts):
+    for start, end in char_spans(data, texts):
         parts += ["\0" * (start - position), markdown[start:end]]
         position = end
 

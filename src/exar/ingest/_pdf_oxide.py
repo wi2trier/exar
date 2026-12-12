@@ -2,32 +2,15 @@
 
 import tempfile
 from pathlib import Path
-from typing import Protocol, TypedDict
+from typing import TypedDict
 
 from pdf_oxide import OcrConfig, OcrEngine, PdfDocument
 from pydantic import TypeAdapter
 
-from .model import Parsed, collect_assets
+from ..typing import Parsed
+from ._fields import PdfOxideFields
+from .model import collect_assets
 from .resources import load
-
-
-class Settings(Protocol):
-    """What the backend reads of the configuration of `PdfOxide`."""
-
-    @property
-    def preserve_layout(self) -> bool: ...
-
-    @property
-    def detect_headings(self) -> bool: ...
-
-    @property
-    def extract_assets(self) -> bool: ...
-
-    @property
-    def ocr_models(self) -> tuple[Path, Path, Path] | None: ...
-
-    @property
-    def threads(self) -> int: ...
 
 
 class _Options(TypedDict):
@@ -49,7 +32,7 @@ def _engine(models: tuple[Path, Path, Path], threads: int) -> OcrEngine:
     return OcrEngine(*map(str, models), OcrConfig(num_threads=threads))
 
 
-def parse(source: Path, config: Settings) -> Parsed:
+def parse(source: Path, config: PdfOxideFields) -> Parsed:
     """Parses a PDF, running OCR on the pages without a text layer if OCR models are given."""
     document = PdfDocument(str(source))
     engine = (

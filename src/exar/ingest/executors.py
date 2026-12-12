@@ -13,6 +13,7 @@ which unpickles their replies, so input that takes over a worker takes over the 
 It is a `concurrent.futures.Executor`, so it plugs into `loop.run_in_executor` and the executor parameters of cbrkit.
 """
 
+import fcntl
 import os
 import pickle
 import shutil
@@ -20,16 +21,18 @@ import signal
 import sys
 import tempfile
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Executor, Future, InvalidStateError
 from contextlib import suppress
 from dataclasses import dataclass, field
-from functools import partial
+from functools import cache, partial
 from multiprocessing import get_context
 from multiprocessing.connection import wait
 from multiprocessing.process import BaseProcess
+from pathlib import Path
 from queue import Empty, SimpleQueue
-from typing import Any
+from typing import Any, override
 
 if sys.platform == "win32":
     from multiprocessing.connection import PipeConnection as Connection
@@ -38,6 +41,7 @@ else:
 
 __all__ = [
     "WORKER_TMP_PREFIX",
+    "LazyPool",
     "ProcessPool",
     "WorkerCrashed",
     "limit_threads",
@@ -61,9 +65,42 @@ _CONTEXT = get_context()
 WORKER_TMP_PREFIX = "exar-worker-"
 """What starts the name of the temporary directory of a worker, which a crash of the caller leaves behind.
 
-The name is this prefix, the pid of the caller that created it, a dash, and a random suffix,
-so a sweep can tell the directories of live callers from those of dead ones.
+The name is this prefix, the pid of the caller that created it, a dash, and a random suffix.
+The caller holds a lock on the directory while its worker lives, so a sweep can tell the directories of live callers from those of dead ones,
+also when callers in other containers share the temporary directory and their pids mean nothing here.
 """
+
+_SWEEP_GRACE = 60.0
+"""Seconds before which a directory is left alone, since its caller locks it a moment after creating it."""
+
+
+def _lock(path: str) -> int:
+    """Locks the directory for as long as the returned descriptor stays open, which the end of the process ends too."""
+    descriptor = os.open(path, os.O_RDONLY)
+    fcntl.flock(descriptor, fcntl.LOCK_EX)
+
+    return descriptor
+
+
+@cache
+def _sweep() -> None:
+    """Removes the temporary directories of workers whose caller is gone, once per process."""
+    for path in Path(tempfile.gettempdir()).glob(f"{WORKER_TMP_PREFIX}*"):
+        try:
+            descriptor = os.open(path, os.O_RDONLY)
+        except OSError:
+            continue
+
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            if time.time() - os.fstat(descriptor).st_mtime > _SWEEP_GRACE:
+                shutil.rmtree(path, ignore_errors=True)
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(descriptor)
+
 
 _READY = b"ready"
 """What a worker sends once its initializer ran, before it takes its first task."""
@@ -90,13 +127,17 @@ def limit_threads(threads: int) -> None:
         torch.set_num_threads(threads)
 
 
-def limit_worker(threads: int, max_image_pixels: int | None = None) -> None:
-    """Caps the native thread pools and the image size of this process, an initializer of `ProcessPool`.
+def limit_worker(
+    threads: int, max_image_pixels: int | None = None, max_memory: int | None = None
+) -> None:
+    """Caps the native thread pools, the image size, and the memory of this process, an initializer of `ProcessPool`.
 
     Args:
         threads: Threads of each native thread pool, see `limit_threads`.
         max_image_pixels: Pixels of an image Pillow decodes, such as one embedded in an Office document,
             the decompression bomb limit of Pillow if None.
+        max_memory: Bytes of address space, enforced as `RLIMIT_AS`, past which an allocation fails,
+            unlimited if None and on macOS and Windows, which do not enforce it.
     """
     limit_threads(threads)
 
@@ -104,6 +145,11 @@ def limit_worker(threads: int, max_image_pixels: int | None = None) -> None:
         import PIL.Image
 
         PIL.Image.MAX_IMAGE_PIXELS = max_image_pixels
+
+    if max_memory is not None and sys.platform not in ("darwin", "win32"):
+        import resource
+
+        resource.setrlimit(resource.RLIMIT_AS, (max_memory, max_memory))
 
 
 def preload_workers() -> None:
@@ -182,6 +228,7 @@ class _Worker:
     process: BaseProcess
     connection: Connection
     tmpdir: str
+    lock: int | None
     tasks: int = 0
     _reaped: bool = field(default=False, init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
@@ -209,8 +256,12 @@ class _Worker:
         with self._lock:
             self.process.join()
             self._reaped = True
+            lock, self.lock = self.lock, None
 
         shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+        if lock is not None:
+            os.close(lock)
 
     def stop(self) -> None:
         """Lets an idle worker exit by closing its connection, killing it if it does not.
@@ -286,6 +337,7 @@ class ProcessPool(Executor):
     )
     _closed: bool = field(default=False, init=False, repr=False)
 
+    @override
     def submit[**P, R](
         self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
     ) -> Future[R]:
@@ -305,6 +357,7 @@ class ProcessPool(Executor):
 
         return future
 
+    @override
     def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
         """Stops accepting tasks and stops the workers once the queued tasks are done.
 
@@ -338,7 +391,9 @@ class ProcessPool(Executor):
             TimeoutError: If the initializer outlives the timeout, after the worker is killed.
             WorkerCrashed: If the worker exits before it is ready.
         """
+        _sweep()
         tmpdir = tempfile.mkdtemp(prefix=f"{WORKER_TMP_PREFIX}{os.getpid()}-")
+        lock = _lock(tmpdir)
         connection, child = _CONTEXT.Pipe()
         process = _CONTEXT.Process(
             target=_serve,
@@ -350,11 +405,12 @@ class ProcessPool(Executor):
             process.start()
         except BaseException:
             shutil.rmtree(tmpdir, ignore_errors=True)
+            os.close(lock)
 
             raise
 
         child.close()
-        worker = _Worker(process, connection, tmpdir)
+        worker = _Worker(process, connection, tmpdir, lock)
 
         try:
             ready = connection.poll(self.timeout)
@@ -413,3 +469,51 @@ class ProcessPool(Executor):
         finally:
             if worker is not None:
                 worker.stop()
+
+
+@dataclass(slots=True, eq=False)
+class LazyPool(Executor):
+    """An executor that starts its pool with the first task and again for the first task after a shutdown.
+
+    A host builds its components once with it as their executor,
+    while each lifespan of its server shuts down the pool that the tasks of the lifespan started.
+    It starts no process before the first task and stops none that no task started.
+
+    Args:
+        start: Starts the pool, such as `lambda: ProcessPool(4, timeout=600)`.
+
+    Examples:
+        >>> pool = LazyPool(lambda: ProcessPool(1))
+        >>> pool.submit(pow, 2, 10).result()
+        1024
+        >>> pool.shutdown()
+        >>> pool.submit(pow, 2, 5).result()
+        32
+        >>> pool.shutdown()
+    """
+
+    start: Callable[[], Executor]
+    _pool: Executor | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock, init=False, repr=False
+    )
+
+    @override
+    def submit[**P, R](
+        self, fn: Callable[P, R], /, *args: P.args, **kwargs: P.kwargs
+    ) -> Future[R]:
+        """Schedules a call on the pool of the current lifespan, starting it if there is none."""
+        with self._lock:
+            if self._pool is None:
+                self._pool = self.start()
+
+            return self._pool.submit(fn, *args, **kwargs)
+
+    @override
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        """Shuts down the pool of the current lifespan, which does nothing if no task started one."""
+        with self._lock:
+            pool, self._pool = self._pool, None
+
+        if pool is not None:
+            pool.shutdown(wait, cancel_futures=cancel_futures)

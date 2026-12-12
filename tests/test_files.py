@@ -1,3 +1,4 @@
+import asyncio
 import errno
 import io
 import json
@@ -5,20 +6,30 @@ import os
 import shutil
 from pathlib import Path
 
+import anyio
+import anyio.lowlevel
 import PIL.Image
 import pytest
 from pydantic import TypeAdapter
-from pydantic_ai import BinaryContent, ToolReturn
 
-from exar.helpers import frozendict, get_name
+from exar.errors import Retry
+from exar.helpers import effect_of, get_name
 from exar.ingest import MAX_DIMENSION
 from exar.memory import Mount
 from exar.memory.mounts import canonical, narrow, open_beneath, resolve
-from exar.tools import Retry, effect_of
-from exar.tools.batch import unpack
-from exar.tools.common import resolve_file_or_retry
+from exar.text import hint_suffix
+from exar.tools import ItemFailure, as_result
+from exar.tools.common import WorkerLimiter, resolve_file_or_retry
 from exar.tools.files import DocumentRead, Grep, Jq, Ls, Read
+from exar.tools.files.engines import GrepQuery, Python
 from exar.tools.media import BinaryRead, View
+from exar.typing import File, ToolResult
+
+
+def ok[R](item: R | ItemFailure) -> R:
+    assert not isinstance(item, ItemFailure)
+
+    return item
 
 
 def mounts(*pairs: tuple[Path, str]) -> list[Mount]:
@@ -60,29 +71,98 @@ async def test_grep(tmp_path: Path) -> None:
     (tmp_path / "a.md").write_text("one\nNeedle two\nthree\nfour\nneedle\n")
     (tmp_path / "node_modules").mkdir()
     (tmp_path / "node_modules" / "b.md").write_text("needle\n")
-    (tmp_path / ".hidden.md").write_text("needle\n")
     grep = Grep(mounts=mounts((tmp_path, "/notes")))
 
-    result = await grep("needle")
-
-    assert isinstance(result, ToolReturn)
-    assert [match.file_path for match in result.metadata] == ["/notes/a.md"]
-    assert (
-        result.return_value
-        == "/notes/a.md\n1-one\n2:Needle two\n3-three\n4-four\n5:needle"
+    hint = hint_suffix(
+        [
+            "1 hidden entry (common build and vendor directories), pass include_ignored=True to reveal them"
+        ]
     )
-    assert (await grep("needle", output_mode="count")).return_value == "/notes/a.md: 2"
+    result = await grep.run("needle")
+
+    assert isinstance(result, ToolResult)
+    assert [match.file_path for match in result.data] == ["/notes/a.md"]
     assert (
-        await grep("needle", case_sensitive=True, context=0)
-    ).return_value == "/notes/a.md\n5:needle"
-    assert (await grep("e.*e", literal=True)).return_value == "(no matches)"
-    assert (await grep("needle", glob="*.txt")).return_value == "(no matches)"
+        result.text
+        == f"/notes/a.md\n1-one\n2:Needle two\n3-three\n4-four\n5:needle{hint}"
+    )
     assert (
-        await grep("needle", include_ignored=True, output_mode="files_with_matches")
-    ).return_value == "/notes/a.md\n/notes/node_modules/b.md"
+        await grep.run("needle", output_mode="count")
+    ).text == f"/notes/a.md: 2{hint}"
+    assert (
+        await grep.run("needle", case_sensitive=True, context=0)
+    ).text == f"/notes/a.md\n5:needle{hint}"
+    assert (await grep.run("e.*e", literal=True)).text == f"(no matches){hint}"
+    assert (await grep.run("needle", glob="*.txt")).text == "(no matches)"
+    assert (
+        await grep.run("needle", include_ignored=True, output_mode="files_with_matches")
+    ).text == "/notes/a.md\n/notes/node_modules/b.md"
 
     with pytest.raises(Retry, match="Invalid pattern"):
-        await grep("needle(")
+        await grep.run("needle(")
+
+
+async def test_grep_matches_each_line_alone(tmp_path: Path) -> None:
+    (tmp_path / "a.md").write_text("foo\nbar foo\n")
+
+    for pattern in (r"(?<!\s)foo", r"\Afoo\Z"):
+        [match] = await Python().search(
+            GrepQuery(pattern=pattern, case_sensitive=True, max_count=10),
+            tmp_path,
+            ["a.md"],
+        )
+
+        assert [line.line_number for line in match.lines] == [1]
+
+
+async def test_grep_refuses_patterns_that_backtrack_for_too_long(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "a.md").write_text("a" * 60 + "b\n")
+    grep = Grep(mounts=mounts((tmp_path, "")), engine=Python(timeout_seconds=2))
+
+    assert (await grep.run("b", output_mode="count")).text != "(no matches)"
+
+    with pytest.raises(Retry, match="takes too long"):
+        await grep.run("^(a|aa)+$")
+
+    assert (await grep.run("b", output_mode="count")).text != "(no matches)"
+
+
+def test_worker_limiter_serves_every_event_loop() -> None:
+    limiter = WorkerLimiter(1)
+
+    async def bounded() -> int:
+        active = peak = 0
+
+        async def work() -> None:
+            nonlocal active, peak
+
+            async with limiter:
+                active += 1
+                peak = max(peak, active)
+                await anyio.lowlevel.checkpoint()
+                active -= 1
+
+        async with anyio.create_task_group() as group:
+            for _ in range(3):
+                group.start_soon(work)
+
+        return peak
+
+    assert [asyncio.run(bounded()), asyncio.run(bounded())] == [1, 1]
+
+
+async def test_python_engine_matches_each_line_alone(tmp_path: Path) -> None:
+    (tmp_path / "a.md").write_text("a\nb\nxa b\nb\n")
+
+    async def count(pattern: str) -> dict[str, int]:
+        return await Python().count(
+            GrepQuery(pattern=pattern, case_sensitive=True), tmp_path, ["a.md"]
+        )
+
+    assert await count(r"a\sb") == {"a.md": 1}
+    assert await count("^b$") == {"a.md": 2}
 
 
 async def test_grep_is_a_tool(tmp_path: Path) -> None:
@@ -90,7 +170,7 @@ async def test_grep_is_a_tool(tmp_path: Path) -> None:
         mounts=mounts((tmp_path, "")),
         name="search_files",
         description="Searches.",
-        arguments=frozendict(pattern="What to find."),
+        arguments={"pattern": "What to find."},
     ).tool()
 
     assert (get_name(tool), tool.__doc__, effect_of(tool)) == (
@@ -98,7 +178,7 @@ async def test_grep_is_a_tool(tmp_path: Path) -> None:
         "Searches.",
         "read",
     )
-    assert isinstance(await tool("x"), ToolReturn)
+    assert isinstance(await tool("x"), ToolResult)
 
 
 async def test_grep_is_serializable(tmp_path: Path) -> None:
@@ -110,7 +190,7 @@ async def test_grep_is_serializable(tmp_path: Path) -> None:
         }
     )
 
-    assert (await grep("x")).return_value == "(no matches)"
+    assert (await grep.run("x")).text == "(no matches)"
     assert adapter.dump_python(grep)["mounts"][0]["target"] == "/notes"
 
 
@@ -120,17 +200,15 @@ async def test_jq(tmp_path: Path) -> None:
     (tmp_path / "b.md").write_text("text")
     jq = Jq(mounts=mounts((tmp_path, "")))
 
-    result = await jq(["a.json", "b.md"], ".items | add")
+    result = await jq.run(["a.json", "b.md"], ".items | add")
 
     assert (
-        result.return_value
+        result.text
         == "==> a.json <==\n3\n\n==> b.md <==\nfailed: 'b.md' is not a JSON document. Filterable formats: .json."
     )
-    shape = await jq(["a.json"])
+    shape = await jq.run(["a.json"])
 
-    assert str(shape.return_value).endswith(
-        "[shape only, pass a filter to select values]"
-    )
+    assert str(shape.text).endswith("[shape only, pass a filter to select values]")
 
 
 async def test_read(tmp_path: Path) -> None:
@@ -145,28 +223,28 @@ async def test_read(tmp_path: Path) -> None:
         advice=lambda mount, local: f"see {local}",
     )
 
-    result = await read(
+    result = await read.run(
         [
-            DocumentRead("/notes/a.md", limit=3),
-            DocumentRead("/notes/pic.png"),
-            DocumentRead("/notes/b.md"),
+            DocumentRead(file_path="/notes/a.md", limit=3),
+            DocumentRead(file_path="/notes/pic.png"),
+            DocumentRead(file_path="/notes/b.md"),
         ]
     )
 
-    assert result.return_value == (
+    assert result.text == (
         "==> /notes/a.md (limit=3) <==\n"
-        f"lines 1-3 of 4 (hash {result.metadata[0].content_hash}):\n1: one\n2: two\n3: xxxxxxxxx…\n\n"
+        f"lines 1-3 of 4 (hash {ok(result.data[0]).content_hash}):\n1: one\n2: two\n3: xxxxxxxxx…\n\n"
         "[see a.md; lines clipped at 10 chars, pass full_lines=true to see them whole; 1 more line, call again with offset=4]\n\n"
         "==> /notes/pic.png <==\nfailed: '/notes/pic.png' is a image/png binary, use look to send it to a vision model.\n\n"
         "==> /notes/b.md <==\nfailed: '/notes/b.md' not found."
     )
-    assert "x" * 30 in result.metadata[0].content
+    assert "x" * 30 in ok(result.data[0]).content
     assert str(
-        (await read([DocumentRead("/notes/a.md", offset=9)])).return_value
+        (await read.run([DocumentRead(file_path="/notes/a.md", offset=9)])).text
     ).endswith("(offset 9 is past the end of the file with 4 lines)")
 
     with pytest.raises(Retry, match="is not text-like content"):
-        await read([DocumentRead("/notes/bin.dat")])
+        await read.run([DocumentRead(file_path="/notes/bin.dat")])
 
 
 async def test_ls(tmp_path: Path) -> None:
@@ -180,28 +258,28 @@ async def test_ls(tmp_path: Path) -> None:
         case_base=lambda mount, local: local == "docs/a.md",
     )
 
-    top = await ls()
-    names = [entry.file_path for entry in top.metadata]
+    top = await ls.run()
+    names = [entry.file_path for entry in top.data]
 
     assert names == ["/notes/docs"]
     assert (
         "[1 hidden entry (common build and vendor directories), pass include_ignored=True to reveal them; 3 entries below max_depth=1"
-        in unpack(top).text
+        in as_result(top).text
     )
     assert [
-        entry.file_path for entry in (await ls("/notes/docs", max_depth=2)).metadata
+        entry.file_path for entry in (await ls.run("/notes/docs", max_depth=2)).data
     ] == ["/notes/docs/a.md", "/notes/docs/deep", "/notes/docs/deep/b.md"]
-    assert "(case base)" in unpack(await ls("docs")).text
+    assert "(case base)" in as_result(await ls.run("docs")).text
     assert [
         entry.file_path
-        for entry in (await ls(patterns=["*.md"], include_ignored=True)).metadata
+        for entry in (await ls.run(patterns=["*.md"], include_ignored=True)).data
     ] == ["/notes/docs/a.md", "/notes/docs/deep/b.md", "/notes/node_modules/c.md"]
-    assert (await ls(patterns=["*.txt"])).return_value == "(no matches under '/notes')"
+    assert (await ls.run(patterns=["*.txt"])).text == "(no matches under '/notes')"
 
     with pytest.raises(
         Retry, match="Directory 'ghost' does not exist. This tool addresses /notes."
     ):
-        await ls("ghost")
+        await ls.run("ghost")
 
 
 async def test_view(tmp_path: Path) -> None:
@@ -233,37 +311,47 @@ async def test_view(tmp_path: Path) -> None:
         hint=lambda refusal, path: " Use read.",
     )
 
-    still = await view([BinaryRead("a.png")])
-    large = unpack(await view([BinaryRead("large.png")])).files[0]
-    sampled = await view([BinaryRead("anim.gif")])
-    failed = await view(
-        [BinaryRead("a.png"), BinaryRead("a.md"), BinaryRead("a.png", pages="1")]
+    still = await view.run([BinaryRead(file_path="a.png")])
+    large = as_result(await view.run([BinaryRead(file_path="large.png")])).files[0]
+    sampled = await view.run([BinaryRead(file_path="anim.gif")])
+    failed = await view.run(
+        [
+            BinaryRead(file_path="a.png"),
+            BinaryRead(file_path="a.md"),
+            BinaryRead(file_path="a.png", pages="1"),
+        ]
     )
 
-    assert still.metadata[0].media_type == "image/png"
-    assert isinstance(large, BinaryContent)
+    assert ok(still.data[0]).media_type == "image/png"
+    assert isinstance(large, File)
     assert PIL.Image.open(io.BytesIO(large.data)).size == (
         MAX_DIMENSION,
         MAX_DIMENSION // 2,
     )
-    assert sampled.metadata[0].frames == 2
-    assert [
-        content.media_type
-        for content in unpack(sampled).files
-        if isinstance(content, BinaryContent)
-    ] == ["image/png"] * 2
+    assert ok(sampled.data[0]).frames == 2
+    assert [content.media_type for content in as_result(sampled).files] == [
+        "image/png"
+    ] * 2
     assert (
-        "is not a format a vision model can be shown Use read." in unpack(failed).text
+        "is not a format a vision model can be shown Use read."
+        in as_result(failed).text
     )
-    assert "pages= is only valid for PDF and TIFF inputs" in unpack(failed).text
+    assert "pages= is only valid for PDF and TIFF inputs" in as_result(failed).text
 
     with pytest.raises(Retry, match="At most 2 files"):
-        await view(
+        await view.run(
             [
-                BinaryRead("a.png"),
-                BinaryRead("anim.gif"),
-                BinaryRead("a.png", pages="2"),
+                BinaryRead(file_path="a.png"),
+                BinaryRead(file_path="anim.gif"),
+                BinaryRead(file_path="a.png", pages="2"),
             ]
+        )
+
+    (tmp_path / "clip.mp4").write_bytes(b"x" * 10)
+
+    with pytest.raises(Retry, match="file too large"):
+        await View(mounts=mounts((tmp_path, "")), max_video_bytes=5).run(
+            [BinaryRead(file_path="clip.mp4")]
         )
 
 
@@ -317,4 +405,4 @@ async def test_listing_never_leaves_the_mount(tmp_path: Path) -> None:
         assert list(mount.walk(root.resolve(), escape)) == []
 
         with pytest.raises(Retry, match="must be relative"):
-            await Ls(mounts=[mount])(patterns=[escape])
+            await Ls(mounts=[mount]).run(patterns=[escape])

@@ -6,45 +6,42 @@ which the pydantic annotations of the component validate,
 and `fingerprint` names what a component was configured as, such as the chunker that made an index,
 leaving out the options marked `RUNTIME`.
 `Offloaded` runs a synchronous component in an executor, such as an `exar.ingest.ProcessPool`,
-so it serves as an `AsyncParser` or `AsyncChunker`, and `offloaded` does both steps at once.
-Every component can `prepare`, loading ahead of its first call every model that call would download,
-so a host can fetch them and then run offline.
+and `offloaded` does both steps at once.
+A component may `prepare` (`exar.typing.Preparable`), loading ahead of its first call every model that call would download,
+so a host can fetch them and then run offline, see `prepare`.
 """
 
-import asyncio
 import inspect
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping
 from concurrent.futures import Executor
 from dataclasses import dataclass, field, fields
-from functools import cache
-from pathlib import Path
-from typing import Annotated, Any, Literal, Protocol
+from typing import Annotated, Literal, Protocol
 
 from pydantic import (
     Field,
     GetCoreSchemaHandler,
     PydanticSchemaGenerationError,
-    TypeAdapter,
 )
 from pydantic_core import CoreSchema, PydanticSerializationError, core_schema
 
+from .._shared.family import adapter
+from ..helpers import run_in_executor
 from ..memory import digest
-from .model import Chunk, Parsed
+from ..typing import Preparable, SyncPreparable
 
 __all__ = [
     "COMPONENT",
     "RUNTIME",
-    "AsyncChunker",
-    "AsyncParser",
     "Device",
     "Host",
     "IncompleteConversion",
     "Offloaded",
     "RemoteOcr",
-    "SyncComponent",
     "configure",
     "fingerprint",
     "offloaded",
+    "prepare",
+    "prepare_sync",
 ]
 
 type Device = Literal["cpu", "cuda", "mps"]
@@ -58,7 +55,7 @@ class _Component:
     """The pydantic schema of a field holding a component, which takes any value and dumps it as its `fingerprint`."""
 
     def __get_pydantic_core_schema__(
-        self, source: Any, handler: GetCoreSchemaHandler, /
+        self, source: object, handler: GetCoreSchemaHandler, /
     ) -> CoreSchema:
         return core_schema.any_schema(
             serialization=core_schema.plain_serializer_function_ser_schema(fingerprint)
@@ -69,61 +66,45 @@ COMPONENT = _Component()
 """Marks a field holding a component, such as the parser a wrapper runs, `parser: Annotated[Parser, COMPONENT]`, which `fingerprint` counts by its own fingerprint."""
 
 
-class SyncComponent[A, R](Protocol):
-    """A synchronous component, such as a `Parser` or a `Chunker`."""
+async def prepare(component: object, /) -> None:
+    """Prepares a component that can, loading the models its first call would download, and does nothing for any other.
 
-    def __call__(self, arg: A, /) -> R: ...
-
-    def prepare(self) -> None:
-        """Loads every model the first call would download."""
-        ...
-
-
-class AsyncParser(Protocol):
-    """Converts a source file to Markdown off the event loop."""
-
-    async def __call__(self, source: Path, /) -> Parsed: ...
-
-    async def prepare(self) -> None:
-        """Loads every model the first call would download."""
-        ...
+    Its `prepare` is a coroutine function, such as that of an `Offloaded` component.
+    """
+    if isinstance(component, Preparable):
+        await component.prepare()
 
 
-class AsyncChunker(Protocol):
-    """Chunks a document off the event loop."""
+def prepare_sync(component: object, /) -> None:
+    """Prepares a synchronous component that can, as `prepare` does, and does nothing for any other.
 
-    async def __call__(self, text: str, /) -> Sequence[Chunk]: ...
+    Synchronous wrappers prepare the components they hold with it.
+    """
+    if isinstance(component, SyncPreparable):
+        component.prepare()
 
-    async def prepare(self) -> None:
-        """Loads every model the first call would download."""
-        ...
 
-
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True)
 class Offloaded[A, R]:
     """A synchronous component run off the event loop, in an executor that may pickle it.
 
     Args:
-        func: The component, such as a parser or chunker.
-        executor: Where it runs, the default executor of the event loop if None.
+        func: The synchronous component, such as an `exar.typing.SyncParser` or an `exar.typing.SyncChunker`.
+        executor: Where it runs, in a worker thread if None.
     """
 
-    func: SyncComponent[A, R]
+    func: Callable[[A], R]
     executor: Executor | None = None
 
     async def __call__(self, arg: A, /) -> R:
-        return await asyncio.get_running_loop().run_in_executor(
-            self.executor, self.func, arg
-        )
+        return await run_in_executor(self.executor, self.func, arg)
 
     async def prepare(self) -> None:
         """Prepares the component where it runs, so a worker process loads the models it would."""
-        await asyncio.get_running_loop().run_in_executor(
-            self.executor, self.func.prepare
-        )
+        await run_in_executor(self.executor, prepare_sync, self.func)
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class RemoteOcr:
     """A vision-language model that reads whole pages over an OpenAI-compatible API in place of a local OCR engine.
 
@@ -138,6 +119,7 @@ class RemoteOcr:
         concurrency: Pages in flight at once.
         timeout: Seconds a page may take.
         unix_socket: The socket the server listens on, which replaces the host of `base_url` as the destination.
+        proxy: The URL of the HTTP proxy the connection goes through, none by default, ignored over a `unix_socket`.
     """
 
     preset: str
@@ -147,6 +129,7 @@ class RemoteOcr:
     concurrency: Annotated[int, RUNTIME] = 4
     timeout: Annotated[float, RUNTIME] = 300
     unix_socket: Annotated[str | None, RUNTIME] = None
+    proxy: Annotated[str | None, RUNTIME] = None
 
 
 class IncompleteConversion(Exception):
@@ -159,7 +142,7 @@ class IncompleteConversion(Exception):
     """
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Host:
     """What a host tells every component, each one taking the facts it has a field for.
 
@@ -217,11 +200,15 @@ def configure[C](
         if name in names
     }
 
-    return TypeAdapter[C](cls).validate_python(facts | defaults | dict(options))
+    return adapter(cls).validate_python(facts | defaults | dict(options))
+
+
+class _Sync[A, R](Protocol):
+    def __call__(self, arg: A, /) -> R: ...
 
 
 def offloaded[A, R](
-    cls: type[SyncComponent[A, R]], /, **defaults: object
+    cls: type[_Sync[A, R]], /, **defaults: object
 ) -> Callable[[Mapping[str, object], Host], Offloaded[A, R]]:
     """Builds a synchronous component with `configure` and runs it on the executor of the host.
 
@@ -237,11 +224,6 @@ def offloaded[A, R](
         return Offloaded(configure(cls, options, host, **defaults), host.executor)
 
     return build
-
-
-@cache
-def _adapter[C](cls: type[C], /) -> TypeAdapter[C]:
-    return TypeAdapter(cls)
 
 
 def fingerprint(component: object, /) -> str:
@@ -261,8 +243,8 @@ def fingerprint(component: object, /) -> str:
         False
         >>> fingerprint(Docling(threads=4)) == fingerprint(Docling())
         True
-        >>> from exar.ingest import Repaired
-        >>> fingerprint(Repaired(parser=Docling(threads=4))) == fingerprint(Repaired(parser=Docling()))
+        >>> from exar.ingest import WithMacros
+        >>> fingerprint(WithMacros(parser=Docling(threads=4))) == fingerprint(WithMacros(parser=Docling()))
         True
         >>> fingerprint(lambda text: [])
         Traceback (most recent call last):
@@ -274,7 +256,7 @@ def fingerprint(component: object, /) -> str:
     cls = type(component)
 
     try:
-        options = _adapter(cls).dump_json(component).decode()
+        options = adapter(cls).dump_json(component).decode()
     except (PydanticSchemaGenerationError, PydanticSerializationError) as error:
         raise TypeError(
             f"{cls.__qualname__} has options pydantic cannot dump"

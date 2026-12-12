@@ -4,11 +4,12 @@ import base64
 import logging
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from io import BytesIO
 from pathlib import Path
-from typing import Protocol, TypedDict
+from types import MappingProxyType
+from typing import TypedDict, override
 
 import httpx2
 import pdf_inspector
@@ -48,67 +49,37 @@ from docling.utils.stop_reason import normalize_stop_reason
 from docling_core.types.doc import DoclingDocument, PictureItem
 from pydantic import AnyUrl, ValidationError
 
+from ..typing import Asset, AssetRole, BBox, Parsed
+from ._fields import DoclingFields
 from .host import Device, IncompleteConversion, RemoteOcr
 from .media import png
-from .model import Asset, AssetRole, BBox, Parsed, link_images
+from .model import link_images
 from .resources import load
 
 logger = logging.getLogger(__name__)
-
-
-class Settings(Protocol):
-    """What the backend reads of the configuration of `Docling`, which it hashes as the key of its converter."""
-
-    @property
-    def ocr(self) -> bool: ...
-
-    @property
-    def ocr_languages(self) -> tuple[str, ...]: ...
-
-    @property
-    def skip_ocr_with_text(self) -> bool: ...
-
-    @property
-    def remote_ocr(self) -> RemoteOcr | None: ...
-
-    @property
-    def extract_assets(self) -> bool: ...
-
-    @property
-    def classify_assets(self) -> bool: ...
-
-    @property
-    def threads(self) -> int: ...
-
-    @property
-    def batch_size(self) -> int: ...
-
-    @property
-    def device(self) -> Device: ...
-
-    @property
-    def max_image_pixels(self) -> int | None: ...
-
-    def __hash__(self) -> int: ...
 
 
 # The formats whose pipeline runs OCR, every other one converting alike without it.
 _PDF_FORMATS = frozenset({InputFormat.PDF, InputFormat.IMAGE, InputFormat.METS_GBS})
 # The formats a `RemoteOcr` reads, rendered page by page.
 _PAGE_FORMATS = frozenset({InputFormat.PDF, InputFormat.IMAGE})
-# The format of each lowercase suffix of `_PDF_FORMATS`, by which `Route` dispatches too.
-_SUFFIX_FORMATS = {
-    f".{extension}": format
-    for format in _PDF_FORMATS
-    for extension in FormatToExtensions[format]
-}
+# The format of each lowercase suffix of `_PDF_FORMATS`.
+_SUFFIX_FORMATS = MappingProxyType(
+    {
+        f".{extension}": format
+        for format in _PDF_FORMATS
+        for extension in FormatToExtensions[format]
+    }
+)
 # Backends that bound the pixels of an image by an option of their own instead of the limit of Pillow.
-_PIXEL_BOUNDED = {
-    InputFormat.IMAGE: PdfBackendOptions,
-    InputFormat.HTML: HTMLBackendOptions,
-    InputFormat.MHTML: HTMLBackendOptions,
-    InputFormat.MD: MarkdownBackendOptions,
-}
+_PIXEL_BOUNDED = MappingProxyType(
+    {
+        InputFormat.IMAGE: PdfBackendOptions,
+        InputFormat.HTML: HTMLBackendOptions,
+        InputFormat.MHTML: HTMLBackendOptions,
+        InputFormat.MD: MarkdownBackendOptions,
+    }
+)
 _DECORATIVE = frozenset(
     {"icon", "logo", "signature", "stamp", "bar_code", "qr_code", "page_thumbnail"}
 )
@@ -154,7 +125,7 @@ def _format(source: Path) -> InputFormat | None:
     return _SUFFIX_FORMATS.get(source.suffix.lower())
 
 
-def _ocr_locally(source: Path, config: Settings) -> bool:
+def _ocr_locally(source: Path, config: DoclingFields) -> bool:
     """Whether Tesseract reads *source*, false for a format that converts alike without it.
 
     Every such format thus shares the converter without OCR, the only local one a `RemoteOcr` needs.
@@ -172,14 +143,45 @@ def _ocr_locally(source: Path, config: Settings) -> bool:
     )
 
 
-def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentConverter:
+@dataclass(slots=True, frozen=True)
+class _Models:
+    """What a converter is built from, the key under which it is shared, so settings that change no model share one."""
+
+    ocr: bool
+    ocr_languages: tuple[str, ...]
+    extract_assets: bool
+    classify_assets: bool
+    threads: int
+    batch_size: int
+    device: Device
+    max_image_pixels: int | None
+    remote: RemoteOcr | None
+
+
+def _models(
+    config: DoclingFields, ocr: bool, remote: RemoteOcr | None = None
+) -> _Models:
+    return _Models(
+        ocr=ocr,
+        ocr_languages=config.ocr_languages if ocr else (),
+        extract_assets=config.extract_assets,
+        classify_assets=config.classify_assets,
+        threads=config.threads,
+        batch_size=config.batch_size,
+        device=config.device,
+        max_image_pixels=config.max_image_pixels,
+        remote=None if remote is None else replace(remote, concurrency=1),
+    )
+
+
+def _build(config: _Models) -> DocumentConverter:
     accelerator = AcceleratorOptions(
         num_threads=config.threads,
         device=AcceleratorDevice(config.device),
     )
     batch_size = config.batch_size
     pdf = ThreadedPdfPipelineOptions(
-        do_ocr=ocr,
+        do_ocr=config.ocr,
         do_picture_classification=config.extract_assets and config.classify_assets,
         generate_picture_images=config.extract_assets,
         ocr_options=TesseractOcrOptions(lang=list(config.ocr_languages)),
@@ -189,7 +191,7 @@ def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentCon
         table_batch_size=batch_size,
     )
     convert = ConvertPipelineOptions(accelerator_options=accelerator)
-    vlm = None if remote is None else _vlm(remote, config)
+    vlm = None if config.remote is None else _vlm(config.remote, config)
     converter = DocumentConverter()
 
     for format, default in converter.format_to_options.items():
@@ -212,18 +214,19 @@ def _build(config: Settings, ocr: bool, remote: RemoteOcr | None) -> DocumentCon
     return converter
 
 
-def _converter(config: Settings, ocr: bool) -> DocumentConverter:
+def _converter(config: DoclingFields, ocr: bool) -> DocumentConverter:
     """The local converter of the process, which holds its own models."""
-    return load(_build, config, ocr, None)
+    return load(_build, _models(config, ocr))
 
 
 class _EngineOptions(ApiVlmEngineOptions):
-    """The options of the API engine of Docling, with the socket `_Engine` connects through."""
+    """The options of the API engine of Docling, with the socket or proxy `_Engine` connects through."""
 
     unix_socket: str | None = None
+    proxy: str | None = None
 
 
-def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
+def _vlm(remote: RemoteOcr, config: _Models) -> VlmPipelineOptions:
     """The pipeline that sends every page to *remote*, whose preset sets the prompt and the output format."""
     key = remote.api_key
     engine = _EngineOptions(
@@ -235,6 +238,7 @@ def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
         params={} if remote.model is None else {"model": remote.model},
         timeout=remote.timeout,
         unix_socket=remote.unix_socket,
+        proxy=remote.proxy,
     )
 
     return VlmPipelineOptions(
@@ -249,12 +253,20 @@ def _vlm(remote: RemoteOcr, config: Settings) -> VlmPipelineOptions:
 _REPETITION_DETECTION = {"min_pattern_size": 4, "max_pattern_size": 64, "min_count": 32}
 
 
-def _client(options: ApiVlmEngineOptions, unix_socket: str | None) -> httpx2.Client:
-    """A client of the endpoint in *options* alone, following no redirect and taking no proxy from the environment."""
+def _client(options: ApiVlmEngineOptions) -> httpx2.Client:
+    """A client of the endpoint in *options* alone, following no redirect and taking no proxy from the environment.
+
+    It connects over the socket of *options* if it names one, else through its proxy, else directly.
+    """
+    socket, proxy = (
+        (options.unix_socket, options.proxy)
+        if isinstance(options, _EngineOptions)
+        else (None, None)
+    )
+
     return httpx2.Client(
-        transport=None
-        if unix_socket is None
-        else httpx2.HTTPTransport(uds=unix_socket),
+        transport=None if socket is None else httpx2.HTTPTransport(uds=socket),
+        proxy=proxy if socket is None else None,
         headers=options.headers,
         timeout=options.timeout,
         follow_redirects=False,
@@ -272,12 +284,10 @@ def _failed(reason: str) -> VlmEngineOutput:
 class _Engine(ApiVlmEngine):
     """The API engine of Docling, posting every page through `_client` rather than a session of its own."""
 
+    @override
     def predict_batch(self, input_batch: list[VlmEngineInput]) -> list[VlmEngineOutput]:
         """Read the pages of a batch one after another, as every conversion sends one page."""
-        options = self.options
-        socket = options.unix_socket if isinstance(options, _EngineOptions) else None
-
-        with _client(options, socket) as client:
+        with _client(self.options) as client:
             return [self._read(client, page) for page in input_batch]
 
     def _read(self, client: httpx2.Client, page: VlmEngineInput) -> VlmEngineOutput:
@@ -397,7 +407,7 @@ def _bbox(item: PictureItem, document: DoclingDocument) -> BBox | None:
     )
 
 
-def prepare(config: Settings) -> None:
+def prepare(config: DoclingFields) -> None:
     """Builds the PDF pipeline of the converter reading PDFs locally, which loads every model it holds, downloading them on the first run.
 
     With a `RemoteOcr`, that is the converter without OCR, which reads the pages not sent to the model.
@@ -406,7 +416,7 @@ def prepare(config: Settings) -> None:
     _ = _converter(config, ocr).initialize_pipeline(InputFormat.PDF)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(slots=True, frozen=True)
 class _Part:
     """The pages of a parsed file taken from one converted document.
 
@@ -452,12 +462,14 @@ def _convert(
 
 
 def _read_remotely(
-    source: Path | DocumentStream, config: Settings, remote: RemoteOcr, shown: str
+    source: Path | DocumentStream, config: DoclingFields, remote: RemoteOcr, shown: str
 ) -> DoclingDocument | IncompleteConversion:
     """Reads every page of *source*, *shown* in errors, with *remote*, the failure if a page was not read in full."""
     try:
         return _document(
-            load(_build, config, True, remote).convert(source, raises_on_error=False),
+            load(_build, _models(config, True, remote)).convert(
+                source, raises_on_error=False
+            ),
             shown,
         )
     except IncompleteConversion as failure:
@@ -467,7 +479,7 @@ def _read_remotely(
 def _recovered(
     outcome: DoclingDocument | IncompleteConversion,
     source: Callable[[], Path | DocumentStream],
-    config: Settings,
+    config: DoclingFields,
 ) -> DoclingDocument:
     """The *outcome* of the remote model, or Tesseract reading *source* where the model failed.
 
@@ -504,7 +516,7 @@ def _page(source: Path, page: int) -> DocumentStream:
 
 
 def _read_page(
-    source: Path, config: Settings, remote: RemoteOcr, page: int
+    source: Path, config: DoclingFields, remote: RemoteOcr, page: int
 ) -> DoclingDocument | IncompleteConversion:
     """Reads the 0-based *page* of the PDF *source* with *remote*, sending it alone."""
     return _read_remotely(
@@ -512,12 +524,12 @@ def _read_page(
     )
 
 
-def _native(source: Path, config: Settings) -> DoclingDocument:
+def _native(source: Path, config: DoclingFields) -> DoclingDocument:
     """Converts the PDF *source* locally without OCR."""
     return _convert(_converter(config, False), source)
 
 
-def _scanned(source: Path, config: Settings, remote: RemoteOcr) -> list[_Part]:
+def _scanned(source: Path, config: DoclingFields, remote: RemoteOcr) -> list[_Part]:
     """Reads the pages of a PDF that need OCR with *remote*, each on its own, and the others locally without OCR.
 
     The local conversion runs in a worker of its own while the remote pages are in flight.
@@ -581,7 +593,7 @@ def _assets(part: _Part, extract: bool) -> Iterator[Asset | None]:
         )
 
 
-def parse(source: Path, config: Settings) -> Parsed:
+def parse(source: Path, config: DoclingFields) -> Parsed:
     """Parses a file, replacing every image placeholder of Docling with a reference to its asset.
 
     With a `RemoteOcr`, a PDF sends only its pages needing OCR to the model and an image is sent whole,

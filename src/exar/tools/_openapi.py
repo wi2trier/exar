@@ -1,5 +1,6 @@
 """The configuration of `OpenApi`, its OpenAPI documents, and the input schemas of their operations."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -58,7 +59,7 @@ def _inline(node: JsonValue, root: _Json, seen: tuple[str, ...] = ()) -> JsonVal
 
 
 class _Model(BaseModel):
-    model_config = ConfigDict(extra="ignore", populate_by_name=True)
+    model_config = ConfigDict(extra="ignore", populate_by_name=True, frozen=True)
 
 
 class OpenApiParameter(_Model):
@@ -86,12 +87,12 @@ class OpenApiOperation(_Model):
     operation_id: str | None = Field(default=None, alias="operationId")
     summary: str = ""
     description: str = ""
-    parameters: list[OpenApiParameter] = []
+    parameters: tuple[OpenApiParameter, ...] = ()
     request_body: _Body | None = Field(default=None, alias="requestBody")
 
 
 class _PathItem(_Model):
-    parameters: list[OpenApiParameter] = []
+    parameters: tuple[OpenApiParameter, ...] = ()
     get: OpenApiOperation | None = None
     put: OpenApiOperation | None = None
     post: OpenApiOperation | None = None
@@ -130,7 +131,9 @@ class OpenApiDocument(_Model):
         }
 
 
-def operation_schema(parameters: list[OpenApiParameter], body: _Body | None) -> _Json:
+def operation_schema(
+    parameters: Sequence[OpenApiParameter], body: _Body | None
+) -> _Json:
     """The input schema of an operation, its parameters and its JSON body, every path parameter required."""
     properties: _Json = {
         parameter.name: {**parameter.schema_, "description": parameter.description}

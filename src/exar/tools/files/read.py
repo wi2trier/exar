@@ -1,19 +1,20 @@
 """`Read`, which reads documents as numbered windows of lines."""
 
-import asyncio
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
-from typing import Annotated, Literal
+from dataclasses import dataclass
+from typing import Annotated, ClassVar
 
+import anyio.to_thread
 from pydantic import ConfigDict, Field
-from pydantic_ai import ToolReturn
 
+from ..._tooling import ToolConfig
+from ...errors import Retry
 from ...memory import Mount, digest
 from ...memory.mounts import Mounts, current
 from ...schema import PythonOnly, serializable
 from ...text import fit_window, hint_suffix
-from .. import BaseTool, BatchData, Retry
-from ..batch import BatchShare, batch_field, serve_batch, tool_return
+from ...typing import Effect, ToolResult
+from ..batch import BatchData, BatchShare, batch_field, serve_batch
 from ..common import (
     MAX_DOCUMENT_CHARS,
     FullLinesArg,
@@ -29,9 +30,6 @@ __all__ = [
     "DocumentRange",
     "DocumentRead",
     "Read",
-    "ReadFilePathArg",
-    "ReadLimitArg",
-    "ReadsArg",
 ]
 
 ReadFilePathArg = Annotated[
@@ -50,7 +48,7 @@ ReadLimitArg = Annotated[
 ]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class DocumentRead:
     """One document to read, and the window of lines to read from it."""
 
@@ -65,9 +63,9 @@ class DocumentRead:
         """The path, plus the window when it is not the default one.
 
         Examples:
-            >>> DocumentRead("~/a.md").key
+            >>> DocumentRead(file_path="~/a.md").key
             '~/a.md'
-            >>> DocumentRead("~/a.md", offset=40, limit=10).key
+            >>> DocumentRead(file_path="~/a.md", offset=40, limit=10).key
             '~/a.md (offset=40, limit=10)'
         """
         window = [f"offset={self.offset}"] if self.offset != 1 else []
@@ -86,7 +84,7 @@ ReadsArg = Annotated[
 ]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class DocumentRange:
     """A range of lines from a document."""
 
@@ -109,7 +107,7 @@ def _no_advice(mount: Mount, local: str, /) -> str:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Read(BaseTool):
+class Read(ToolConfig):
     """Reads documents below mounts as windows of numbered lines, a tool of effect `"read"`.
 
     Two budgets sit on different axes.
@@ -136,15 +134,15 @@ class Read(BaseTool):
         >>> folder = Path(tempfile.mkdtemp())
         >>> _ = (folder / "a.md").write_text("one\\ntwo\\nthree\\n")
         >>> read = Read(mounts=[Mount(source=folder)])
-        >>> print(asyncio.run(read([DocumentRead("a.md", offset=2)])).return_value)
+        >>> print(asyncio.run(read.run([DocumentRead(file_path="a.md", offset=2)])).text)
         ==> a.md (offset=2) <==
         lines 2-3 of 3 (hash b6285c57e879):
         2: two
         3: three
     """
 
-    kind: Literal["read"] = field(default="read", repr=False)
     mounts: Mounts
+    effect: ClassVar[Effect] = "read"
     name: str = "read"
     max_chars: int = 40_000
     max_line_chars: int = 2000
@@ -160,7 +158,7 @@ class Read(BaseTool):
         item: DocumentRead,
         full_lines: bool,
         max_chars: int,
-    ) -> ToolReturn[DocumentRange]:
+    ) -> ToolResult[DocumentRange]:
         """Decodes the file and renders the requested window of lines."""
         mount, local, _absolute = resolve_file_or_retry(
             mounts, item.file_path, self.hint
@@ -195,10 +193,10 @@ class Read(BaseTool):
         )
 
         if not window.total:
-            return tool_return(result, "(empty file)")
+            return ToolResult(data=result, text="(empty file)")
 
         if past_end := window.past_end("file"):
-            return tool_return(result, past_end)
+            return ToolResult(data=result, text=past_end)
 
         hints = [advice] if (advice := self.advice(mount, local)) else []
         hints += clip.hints()
@@ -206,16 +204,16 @@ class Read(BaseTool):
         source = decoded.encoding
         encoding = f", decoded from {source}" if source else ""
 
-        return tool_return(
-            result,
-            f"lines {result.start_line}-{result.end_line} of "
+        return ToolResult(
+            data=result,
+            text=f"lines {result.start_line}-{result.end_line} of "
             f"{result.total_lines} (hash {file_hash}{encoding}):"
             f"\n{window.rendered}{hint_suffix(hints)}",
         )
 
-    async def __call__(
+    async def run(
         self, reads: ReadsArg, full_lines: FullLinesArg = False
-    ) -> ToolReturn[BatchData[DocumentRange]]:
+    ) -> ToolResult[BatchData[DocumentRange]]:
         """Read the content of one or more documents.
 
         Each read returns the lines from ``offset`` (1-indexed) up to
@@ -234,8 +232,8 @@ class Read(BaseTool):
 
         async def read(
             item: DocumentRead, share: BatchShare
-        ) -> ToolReturn[DocumentRange]:
-            return await asyncio.to_thread(
+        ) -> ToolResult[DocumentRange]:
+            return await anyio.to_thread.run_sync(
                 self._read, mounts, item, full_lines, share.of(self.max_chars)
             )
 

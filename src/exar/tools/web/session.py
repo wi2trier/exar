@@ -1,32 +1,38 @@
 """What the web tools bind to the host, its HTTP client and what a run has seen of the web."""
 
-import asyncio
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field
+from urllib.parse import urlsplit
 
-from ..._lazy import extra_hint
-from .. import ItemFailure
+import anyio
+
+from ..._lazy import EXTRAS
 from .._host import HostFactory
+from ..batch import ItemFailure
 from .models import WebPage, WebSearchResults
 
 __all__ = [
-    "FetchedPages",
     "HostSession",
     "KnownUrls",
     "Page",
+    "WebResult",
     "WebSession",
     "spelled_urls",
+    "url_key",
 ]
 
-type _WebResult = WebSearchResults | WebPage | ItemFailure
-"""One entry of a `WebSearch` or `WebFetch` batch."""
+type WebResult = WebSearchResults | WebPage | ItemFailure
+"""One entry of a `WebSearch` or `WebFetch` batch, as `KnownUrls.add_results` learns from it.
+
+A host replaying the results of earlier turns validates them as `exar.tools.BatchData[WebResult]`.
+"""
 
 _PUNCTUATION = "<>[]{}\"'`*.,;:!?"
 """What may enclose or follow a URL in free text."""
 
 
-def _url_key(url: str) -> str | None:
+def url_key(url: str) -> str | None:
     """Normalizes a URL so two spellings of one page compare equal.
 
     A left out scheme means `https`, while a given one is kept, so a page known over `https` is never fetched over `http`.
@@ -34,12 +40,12 @@ def _url_key(url: str) -> str | None:
     `None` stands for a text that is no URL.
 
     Examples:
-        >>> _url_key("Example.org/a#b")
+        >>> url_key("Example.org/a#b")
         'https://example.org/a'
-        >>> _url_key("http://example.org/a")
+        >>> url_key("http://example.org/a")
         'http://example.org/a'
     """
-    with extra_hint("The web tools", "web"):
+    with EXTRAS.hint("The web tools", "web"):
         import httpx2
 
     try:
@@ -51,6 +57,16 @@ def _url_key(url: str) -> str | None:
         return None
 
     return str(parsed.copy_with(fragment=None))
+
+
+def _host(url: str) -> str | None:
+    """The host of a URL as `url_key` normalizes it, `None` for a text that is no URL.
+
+    Examples:
+        >>> _host("Example.org/a"), _host("http://[::1]:8080/")
+        ('example.org', '::1')
+    """
+    return None if (key := url_key(url)) is None else urlsplit(key).hostname
 
 
 def spelled_urls(text: str, marker: str) -> tuple[str, ...]:
@@ -72,6 +88,11 @@ def spelled_urls(text: str, marker: str) -> tuple[str, ...]:
 class KnownUrls:
     """The URLs a run has seen from sources the model cannot write, which `WebFetch` may open.
 
+    What the user wrote and what a search found are known, and a fetched page adds itself and its links to its own host,
+    since a link elsewhere would let an instruction planted on the page pick a URL that carries data to another host.
+    The host of a page still sees which of its own links the model follows,
+    so where the client may reach any host, a page that the user or a search led to can learn what the model chooses among them.
+
     Examples:
         >>> known = KnownUrls()
         >>> known.add_text("Summarize de.wikipedia.org/wiki/Müller, please.")
@@ -87,23 +108,29 @@ class KnownUrls:
 
     def add(self, *urls: str) -> None:
         """Knows urls, skipping a text that is no URL."""
-        self.urls.update(key for url in urls if (key := _url_key(url)))
+        self.urls.update(key for url in urls if (key := url_key(url)))
 
     def add_text(self, text: str) -> None:
         """Knows every URL a free text such as a user prompt names, even without a scheme."""
         self.add(*spelled_urls(text, "."))
 
-    def add_results(self, results: Iterable[_WebResult]) -> None:
-        """Knows every URL the web tools returned in results."""
+    def add_results(self, results: Iterable[WebResult]) -> None:
+        """Knows the hits of searches, and the URL of fetched pages with their links to their own host."""
         for result in results:
-            if not isinstance(result, ItemFailure):
-                self.add(*result.urls)
+            match result:
+                case WebSearchResults():
+                    self.add(*(hit.href for hit in result.hits))
+                case WebPage(url=url, links=links):
+                    host = _host(url)
+                    self.add(url, *(link for link in links if _host(link) == host))
+                case ItemFailure():
+                    pass
 
     def __contains__(self, url: str) -> bool:
-        return _url_key(url) in self.urls
+        return url_key(url) in self.urls
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Page:
     """A fetched page's readable text, which every window of it is cut from."""
 
@@ -119,44 +146,42 @@ class Page:
 class FetchedPages:
     """The pages a run fetched, so reading on from an offset downloads none again.
 
-    Each page is held as the task fetching it, so the reads of one page in a batch share a single download,
-    and a failed or cancelled one is forgotten, so a later call tries again.
+    The reads of one page in a batch wait for a single download,
+    and a failed or cancelled one is not kept, so the next read tries again.
     At most `max_pages` are kept, the least recently read going first.
     """
 
     max_pages: int = 8
-    _pages: OrderedDict[str, asyncio.Task[Page]] = field(
-        default_factory=OrderedDict, init=False
-    )
+    _pages: OrderedDict[str, Page] = field(default_factory=OrderedDict, init=False)
+    _pending: dict[str, anyio.Event] = field(default_factory=dict, init=False)
 
     async def get(self, url: str, fetch: Callable[[], Awaitable[Page]]) -> Page:
         """The page at the URL, fetched with `fetch` unless it already was."""
-        key = _url_key(url) or url
-        task = self._pages.get(key)
+        key = url_key(url) or url
 
-        if task is None or (
-            task.done() and (task.cancelled() or task.exception() is not None)
-        ):
-            task = self._pages[key] = asyncio.ensure_future(fetch())
+        while (pending := self._pending.get(key)) is not None:
+            await pending.wait()
 
-            if len(self._pages) > self.max_pages:
-                self._pages.popitem(last=False)
-        else:
+        if (page := self._pages.get(key)) is not None:
             self._pages.move_to_end(key)
 
-        # Shielded, so one cancelled read does not cancel the download the other reads of the page wait on.
+            return page
+
+        self._pending[key] = done = anyio.Event()
+
         try:
-            return await asyncio.shield(task)
+            page = self._pages[key] = await fetch()
+        finally:
+            del self._pending[key]
+            done.set()
 
-        except BaseException:
-            # A done task failed or was cancelled itself, while one still running outlives the cancel of this read.
-            if task.done() and self._pages.get(key) is task:
-                del self._pages[key]
+        if len(self._pages) > self.max_pages:
+            _ = self._pages.popitem(last=False)
 
-            raise
+        return page
 
 
-@dataclass(slots=True)
+@dataclass(slots=True, frozen=True)
 class WebSession:
     """What a run has seen of the web, shared by its web tools, its subagents, and its programs."""
 

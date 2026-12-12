@@ -2,8 +2,8 @@
 
 The building blocks follow the path of a document:
 
-- `model`: Parsed documents, their images, and their chunks.
-- `parsers`: Turn source files into Markdown with their images, routed by suffix and with fallbacks.
+- `model`: The images decoded from media and the defaults and media types of decoding, see `exar.typing` for `Parsed`, `Asset`, and `Chunk`.
+- `parsers`: Turn source files into Markdown with their images, with fallbacks.
 - `repair`: Repair the prose of parsed Markdown, such as words hyphenated at line ends and footnotes.
 - `assets`: Decide which images to describe and caption them with an injected vision model.
 - `macros`: Read the VBA, Basic, and Python macros Office and OpenDocument files embed, without running them.
@@ -11,12 +11,15 @@ The building blocks follow the path of a document:
 - `chunkers`: Split Markdown and tables into chunks with their character spans and line ranges.
 - `coref`: Join chunks that depend on the chunk before them, as an injected `exar.typing.Judge` decides (`CorefMerge`).
 - `pipeline`: Chunk a document into a store with its digest and the fingerprint of the chunker (`index_document`).
-- `executors`: Run crash-prone native code in worker processes that survive crashes, hangs, and leaks.
+- `executors`: Run crash-prone native code in worker processes that survive crashes, hangs, and leaks, started lazily by a `LazyPool`.
+- `registry`: Register components by id with their requirements and extensions, `Registry.route` picks one for a file.
 - `resources`: Share the models, tokenizers, and converters a process loads, and drop them all with `release`.
 - `host`: Build components from the options of an operator, fingerprint them, and run them off the event loop
-  (`configure`, `fingerprint`, `offloaded`), where every component can `prepare` the models it would download.
+  (`configure`, `fingerprint`, `offloaded`), where a component can `prepare` the models it would download.
 
-Parsers, chunkers, and media functions are synchronous and picklable, so the caller picks where they run.
+The components are the protocols of `exar.typing`: `Parser` and `Chunker` are asynchronous,
+the ones of this package are the synchronous and picklable `SyncParser` and `SyncChunker`, so the caller picks where they run with `Offloaded`,
+and `Preparable` is the optional capability of loading models ahead.
 Configured components are frozen dataclasses whose fields are their configuration.
 Every backend imports its library on the first call and needs the extra of the same name,
 and every name of this package imports its module on first access.
@@ -24,7 +27,7 @@ and every name of this package imports its module on first access.
 
 from typing import TYPE_CHECKING
 
-from .._lazy import lazy_exports
+from .._lazy import EXTRAS
 
 if TYPE_CHECKING:
     from .assets import (
@@ -35,13 +38,13 @@ if TYPE_CHECKING:
         caption_assets,
         contexts,
         drop_assets,
+        group_assets,
         informative,
         perceptual_key,
         prompt_parts,
         relink,
     )
     from .chunkers import (
-        Chunker,
         MarkdownChunker,
         RecursiveChunker,
         SemanticChunker,
@@ -53,7 +56,7 @@ if TYPE_CHECKING:
     )
     from .coref import COREF_INSTRUCTIONS, CorefMerge
     from .executors import (
-        WORKER_TMP_PREFIX,
+        LazyPool,
         ProcessPool,
         WorkerCrashed,
         limit_threads,
@@ -64,23 +67,21 @@ if TYPE_CHECKING:
     from .host import (
         COMPONENT,
         RUNTIME,
-        AsyncChunker,
-        AsyncParser,
         Device,
         Host,
         IncompleteConversion,
         Offloaded,
         RemoteOcr,
-        SyncComponent,
         configure,
         fingerprint,
         offloaded,
+        prepare,
+        prepare_sync,
     )
-    from .macros import Macro, extract_macros
+    from .macros import extract_macros
     from .media import (
         extract_pages,
         normalize,
-        parse_pages,
         png,
         render_pages,
         sample_animation,
@@ -97,14 +98,9 @@ if TYPE_CHECKING:
         MAX_PAGES,
         PAGED_MEDIA_TYPES,
         VISION_MEDIA_TYPES,
-        Asset,
-        AssetRole,
-        BBox,
-        Chunk,
         Frame,
         Media,
         PageImage,
-        Parsed,
         Sample,
         Visual,
         binary_media_type,
@@ -114,26 +110,25 @@ if TYPE_CHECKING:
     )
     from .parsers import (
         Anydoc,
+        AsyncWithFallback,
         Docling,
         Email,
         Json,
         Kreuzberg,
         MarkItDown,
         Pandoc,
-        Parser,
         PdfInspector,
         PdfOxide,
         Pdftotext,
         PlainText,
         Repaired,
-        Route,
-        WithFallback,
         WithMacros,
         cut_short,
         failed,
         garbled,
     )
     from .pipeline import ChunkStore, Ingested, index_document
+    from .registry import Registration, Registry, match_extension
     from .repair import dehyphenate, inline_footnotes
 
 __all__ = [
@@ -150,16 +145,9 @@ __all__ = [
     "PAGED_MEDIA_TYPES",
     "RUNTIME",
     "VISION_MEDIA_TYPES",
-    "WORKER_TMP_PREFIX",
     "Anydoc",
-    "Asset",
-    "AssetRole",
-    "AsyncChunker",
-    "AsyncParser",
-    "BBox",
-    "Chunk",
+    "AsyncWithFallback",
     "ChunkStore",
-    "Chunker",
     "CorefMerge",
     "Describe",
     "Device",
@@ -171,33 +159,30 @@ __all__ = [
     "Ingested",
     "Json",
     "Kreuzberg",
-    "Macro",
+    "LazyPool",
     "MarkItDown",
     "MarkdownChunker",
     "Media",
     "Offloaded",
     "PageImage",
     "Pandoc",
-    "Parsed",
-    "Parser",
     "PdfInspector",
     "PdfOxide",
     "Pdftotext",
     "PlainText",
     "ProcessPool",
     "RecursiveChunker",
+    "Registration",
+    "Registry",
     "RemoteOcr",
     "Repaired",
-    "Route",
     "Sample",
     "SemanticChunker",
     "SentenceChunker",
-    "SyncComponent",
     "TableChunker",
     "TokenChunker",
     "Visual",
     "Whole",
-    "WithFallback",
     "WithMacros",
     "WorkerCrashed",
     "annotate",
@@ -215,18 +200,21 @@ __all__ = [
     "failed",
     "fingerprint",
     "garbled",
+    "group_assets",
     "index_document",
     "informative",
     "inline_footnotes",
     "limit_threads",
     "limit_worker",
     "link_images",
+    "match_extension",
     "normalize",
     "offloaded",
-    "parse_pages",
     "perceptual_key",
     "png",
     "preload_workers",
+    "prepare",
+    "prepare_sync",
     "prompt_parts",
     "release_device_memory",
     "relink",
@@ -238,4 +226,100 @@ __all__ = [
     "visual",
 ]
 
-lazy_exports(__name__)
+__getattr__ = EXTRAS.lazy(
+    __name__,
+    {
+        "ANIMATION_INSTRUCTIONS": ".assets",
+        "IMAGE_INSTRUCTIONS": ".assets",
+        "Describe": ".assets",
+        "caption": ".assets",
+        "caption_assets": ".assets",
+        "contexts": ".assets",
+        "drop_assets": ".assets",
+        "group_assets": ".assets",
+        "informative": ".assets",
+        "perceptual_key": ".assets",
+        "prompt_parts": ".assets",
+        "relink": ".assets",
+        "MarkdownChunker": ".chunkers",
+        "RecursiveChunker": ".chunkers",
+        "SemanticChunker": ".chunkers",
+        "SentenceChunker": ".chunkers",
+        "TableChunker": ".chunkers",
+        "TokenChunker": ".chunkers",
+        "Whole": ".chunkers",
+        "annotate": ".chunkers",
+        "COREF_INSTRUCTIONS": ".coref",
+        "CorefMerge": ".coref",
+        "LazyPool": ".executors",
+        "ProcessPool": ".executors",
+        "WorkerCrashed": ".executors",
+        "limit_threads": ".executors",
+        "limit_worker": ".executors",
+        "preload_workers": ".executors",
+        "release_device_memory": ".executors",
+        "COMPONENT": ".host",
+        "RUNTIME": ".host",
+        "Device": ".host",
+        "Host": ".host",
+        "IncompleteConversion": ".host",
+        "Offloaded": ".host",
+        "RemoteOcr": ".host",
+        "configure": ".host",
+        "fingerprint": ".host",
+        "offloaded": ".host",
+        "prepare": ".host",
+        "prepare_sync": ".host",
+        "extract_macros": ".macros",
+        "extract_pages": ".media",
+        "normalize": ".media",
+        "png": ".media",
+        "render_pages": ".media",
+        "sample_animation": ".media",
+        "sample_video": ".media",
+        "still": ".media",
+        "visual": ".media",
+        "ANIMATED_MEDIA_TYPES": ".model",
+        "BINARY_MEDIA_TYPES": ".model",
+        "MARKUP_SUFFIXES": ".model",
+        "MAX_DIMENSION": ".model",
+        "MAX_FRAMES": ".model",
+        "MAX_PAGES": ".model",
+        "PAGED_MEDIA_TYPES": ".model",
+        "VISION_MEDIA_TYPES": ".model",
+        "Frame": ".model",
+        "Media": ".model",
+        "PageImage": ".model",
+        "Sample": ".model",
+        "Visual": ".model",
+        "binary_media_type": ".model",
+        "collect_assets": ".model",
+        "link_images": ".model",
+        "vision_media_type": ".model",
+        "Anydoc": ".parsers",
+        "AsyncWithFallback": ".parsers",
+        "Docling": ".parsers",
+        "Email": ".parsers",
+        "Json": ".parsers",
+        "Kreuzberg": ".parsers",
+        "MarkItDown": ".parsers",
+        "Pandoc": ".parsers",
+        "PdfInspector": ".parsers",
+        "PdfOxide": ".parsers",
+        "Pdftotext": ".parsers",
+        "PlainText": ".parsers",
+        "Repaired": ".parsers",
+        "WithMacros": ".parsers",
+        "cut_short": ".parsers",
+        "failed": ".parsers",
+        "garbled": ".parsers",
+        "ChunkStore": ".pipeline",
+        "Ingested": ".pipeline",
+        "index_document": ".pipeline",
+        "Registration": ".registry",
+        "Registry": ".registry",
+        "match_extension": ".registry",
+        "dehyphenate": ".repair",
+        "inline_footnotes": ".repair",
+    },
+)

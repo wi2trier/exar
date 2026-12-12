@@ -4,12 +4,12 @@ import logging
 from collections.abc import Sequence
 
 from pydantic import ValidationError
-from pydantic_ai import ToolReturn
 
-from ...helpers import bounded_gather
+from ..._shared.aio import gather
+from ...errors import Retry
 from ...text import hint_suffix, plural
-from .. import BatchData, Retry
-from ..batch import BatchShare, serve_batch, tool_return
+from ...typing import ToolResult
+from ..batch import BatchData, BatchShare, serve_batch
 from ..files import BLOCK_SEP
 from ..transport import request
 from ._fields import WebSearchFields
@@ -30,7 +30,7 @@ def _label(search: WebQuery) -> str:
 
 def _search_output(
     results: WebSearchResults, *, repeated: int
-) -> ToolReturn[WebSearchResults]:
+) -> ToolResult[WebSearchResults]:
     """Renders one search's pages as numbered blocks.
 
     `repeated` counts the pages left out as already listed by an earlier search,
@@ -56,7 +56,7 @@ def _search_output(
     else:
         formatted = BLOCK_SEP.join(blocks) + hint_suffix([note] if repeated else [])
 
-    return tool_return(results, formatted)
+    return ToolResult(data=results, text=formatted)
 
 
 _FAILED = (
@@ -72,7 +72,7 @@ async def _hits(
     backend = config.backend
     params = backend.params(search, max_results)
     response = await request(
-        config.client,
+        config.client(),
         "GET",
         backend.endpoint,
         timeout_seconds=config.timeout_seconds,
@@ -109,7 +109,7 @@ async def _hits(
 
 async def run_searches(
     config: WebSearchFields, searches: Sequence[WebQuery], max_results: int
-) -> ToolReturn[BatchData[WebSearchResults]]:
+) -> ToolResult[BatchData[WebSearchResults]]:
     """The results of the searches, run together."""
     unique = list(dict.fromkeys(searches))
 
@@ -121,13 +121,13 @@ async def run_searches(
 
     # Fetched together, then rendered in request order, so which search
     # a page is listed under does not depend on which answered first.
-    fetched = await bounded_gather(unique, hits, limit=config.concurrency)
+    fetched = await gather(hits, unique, limit=config.concurrency)
     found = dict(zip(unique, fetched, strict=True))
     seen: set[str] = set()
 
     async def render(
         search: WebQuery, _share: BatchShare
-    ) -> ToolReturn[WebSearchResults]:
+    ) -> ToolResult[WebSearchResults]:
         outcome = found[search]
 
         if isinstance(outcome, Retry):
@@ -135,11 +135,11 @@ async def run_searches(
 
         fresh = tuple(hit for hit in outcome if hit.href not in seen)
         seen.update(hit.href for hit in fresh)
-        results = WebSearchResults(search.query, fresh)
+        results = WebSearchResults(query=search.query, hits=fresh)
 
         return _search_output(results, repeated=len(outcome) - len(fresh))
 
     output = await serve_batch(unique, render, key=_label)
-    config.session().known.add_results(output.metadata)
+    config.session().known.add_results(output.data)
 
     return output

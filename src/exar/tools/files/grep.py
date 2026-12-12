@@ -1,45 +1,44 @@
 """`Grep`, which finds the lines of files that match a pattern."""
 
-import asyncio
 from collections import defaultdict
 from collections.abc import Callable, Container, Sequence
-from dataclasses import dataclass, field, replace
+from copy import replace
+from dataclasses import dataclass, field
 from itertools import groupby
 from pathlib import PurePosixPath
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar, Literal
 
+import anyio.to_thread
 from pydantic import Field
-from pydantic_ai import ToolReturn
 
+from ..._shared.aio import gather
+from ..._tooling import ToolConfig
+from ...errors import Retry
 from ...memory import Mount
 from ...memory.mounts import Mounts, current, narrow
-from ...schema import PythonOnly, serializable
+from ...schema import Derived, PythonOnly, serializable
 from ...text import LineClip, hint_suffix
-from .. import BaseTool, Retry
+from ...typing import Effect, ToolResult
 from ..common import (
     DEFAULT_EXCLUDE_DIRS,
     FullLinesArg,
     Hint,
     IncludeIgnoredArg,
+    WorkerLimiter,
     is_in_excluded_dir,
     line_clip,
     no_hint,
     omission_hints,
 )
-from .engines import AnyGrepEngine, GrepLine, GrepMatch, Python
+from .engines import AnyGrepEngine, GrepLine, GrepMatch, GrepQuery, Python
 
 __all__ = [
     "BLOCK_SEP",
     "GROUP_SEP",
     "MAX_RESULTS",
     "Grep",
-    "GrepCaseSensitiveArg",
     "GrepContextArg",
-    "GrepGlobArg",
-    "GrepLiteralArg",
-    "GrepMaxResultsArg",
     "GrepOutputMode",
-    "GrepOutputModeArg",
     "GrepPatternArg",
     "format_matches",
 ]
@@ -157,8 +156,8 @@ def _cut(block: GrepMatch, left: int) -> tuple[GrepMatch, int]:
     """A block up to a number of matching lines, cut after its last kept one, and what is left.
 
     Examples:
-        >>> line = GrepLine(1, "x", is_match=True)
-        >>> block, left = _cut(GrepMatch("a", (line, line)), 1)
+        >>> line = GrepLine(line_number=1, text="x", is_match=True)
+        >>> block, left = _cut(GrepMatch(file_path="a", lines=(line, line)), 1)
         >>> len(block.lines), left
         (1, 0)
     """
@@ -212,7 +211,7 @@ def format_matches(matches: Sequence[GrepMatch], clip: LineClip) -> str:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Grep(BaseTool):
+class Grep(ToolConfig):
     """Searches the files below mounts for a pattern, a tool of effect `"read"`.
 
     Every mode counts the matches of every file in one parallel run per mount,
@@ -223,7 +222,7 @@ class Grep(BaseTool):
 
     Args:
         mounts: The mounts to search, a sequence or a function of the run.
-        engine: Scans the files, pure Python or ripgrep as a `GrepEngineKind` of the spec, or any `GrepEngine` of Python code.
+        engine: Scans the files, pure Python or ripgrep as one of `GREP_ENGINES` in the spec, or any `GrepEngine` of Python code.
         max_line_chars: Characters per line before it is clipped, which keeps long lines from flooding the context.
         exclude_dirs: Names of directories that no search enters unless `include_ignored` is set.
         binary_suffixes: Suffixes of files whose bytes are no text, which a glob must not name alone,
@@ -234,6 +233,7 @@ class Grep(BaseTool):
         hint: What to add to a refusal of a glob, a tool to use instead.
         shadowed: Whether a file with matches is dropped for another with matches that represents it,
             given the file and every file of the root with matches, such as an original and its converted text.
+        limiter: Bounds the scans that run at once, four by default, and is shared between tools by passing it to each.
 
     Examples:
         >>> import asyncio, tempfile
@@ -241,16 +241,16 @@ class Grep(BaseTool):
         >>> folder = Path(tempfile.mkdtemp())
         >>> _ = (folder / "a.md").write_text("one\\ntwo\\nthree\\n")
         >>> grep = Grep(mounts=[Mount(source=folder, target="/notes")])
-        >>> print(asyncio.run(grep("T[WH]", context=0)).return_value)
+        >>> print(asyncio.run(grep.run("T[WH]", context=0)).text)
         /notes/a.md
         2:two
         --
         3:three
     """
 
-    kind: Literal["grep"] = field(default="grep", repr=False)
     mounts: Mounts
     engine: AnyGrepEngine = field(default_factory=Python)
+    effect: ClassVar[Effect] = "read"
     name: str = "grep"
     max_line_chars: int = 200
     exclude_dirs: tuple[str, ...] = DEFAULT_EXCLUDE_DIRS
@@ -258,6 +258,9 @@ class Grep(BaseTool):
     hidden: str = "common build and vendor directories"
     hint: PythonOnly[Hint] = no_hint
     shadowed: PythonOnly[Callable[[str, Container[str]], bool]] = _never
+    limiter: Derived[WorkerLimiter] = field(
+        default_factory=WorkerLimiter, repr=False, compare=False
+    )
 
     def _binary_glob(self, glob: str | None) -> str:
         """The refusal of a glob that can only match files whose bytes are no text, empty for any other."""
@@ -269,65 +272,52 @@ class Grep(BaseTool):
             f"never opens, so it can only ever report no matches.{self.hint('binary', glob)}"
         )
 
+    def _candidates(
+        self, mount: Mount, glob: str | None, ignoring: bool
+    ) -> tuple[list[str], int]:
+        """The files of a mount that a glob names and the mount does not exclude, and how many of them are hidden and left out."""
+        files = [local for local, _status in mount.walk(mount.root(), glob)]
+
+        if not ignoring:
+            return files, 0
+
+        visible = [
+            local
+            for local in files
+            if not (is_in_excluded_dir(local, self.exclude_dirs) or mount.hides(local))
+        ]
+
+        return visible, len(files) - len(visible)
+
     async def _hits(
-        self,
-        mount: Mount,
-        pattern: str,
-        glob: str | None,
-        case_sensitive: bool,
-        literal: bool,
-        ignoring: bool,
+        self, mount: Mount, query: GrepQuery, glob: str | None, ignoring: bool
     ) -> tuple[list[_Hit], int]:
-        """The files with matches in one mount, and how many of them it hid.
+        """The files with matches in one mount, and how many files it hid.
 
         One run per mount, each anchored in its own folder, so an unprefixed `reports/*.txt`
         names that subdirectory of every mount the call spans,
         while a prefixed one has already narrowed the mounts to the one it names.
-        The hidden count covers what the mount hides and the post-filter drops,
-        and not the directories the engine never enters, so it is a floor.
+        The engine scans the files that the mount lists once, so both engines see the same ones.
         """
         root = mount.root()
 
         if not root.exists():
             return [], 0
 
-        exclude = self.exclude_dirs if ignoring else ()
+        async with self.limiter:
+            files, hidden = await anyio.to_thread.run_sync(
+                self._candidates, mount, glob, ignoring
+            )
+            counts = await self.engine.count(query, root, files)
 
-        counts = await self.engine.count(
-            pattern,
-            root,
-            glob=glob,
-            case_sensitive=case_sensitive,
-            literal=literal,
-            exclude_dirs=exclude,
-        )
-
-        allowed = {
-            local: count for local, count in counts.items() if not mount.excludes(local)
-        }
-        hits: list[_Hit] = []
-        hidden = 0
-
-        for local, count in allowed.items():
-            if self.shadowed(local, allowed):
-                continue
-
-            if ignoring and (is_in_excluded_dir(local, exclude) or mount.hides(local)):
-                hidden += 1
-                continue
-
-            hits.append(_Hit(mount, local, count))
-
-        return hits, hidden
+        return [
+            _Hit(mount, local, count)
+            for local, count in counts.items()
+            if not self.shadowed(local, counts)
+        ], hidden
 
     async def _blocks(
-        self,
-        hits: Sequence[_Hit],
-        pattern: str,
-        context: int,
-        case_sensitive: bool,
-        literal: bool,
-        limit: int,
+        self, hits: Sequence[_Hit], query: GrepQuery, limit: int
     ) -> list[GrepMatch]:
         """The match blocks of the leading hits, up to a limit of matching lines.
 
@@ -348,20 +338,16 @@ class Grep(BaseTool):
             (mount, [hit.local for hit in group])
             for mount, group in groupby(leading, key=lambda hit: hit.mount)
         ]
-        found = await asyncio.gather(
-            *(
-                self.engine.search(
-                    pattern,
-                    mount.root(),
-                    files,
-                    context_lines=context,
-                    max_count=limit,
-                    case_sensitive=case_sensitive,
-                    literal=literal,
+
+        async def search(group: tuple[Mount, list[str]]) -> list[GrepMatch]:
+            async with self.limiter:
+                return await self.engine.search(
+                    replace(query, max_count=limit),
+                    group[0].root(),
+                    group[1],
                 )
-                for mount, files in groups
-            )
-        )
+
+        found = await gather(search, groups)
         blocks: defaultdict[str, list[GrepMatch]] = defaultdict(list)
 
         for (mount, _files), matches in zip(groups, found, strict=True):
@@ -380,7 +366,7 @@ class Grep(BaseTool):
 
         return kept
 
-    async def __call__(
+    async def run(
         self,
         pattern: GrepPatternArg,
         glob: GrepGlobArg = None,
@@ -391,7 +377,7 @@ class Grep(BaseTool):
         output_mode: GrepOutputModeArg = "content",
         include_ignored: IncludeIgnoredArg = False,
         full_lines: FullLinesArg = False,
-    ) -> ToolReturn[list[GrepMatch]]:
+    ) -> ToolResult[list[GrepMatch]]:
         """Search documents for a pattern.
 
         Defaults to case-insensitive regex search.  Set ``literal=True``
@@ -402,15 +388,18 @@ class Grep(BaseTool):
         if refusal := self._binary_glob(glob):
             raise Retry(refusal)
 
+        query = GrepQuery(
+            pattern=pattern,
+            case_sensitive=case_sensitive,
+            literal=literal,
+            context_lines=context,
+        )
         ignoring = not include_ignored
         # A prefix of a mount on the glob narrows the search to that mount.
         # The pattern stays raw, since it matches file content, which is never normalized.
         scoped, glob = narrow(current(self.mounts), glob)
-        results = await asyncio.gather(
-            *(
-                self._hits(mount, pattern, glob, case_sensitive, literal, ignoring)
-                for mount in scoped
-            )
+        results = await gather(
+            lambda mount: self._hits(mount, query, glob, ignoring), scoped
         )
         hits = sorted(
             (hit for batch, _hidden in results for hit in batch),
@@ -422,15 +411,13 @@ class Grep(BaseTool):
         # the blocks shown in content mode, and in the counting modes, which show no line, the files listed.
         if output_mode == "content":
             clip = line_clip(self.max_line_chars, full_lines)
-            data = await self._blocks(
-                hits, pattern, context, case_sensitive, literal, max_results
-            )
+            data = await self._blocks(hits, query, max_results)
             body = format_matches(data, clip)
             total = sum(hit.count for hit in hits)
             hints += clip.hints()
         else:
             listed = hits[:max_results]
-            data = [GrepMatch(hit.file_path, ()) for hit in listed]
+            data = [GrepMatch(file_path=hit.file_path, lines=()) for hit in listed]
             body = "\n".join(
                 hit.file_path
                 if output_mode == "files_with_matches"
@@ -446,6 +433,4 @@ class Grep(BaseTool):
             what=self.hidden,
         )
 
-        return ToolReturn(
-            return_value=(body or "(no matches)") + hint_suffix(hints), metadata=data
-        )
+        return ToolResult(data=data, text=(body or "(no matches)") + hint_suffix(hints))

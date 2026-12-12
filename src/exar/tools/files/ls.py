@@ -1,24 +1,25 @@
 """`Ls`, which lists the files and folders of a tree."""
 
-import asyncio
 import os
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR
-from typing import Annotated, Literal
+from typing import Annotated, ClassVar
 
+import anyio.to_thread
 from pydantic import Field
-from pydantic_ai import ToolReturn
 
+from ..._tooling import ToolConfig, retry_on
+from ...errors import Retry
 from ...memory import Mount
 from ...memory.mounts import Mounts, check_pattern, current, narrow, targets
 from ...schema import PythonOnly, serializable
 from ...text import format_bytes, hint_suffix, nfc
-from .. import BaseTool, Retry, retry_on
-from ..batch import batch_field, tool_return
+from ...typing import Effect, ToolResult
+from ..batch import batch_field
 from ..common import (
     DEFAULT_EXCLUDE_DIRS,
     IncludeIgnoredArg,
@@ -33,9 +34,7 @@ __all__ = [
     "DocumentSummary",
     "Ls",
     "LsMaxDepthArg",
-    "LsMaxResultsArg",
     "LsPathArg",
-    "LsPatternsArg",
 ]
 
 LsPathArg = Annotated[
@@ -76,7 +75,7 @@ LsMaxResultsArg = Annotated[
 ]
 
 
-@dataclass(slots=True, frozen=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class DocumentSummary:
     """Summary of a document or directory."""
 
@@ -183,7 +182,7 @@ def _empty_message(noun: str, mounts: Sequence[Mount], subdir: str | None, /) ->
 def _walk_entries(
     folders: tuple[tuple[Mount, Path], ...], pattern: str | None, *, include_dirs: bool
 ) -> Iterator[tuple[Mount, str, os.stat_result]]:
-    """The entries below folders by mount, path local to the mount, and own stat, see `exar.memory.mounts.walk`."""
+    """The entries below folders by mount, path local to the mount, and own stat, see `exar.memory.Mount.walk`."""
     for mount, folder in folders:
         for local, status in mount.walk(folder, pattern, dirs=include_dirs):
             yield mount, local, status
@@ -195,7 +194,7 @@ def _never_case_base(mount: Mount, local: str, /) -> bool:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Ls(BaseTool):
+class Ls(ToolConfig):
     """Lists the files and folders below mounts with their sizes and dates, a tool of effect `"read"`.
 
     Without patterns it lists files and folders down to `max_depth`,
@@ -216,12 +215,12 @@ class Ls(BaseTool):
         >>> folder = Path(tempfile.mkdtemp())
         >>> _ = (folder / "a.md").write_text("one")
         >>> ls = Ls(mounts=[Mount(source=folder, target="/notes")])
-        >>> [entry.file_path for entry in asyncio.run(ls(patterns=["*.md"])).metadata]
+        >>> [entry.file_path for entry in asyncio.run(ls.run(patterns=["*.md"])).data]
         ['/notes/a.md']
     """
 
-    kind: Literal["ls"] = field(default="ls", repr=False)
     mounts: Mounts
+    effect: ClassVar[Effect] = "read"
     name: str = "ls"
     exclude_dirs: tuple[str, ...] = DEFAULT_EXCLUDE_DIRS
     hidden: str = "common build and vendor directories"
@@ -305,7 +304,7 @@ class Ls(BaseTool):
         max_depth: int | None,
         max_results: int,
         include_ignored: bool,
-    ) -> ToolReturn[list[DocumentSummary]]:
+    ) -> ToolResult[list[DocumentSummary]]:
         """Scans the mounts and renders one line per entry."""
         mounts, folders, subdir = _scoped_directory(mounts, path)
         entries, hints = self._scan(
@@ -321,7 +320,9 @@ class Ls(BaseTool):
         if not entries:
             noun = "no matches" if patterns else "no documents"
 
-            return tool_return(entries, _empty_message(noun, mounts, subdir) + note)
+            return ToolResult(
+                data=entries, text=_empty_message(noun, mounts, subdir) + note
+            )
 
         lines = [
             f"{'d' if entry.is_directory else '-'} {entry.modified_at:%Y-%m-%d %H:%M}Z  "
@@ -330,16 +331,16 @@ class Ls(BaseTool):
             for entry in entries
         ]
 
-        return tool_return(entries, "\n".join(lines) + note)
+        return ToolResult(data=entries, text="\n".join(lines) + note)
 
-    async def __call__(
+    async def run(
         self,
         path: LsPathArg = None,
         patterns: LsPatternsArg = None,
         max_depth: LsMaxDepthArg = 1,
         max_results: LsMaxResultsArg = 200,
         include_ignored: IncludeIgnoredArg = False,
-    ) -> ToolReturn[list[DocumentSummary]]:
+    ) -> ToolResult[list[DocumentSummary]]:
         """List available documents with sizes and dates.
 
         Pass ``patterns`` to list only the files whose names match, at any
@@ -347,7 +348,7 @@ class Ls(BaseTool):
         by default, pass ``include_ignored=True`` to include them.
         """
         # The walk stats every entry, so it goes to a thread rather than the event loop.
-        return await asyncio.to_thread(
+        return await anyio.to_thread.run_sync(
             self._list,
             current(self.mounts),
             path,

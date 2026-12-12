@@ -1,13 +1,15 @@
+from collections.abc import Callable, Sequence
+
 import pytest
 
 from exar.ingest import (
-    Chunker,
     MarkdownChunker,
     RecursiveChunker,
     TableChunker,
     TokenChunker,
     Whole,
 )
+from exar.typing import Chunk
 
 TEXT = (
     "# Title\n\nFirst paragraph with some words.\n\n```py\nprint(1)\n```\n\n"
@@ -34,7 +36,7 @@ def test_whole() -> None:
         MarkdownChunker(size=64),
     ],
 )
-def test_chonkie_spans_and_lines(chunker: Chunker) -> None:
+def test_chonkie_spans_and_lines(chunker: Callable[[str], Sequence[Chunk]]) -> None:
     pytest.importorskip("chonkie")
     chunks = chunker(TEXT)
 
@@ -78,7 +80,9 @@ def test_table() -> None:
     ],
 )
 def test_overlap_appends_the_next_span(
-    chunker: Chunker, plain: Chunker, text: str
+    chunker: Callable[[str], Sequence[Chunk]],
+    plain: Callable[[str], Sequence[Chunk]],
+    text: str,
 ) -> None:
     pytest.importorskip("chonkie")
     chunks, own_chunks = chunker(text), plain(text)
@@ -148,7 +152,9 @@ def test_markdown_context_prefixes_missing_headings_and_keeps_spans() -> None:
         RecursiveChunker(size=32, overlap=4, min_characters=1),
     ],
 )
-def test_text_is_prefix_span_and_suffix(chunker: Chunker) -> None:
+def test_text_is_prefix_span_and_suffix(
+    chunker: Callable[[str], Sequence[Chunk]],
+) -> None:
     pytest.importorskip("chonkie")
     text = "# A\n\n## B\n\n" + "word " * 30 + "\n\n" + TABLE
 
@@ -163,7 +169,7 @@ def test_chonkie_shares_one_tokenizer(monkeypatch: pytest.MonkeyPatch) -> None:
 
     from exar.ingest import _chonkie, resources
 
-    monkeypatch.setattr(resources, "_LOADER", resources.Loader())
+    monkeypatch.setattr(resources, "SHARED", resources.Loader())
     loaded: list[str] = []
 
     def tokenizer(name: str) -> AutoTokenizer:

@@ -1,4 +1,4 @@
-"""Mounts, the folders that a `FileMemory` and the file tools of `exar.tools.files` share, and the functions over them.
+"""Mounts, the folders that a `Mounted` memory and the file tools of `exar.tools.files` share, and the functions over them.
 
 A `Mount` is a pure access record: a folder, how its files are rendered, which of them exist and which are hidden, and whether a memory may write it.
 What a memory keeps per mount, such as its index and trust, lives in the memory.
@@ -12,14 +12,13 @@ A remote store is mirrored into a local folder by the host, so every mount is a 
 """
 
 import errno
-import glob
 import os
-import re
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from stat import S_ISDIR, S_ISLNK, S_ISREG
-from typing import BinaryIO
+from typing import BinaryIO, Protocol
 
 from pydantic.json_schema import SkipJsonSchema
 
@@ -28,9 +27,11 @@ from ..text import nfc
 from ..typing import Decision
 
 __all__ = [
+    "MAX_FILE_BYTES",
     "Listdir",
     "Mount",
     "Mounts",
+    "anchored",
     "canonical",
     "check_pattern",
     "claim",
@@ -48,12 +49,15 @@ __all__ = [
     "targets",
 ]
 
+MAX_FILE_BYTES = 8 * 1024**2
+"""Largest file of a mount that a memory reads as a document and a search scans."""
+
 _SIGILS = ("/", "~", "@")
 """What a path leads with that names a mount or the file system, so no implied mount takes it."""
 
 
 @serializable
-@dataclass(frozen=True, slots=True, kw_only=True)
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Mount:
     """A folder of files that memories and tools address, search, and read.
 
@@ -150,16 +154,14 @@ class Mount:
         The files are listed, and the folders with `dirs`, without those that the mount excludes and without symlinks,
         since a symlink is an alias for a file that the mount was never asked about.
         The stat is handed on because the size and date of a listing come off exactly that stat.
-        A pattern has the semantics of `Path.rglob`, matched against the paths relative to the folder.
+        A pattern is a glob with `{a,b}` alternatives that matches at any depth like `Path.rglob`, see `anchored`, matched against the paths relative to the folder.
         The walk never leaves the folder nor follows a symlink, so no pattern reaches an entry outside the mount,
         and one that is absolute or has a `..` segment matches nothing, which `check_pattern` refuses up front.
         """
-        matches = (
+        globs = (
             None
             if pattern is None
-            else re.compile(
-                glob.translate(f"**/{pattern}", recursive=True, include_hidden=True)
-            ).fullmatch
+            else [anchored(glob, deep=True) for glob in _alternatives(pattern)]
         )
         base = self.root()
         found: list[tuple[str, os.stat_result]] = []
@@ -169,7 +171,9 @@ class Mount:
             local_dir = _prefix(directory.relative_to(base))
 
             for name in (*folders, *files):
-                if matches is not None and not matches(relative + name):
+                if globs is not None and not any(
+                    PurePosixPath(relative + name).full_match(glob) for glob in globs
+                ):
                     continue
 
                 status = entry_stat(directory / name)
@@ -343,15 +347,46 @@ def targets(mounts: Sequence[Mount], /) -> list[str]:
     return [mount.target for mount in mounts if mount.target]
 
 
+def anchored(glob: str, /, *, deep: bool = False) -> str:
+    """The glob as `PurePosixPath.full_match` takes it, where one without a slash matches a name at any depth and one with a slash is anchored at the folder, unless it is `deep`.
+
+    Examples:
+        >>> anchored("*.md"), anchored("docs/*.md"), anchored("/a.md")
+        ('**/*.md', 'docs/*.md', 'a.md')
+        >>> anchored("docs/*.md", deep=True)
+        '**/docs/*.md'
+    """
+    return f"**/{glob}" if deep or "/" not in glob else glob.removeprefix("/")
+
+
+def _alternatives(glob: str, /) -> list[str]:
+    """The globs that the `{a,b}` groups of a glob stand for.
+
+    Examples:
+        >>> _alternatives("*.{xml,md}"), _alternatives("{a,b}/{c,d}")
+        (['*.xml', '*.md'], ['a/c', 'a/d', 'b/c', 'b/d'])
+    """
+    end = glob.find("}")
+    start = glob.rfind("{", 0, end) if end >= 0 else -1
+
+    if start < 0:
+        return [glob]
+
+    return [
+        expanded
+        for option in glob[start + 1 : end].split(",")
+        for expanded in _alternatives(glob[:start] + option + glob[end + 1 :])
+    ]
+
+
 def _matched(patterns: Sequence[str], path: PurePosixPath, /) -> bool:
     """Whether the last glob that matches a path excludes it, which one that leads with `!` does not."""
     matched = False
 
     for pattern in patterns:
         negated = pattern.startswith("!")
-        glob = pattern.removeprefix("!")
 
-        if path.full_match(glob.removeprefix("/") if "/" in glob else f"**/{glob}"):
+        if path.full_match(anchored(pattern.removeprefix("!"))):
             matched = not negated
 
     return matched
@@ -376,19 +411,28 @@ def entry_stat(path: Path, /) -> os.stat_result | None:
     return None if S_ISLNK(status.st_mode) else status
 
 
-type Listdir = Callable[[Path], Sequence[str]]
-"""Lists the names in a folder, which `respell` takes so that a caller can cache them."""
+class Listdir(Protocol):
+    """Lists the names in a folder, which `respell` takes so that a caller can cache them."""
 
-_FOLDING: dict[int, bool] = {}
-"""Whether each file system folds case, by device, which is as many as are mounted."""
+    def __call__(self, folder: Path, /) -> Sequence[str]: ...
 
 
 def fold(name: str, /) -> str:
     return nfc(name).casefold()
 
 
-def _probe_folding(directory: Path, /) -> bool:
-    for candidate in (directory, *directory.parents):
+@dataclass(slots=True, frozen=True)
+class _Device:
+    """A mounted file system by its device number, with a folder on it to probe, which the cache ignores."""
+
+    number: int
+    directory: Path = field(compare=False)
+
+
+@lru_cache(maxsize=64)
+def _folds(device: _Device, /) -> bool:
+    """Whether the file system of the device folds case, probed once per device, which is as many as are mounted."""
+    for candidate in (device.directory, *device.directory.parents):
         swapped = (
             candidate.with_name(candidate.name.swapcase())
             if candidate.name
@@ -419,12 +463,7 @@ def folds_case(directory: Path, /) -> bool:
         except OSError:
             continue
 
-        folded = _FOLDING.get(device)
-
-        if folded is None:
-            folded = _FOLDING[device] = _probe_folding(candidate)
-
-        return folded
+        return _folds(_Device(device, candidate))
 
     return False
 

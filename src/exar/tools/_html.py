@@ -66,7 +66,7 @@ def extract_html(body: bytes, url: str, *, fast: bool) -> Extract:
     tree = load_html(body)
 
     if tree is None:
-        return Extract("", "")
+        return Extract(title="", text="")
 
     links = _inline_links(tree, url)
 
@@ -80,8 +80,10 @@ def extract_html(body: bytes, url: str, *, fast: bool) -> Extract:
     )
 
     if not isinstance(document, Document) or not document.text:
-        return Extract("", html2txt(tree).strip(), links=links)
+        return Extract(title="", text=html2txt(tree).strip(), links=links)
 
     markdown = _MARKDOWN.convert(build_html_output(document)).strip()
 
-    return Extract(document.title or "", markdown, document.date, links)
+    return Extract(
+        title=document.title or "", text=markdown, published=document.date, links=links
+    )

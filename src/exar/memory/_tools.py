@@ -1,27 +1,37 @@
 """Tools that expose memories to language models, see `exar.tools.files.file_tools` for files."""
 
 from collections.abc import Mapping, Sequence
-from types import FunctionType
+from typing import Annotated
 
-from ..errors import Conflict, Refused
-from ..tools import effect, retry_on
-from ..typing import Changes, Hit, Memory, Tool
+from pydantic import Field
+
+from .._shared.models import Runtime
+from .._tooling import as_tool, retry_refused
+from ..typing import Add, Edit, Hit, Memory, Remove, Tool, Update
 
 __all__ = ["memory_tools"]
+
+
+type _Change[K, V] = Annotated[
+    Add[K, V] | Update[K, V] | Remove[K], Field(discriminator="op")
+]
+"""A change of a write, which names its `op`."""
 
 
 def memory_tools[K, V](memory: Memory[K, V], /, name: str = "memory") -> list[Tool]:
     """Tools to search, read, and write a memory, named `<name>_search`, `<name>_read`, and `<name>_write`.
 
-    Refused and conflicting writes raise `exar.tools.Retry`, so the model can correct itself.
+    Refused and conflicting writes raise `exar.errors.Retry`, so the model can correct itself.
+    The keys of the tools are typed by the `key_type` of the memory, so their schemas are those of its keys and the arguments are parsed into them.
 
     Examples:
-        >>> from exar.memory import InMemoryMemory
-        >>> [tool.__name__ for tool in memory_tools(InMemoryMemory[str, str](), "notes")]
+        >>> from exar.memory import InMemory
+        >>> [tool.__name__ for tool in memory_tools(InMemory[str, str](key_type=str), "notes")]
         ['notes_search', 'notes_read', 'notes_write']
     """
 
-    @effect("read")
+    keyed = Runtime(memory.key_type)
+
     async def search(queries: list[str], limit: int = 10) -> Sequence[Hit[K, V]]:
         """Searches the memory, the most relevant entries first.
 
@@ -29,34 +39,31 @@ def memory_tools[K, V](memory: Memory[K, V], /, name: str = "memory") -> list[To
             queries: What to look for, several phrasings or aspects whose rankings are fused into one.
             limit: Most entries to return.
         """
-        return await memory.search(*queries, limit=limit)
+        with retry_refused():
+            return await memory.search(*queries, limit=limit)
 
-    @effect("read")
-    async def read(keys: list[K]) -> Mapping[K, V]:
+    async def read(keys: list[Annotated[K, keyed]]) -> Mapping[K, V]:
         """Reads entries of the memory by key, leaving out missing ones.
 
         Args:
             keys: Keys of the entries.
         """
-        with retry_on(Refused, Conflict, ValueError):
+        with retry_refused():
             return await memory.read(keys)
 
-    @effect("write")
-    async def write(changes: Changes[K, V]) -> Changes[K, V]:
+    async def write(
+        changes: list[_Change[Annotated[K, keyed], V]],
+    ) -> Sequence[Edit[K, V]]:
         """Adds, updates, and removes entries of the memory, each with the reason for the change.
 
         Args:
-            changes: The changes, applied together or not at all.
+            changes: The changes, each stating its `op`, applied together or not at all.
         """
-        with retry_on(Refused, Conflict, ValueError):
+        with retry_refused():
             return await memory.write(changes)
 
-    return _prefixed(name, {"search": search, "read": read, "write": write})
-
-
-def _prefixed(name: str, tools: Mapping[str, FunctionType]) -> list[Tool]:
-    """Names each tool `<name>_<suffix>` by its suffix."""
-    for suffix, tool in tools.items():
-        tool.__name__ = tool.__qualname__ = f"{name}_{suffix}"
-
-    return list(tools.values())
+    return [
+        as_tool(search, name=f"{name}_search", effect="read"),
+        as_tool(read, name=f"{name}_read", effect="read"),
+        as_tool(write, name=f"{name}_write", effect="write"),
+    ]

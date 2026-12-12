@@ -10,12 +10,7 @@ from ..formats import DELIMITERS, TABULAR_SUFFIXES
 from .result import HeaderGuess, QueriedTable, TableResult, TextColumn
 from .tool import (
     Table,
-    TableFilePathsArg,
     TableLimitArg,
-    TableQueriesArg,
-    TableSheetArg,
-    TableSkipAboveHeaderArg,
-    TableSkipBelowHeaderArg,
 )
 
 __all__ = [
@@ -24,12 +19,7 @@ __all__ = [
     "HeaderGuess",
     "QueriedTable",
     "Table",
-    "TableFilePathsArg",
     "TableLimitArg",
-    "TableQueriesArg",
     "TableResult",
-    "TableSheetArg",
-    "TableSkipAboveHeaderArg",
-    "TableSkipBelowHeaderArg",
     "TextColumn",
 ]

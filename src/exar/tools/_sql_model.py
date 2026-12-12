@@ -3,6 +3,7 @@
 import datetime
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from types import MappingProxyType
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,14 +26,16 @@ __all__ = [
 type ParamType = Literal["string", "integer", "number", "boolean", "date", "datetime"]
 """The type of a parameter of a statement, as the model passes it in JSON."""
 
-PARAM_TYPES: Mapping[ParamType, type[object]] = {
-    "string": str,
-    "integer": int,
-    "number": float,
-    "boolean": bool,
-    "date": datetime.date,
-    "datetime": datetime.datetime,
-}
+PARAM_TYPES: Mapping[ParamType, type[object]] = MappingProxyType(
+    {
+        "string": str,
+        "integer": int,
+        "number": float,
+        "boolean": bool,
+        "date": datetime.date,
+        "datetime": datetime.datetime,
+    }
+)
 
 type Scalar = bool | int | float | str
 

@@ -1,22 +1,22 @@
 """The downloads of `WebFetch` over HTTPX, which is imported only when the tool is built or called."""
 
-import asyncio
 import logging
 from collections.abc import Sequence
 from functools import partial
 
-import httpx2
-from pydantic_ai import ToolReturn
+import anyio.to_thread
 
+from ...errors import Retry
 from ...text import LineClip, fit_window, hint_suffix
-from .. import BatchData, Retry
-from ..batch import BatchShare, serve_batch, tool_return
+from ...typing import ToolResult
+from .._host import ClientResponse
+from ..batch import BatchData, BatchShare, serve_batch
 from ..common import line_clip
 from ..extract import Extract
 from ..transport import Response, media_type, request
 from ._fields import WebFetchFields
 from .models import WebPage, WebRead
-from .session import Page, spelled_urls
+from .session import Page, spelled_urls, url_key
 
 logger = logging.getLogger(__name__)
 
@@ -45,7 +45,7 @@ def _extract(config: WebFetchFields, response: Response) -> Page:
         extract = html(response.body, response.url)
     else:
         text = response.text.strip()
-        extract = Extract("", text, links=spelled_urls(text, "://"))
+        extract = Extract(title="", text=text, links=spelled_urls(text, "://"))
 
     return Page(
         url=response.url,
@@ -57,7 +57,7 @@ def _extract(config: WebFetchFields, response: Response) -> Page:
     )
 
 
-def _check(response: httpx2.Response, /) -> None:
+def _check(response: ClientResponse, /) -> None:
     """Refuses an error status or a content type that is no text before the body is downloaded."""
     if not response.is_success:
         raise Retry(f"HTTP {response.status_code}.")
@@ -70,7 +70,7 @@ def _check(response: httpx2.Response, /) -> None:
 
 async def _download(config: WebFetchFields, url: str) -> Page:
     response = await request(
-        config.client,
+        config.client(),
         "GET",
         url,
         timeout_seconds=config.timeout_seconds,
@@ -83,12 +83,17 @@ async def _download(config: WebFetchFields, url: str) -> Page:
 
     # Parsing a multi-megabyte page is CPU-bound, so it must not stall the
     # event loop every other request of the server shares.
-    return await asyncio.to_thread(_extract, config, response)
+    try:
+        return await anyio.to_thread.run_sync(_extract, config, response)
+    except Exception as error:
+        logger.exception("Extracting the text of %r failed", url)
+
+        raise Retry("the text of the page could not be extracted.") from error
 
 
 def _window(
     config: WebFetchFields, read: WebRead, fetched: Page, clip: LineClip, max_chars: int
-) -> ToolReturn[WebPage]:
+) -> ToolResult[WebPage]:
     """The window of a fetched page that a read asks for."""
     window = fit_window(fetched.lines, read.offset, max_chars, clip)
     page = WebPage(
@@ -105,10 +110,10 @@ def _window(
     )
 
     if not window.total:
-        return tool_return(page, "(no readable text on this page)")
+        return ToolResult(data=page, text="(no readable text on this page)")
 
     if past_end := window.past_end("page"):
-        return tool_return(page, past_end)
+        return ToolResult(data=page, text=past_end)
 
     header = f"{page.title} ({page.url})" if page.title else page.url
 
@@ -121,46 +126,35 @@ def _window(
         cap = config.size(config.max_response_bytes)
         hints.append(f"page cut at the {cap} download cap")
 
-    return tool_return(page, f"{header}\n{window.rendered}{hint_suffix(hints)}")
+    return ToolResult(
+        data=page, text=f"{header}\n{window.rendered}{hint_suffix(hints)}"
+    )
 
 
 async def _page(
     config: WebFetchFields, read: WebRead, full_lines: bool, share: BatchShare
-) -> ToolReturn[WebPage]:
+) -> ToolResult[WebPage]:
     session = config.session()
 
-    if read.url not in session.known:
+    if (url := url_key(read.url)) is None or url not in session.known.urls:
         raise Retry(
             "this URL has not appeared in the conversation; fetch only URLs "
-            "the user gave, search results, or links on fetched pages."
+            "the user gave, search results, or links of fetched pages to their own host."
         )
 
-    page = await session.pages.get(read.url, lambda: _download(config, read.url))
+    page = await session.pages.get(url, lambda: _download(config, url))
     clip = line_clip(config.max_line_chars, full_lines)
 
     return _window(config, read, page, clip, share.of(config.max_chars))
 
 
-async def _page_or_retry(
-    config: WebFetchFields, read: WebRead, full_lines: bool, share: BatchShare
-) -> ToolReturn[WebPage]:
-    """Fetches one page, turning every failure into a correctable refusal."""
-    try:
-        return await _page(config, read, full_lines, share)
-    except Retry:
-        raise
-    except Exception as exc:
-        logger.exception("Web fetch failed for URL %r", read.url)
-        raise Retry("failed to fetch URL.") from exc
-
-
 async def fetch(
     config: WebFetchFields, pages: Sequence[WebRead], full_lines: bool
-) -> ToolReturn[BatchData[WebPage]]:
+) -> ToolResult[BatchData[WebPage]]:
     """The windows of the pages, fetched together."""
 
-    async def one(read: WebRead, share: BatchShare) -> ToolReturn[WebPage]:
-        return await _page_or_retry(config, read, full_lines, share)
+    async def one(read: WebRead, share: BatchShare) -> ToolResult[WebPage]:
+        return await _page(config, read, full_lines, share)
 
     output = await serve_batch(
         pages,
@@ -169,6 +163,6 @@ async def fetch(
         concurrency=config.concurrency,
         identity=lambda page: (page.url, page.start_line),
     )
-    config.session().known.add_results(output.metadata)
+    config.session().known.add_results(output.data)
 
     return output
