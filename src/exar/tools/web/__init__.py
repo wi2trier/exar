@@ -1,6 +1,6 @@
 """Tools that search the web and fetch its pages, configured as serializable classes.
 
-Like the tools of `exar.tools.files`, each is a keyword-only dataclass whose `__call__` is the tool,
+Like the tools of `exar.tools.files`, each is a keyword-only dataclass whose `run` is the tool,
 and `tool` turns it into the plain function that agent frameworks register, with an effect of `"read"`.
 What depends on the host is not serialized but bound by name: the HTTP client (`HostClient`),
 which is where a host enforces its URL policy, proxies, and redirect limit,

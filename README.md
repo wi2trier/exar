@@ -460,7 +460,8 @@ Agents of frameworks are configured natively and wrapped thinly, without private
 Its usage is that of the model requests below its invocation, which the capability `CountUsage` of each agent counts as they return, those of subagents running natively included, so a run on the `RunUsage` of a caller counts nothing twice.
 `traced_events` traces a streamed run that the host drives as the root of an exar run under a `RunConfig`, such as the events of `Agent.run_stream_events` or `UIAdapter.run_stream_native` before a UI adapter transforms them, with the output of the run as the output of the invocation and an error passing through to the adapter.
 By default it only traces, its spans reach the exporters of the host but no trace is recorded, and its usage counts toward its limits only, while `on_trace` opts into recording the trace and receives it once the run ended.
-`toolset` turns exar tools into a toolset, a plain tool as a native function tool, with every option pydantic-ai lets a host set on a tool (`options` by name, and `metadata`, `timeout`, and `max_retries` for all), so no host changes a built toolset.
+`toolset` accepts plain tools and tools with individual options, such as `ToolOptions(save, prepare=prepare)`.
+The toolset supplies shared `metadata`, `timeout`, and `max_retries` defaults.
 `call_tool` calls a tool of a toolset as a run does, with its hooks, validation, and timeout, for a host that serves tools outside a run, and `serve.mcp_tools` serves a toolset over MCP, which needs the `mcp` extra besides this one.
 
 Everything else is pydantic-ai: delegation to subagents with the `SubAgents` and `TaskControl` of [pydantic-ai-harness](https://pydantic.dev/docs/ai/harness/), approvals with `requires_approval`, `DeferredToolRequests`, or the harness `ApprovalReviewer`, and declarative agents from an `AgentSpec` with `Agent.from_file`.

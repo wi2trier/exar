@@ -3,6 +3,7 @@
 import contextlib
 import functools
 import inspect
+from abc import ABC, abstractmethod
 from collections.abc import (
     Awaitable,
     Callable,
@@ -15,7 +16,6 @@ from types import UnionType
 from typing import (
     Annotated,
     ClassVar,
-    Protocol,
     Union,
     get_args,
     get_origin,
@@ -33,7 +33,7 @@ from .agents import depth
 from .errors import Conflict, Retry
 from .helpers import declare
 from .text import as_text
-from .typing import Action, Effect, JsonEntry, Tool, ToolResult
+from .typing import Action, Effect, JsonEntry, ToolResult
 
 __all__ = [
     "MAX_BATCH_ITEMS",
@@ -323,46 +323,8 @@ def tool_action(
     )
 
 
-class _Configured[R](Protocol):
-    """A configured tool, the wording and limits of `ToolConfig` and the method `run` that is the tool."""
-
-    effect: ClassVar[Effect]
-    extra: ClassVar[str | None]
-
-    @property
-    def name(self) -> str: ...
-    @property
-    def description(self) -> str | None: ...
-    @property
-    def arguments(self) -> Mapping[str, str]: ...
-    @property
-    def guidance(self) -> str: ...
-    @property
-    def notes(self) -> str: ...
-    @property
-    def max_items(self) -> int: ...
-    @property
-    def run(self) -> Callable[..., Awaitable[R]]: ...
-
-
-def _tool[R](config: _Configured[R]) -> Tool[R]:
-    if config.extra is not None:
-        EXTRAS.require(type(config).__name__, config.extra)
-
-    return as_tool(
-        config.run,
-        name=config.name,
-        effect=config.effect,
-        description=config.description,
-        arguments=config.arguments,
-        guidance=config.guidance,
-        notes=config.notes,
-        max_items=config.max_items,
-    )
-
-
 @dataclass(slots=True, frozen=True, kw_only=True)
-class ToolConfig:
+class ToolConfig[R, **P = ...](ABC):
     """The wording and limits that every configured tool shares as data, the fields of a keyword-only dataclass.
 
     A configured tool adds its own fields and defines the tool as its async method `run`, which `tool()` turns into a plain function.
@@ -392,14 +354,27 @@ class ToolConfig:
     max_items: int = MAX_BATCH_ITEMS
     concurrency: int = 4
 
-    def tool[R](self: _Configured[R]) -> Tool[R]:
-        """The `run` of the configured tool as a plain function, named and described by the wording of its config.
+    @abstractmethod
+    async def run(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        """Run the tool with the typed arguments its implementation declares."""
+        ...
+
+    def tool(self) -> Callable[P, Awaitable[R]]:
+        """Build a plain function with the configured name, effect, wording, and limits.
 
         Raises:
-            exar.errors.MissingExtra: If the extra that the calls need is missing, checked before the first call imports it.
+            exar.errors.MissingExtra: If the extra needed for calls is missing.
         """
-        return _tool(self)
+        if self.extra is not None:
+            EXTRAS.require(type(self).__name__, self.extra)
 
-    def tools[R](self: _Configured[R]) -> tuple[Tool[R]]:
-        """The one tool, see `tool`, as a configured class that offers several returns them, such as `exar.tools.sql.Sql`."""
-        return (_tool(self),)
+        return as_tool(
+            self.run,
+            name=self.name,
+            effect=self.effect,
+            description=self.description,
+            arguments=self.arguments,
+            guidance=self.guidance,
+            notes=self.notes,
+            max_items=self.max_items,
+        )

@@ -1,6 +1,6 @@
 """Tools that search and read the files below mounts, configured as serializable classes.
 
-Each tool is a keyword-only dataclass like the measures of cbrkit: its fields are plain data, `__call__` is the tool,
+Each tool is a keyword-only dataclass like the measures of cbrkit: its fields are plain data, `run` is the tool,
 and `tool` turns it into the plain function that agent frameworks register, with an effect of `"read"`.
 The `mounts` of the files are plain data, or a function of the run for a host that varies them per run,
 and the wording of a tool is data too: its `description` and the descriptions of its `arguments` replace the neutral defaults.

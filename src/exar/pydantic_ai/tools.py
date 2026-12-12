@@ -43,6 +43,7 @@ from exar.typing import (
     Action,
     Effect,
     File,
+    JsonEntry,
     Policy,
     RunConfig,
     Tool,
@@ -194,9 +195,10 @@ def _returning[**P](
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class ToolOptions[D]:
-    """How pydantic-ai runs a tool beyond what the tool declares, see `toolset`.
+    """A tool with the options that `toolset` applies to its calls.
 
     Args:
+        tool: The plain function or `exar.typing.ToolSpec` to register.
         args_validator: Runs once the arguments validated and before the call, with the run context first and the arguments as keywords.
             It refuses the call by raising `exar.errors.Retry`, or asks for approval by raising `ApprovalRequired`.
         prepare: Withholds the tool from a run step or changes its definition.
@@ -205,40 +207,51 @@ class ToolOptions[D]:
         max_retries: Failures of the tool a run tolerates in a row, that of the toolset if None.
     """
 
+    tool: Tool = field(kw_only=False)
     args_validator: Callable[..., Awaitable[None]] | None = None
     prepare: ToolPrepareFunc[D] | None = None
-    metadata: Mapping[str, object] = field(default_factory=dict)
+    metadata: Mapping[str, JsonEntry] = field(default_factory=dict)
     timeout: float | None = None
     max_retries: int | None = None
 
 
-def _pydantic_ai_tool[D](tool: Tool, options: ToolOptions[D], /) -> PydanticAITool[D]:
+def _pydantic_ai_tool[D](
+    item: Tool | ToolOptions[D],
+    tool_metadata: Callable[[str], Mapping[str, JsonEntry]] | None,
+) -> PydanticAITool[D]:
     """A pydantic-ai tool of an exar tool, native for a plain tool whose arguments pydantic-ai validates and hooks see typed.
 
     A `ToolSpec`, such as an operation of an API, serves its schema as it is, and pydantic-ai does not validate the arguments against it.
     """
+    options = item if isinstance(item, ToolOptions) else ToolOptions[D](item)
+    tool = options.tool
+    name = get_name(tool)
     validator: ArgsValidatorFunc[D, ...] | None = (
         None
         if options.args_validator is None
         else translate_retry(options.args_validator, ModelRetry)
     )
 
+    function = tool.call if isinstance(tool, ToolSpec) else tool
+    call = _returning(translate_retry(function, ModelRetry))
+
     if isinstance(tool, ToolSpec):
         made = PydanticAITool[D].from_schema(
-            _returning(translate_retry(tool.call, ModelRetry)),
-            name=tool.name,
+            call,
+            name=name,
             description=tool.description,
             json_schema=dict(tool.schema),
             args_validator=validator,
         )
     else:
         made = PydanticAITool[D](
-            _returning(translate_retry(tool, ModelRetry)),
-            name=get_name(tool),
+            call,
+            name=name,
             args_validator=validator,
         )
 
-    made.metadata = {**options.metadata, EFFECT: effect_of(tool)}
+    host = tool_metadata(made.name) if tool_metadata is not None else {}
+    made.metadata = {**options.metadata, **host, EFFECT: effect_of(tool)}
     made.prepare = options.prepare
     made.timeout = options.timeout
     made.max_retries = options.max_retries
@@ -247,12 +260,12 @@ def _pydantic_ai_tool[D](tool: Tool, options: ToolOptions[D], /) -> PydanticAITo
 
 
 def toolset[D](
-    tools: Iterable[Tool],
+    tools: Iterable[Tool | ToolOptions[D]],
     /,
     *,
     instructions: str | None = None,
-    options: Mapping[str, ToolOptions[D]] | None = None,
-    metadata: Mapping[str, object] | None = None,
+    tool_metadata: Callable[[str], Mapping[str, JsonEntry]] | None = None,
+    metadata: Mapping[str, JsonEntry] | None = None,
     timeout: float | None = None,
     max_retries: int | None = None,
 ) -> FunctionToolset[D]:
@@ -262,33 +275,21 @@ def toolset[D](
     and a result a `ToolReturn` (`as_return`), so hooks read every result with `from_return`.
     A plain tool is a native function tool, which pydantic-ai validates with the typed arguments its hooks see,
     and a `exar.typing.ToolSpec`, such as an operation of `exar.tools.http.OpenApi`, serves its schema as it is.
-    Everything pydantic-ai lets a host set on a tool is set here, so no host changes a built toolset:
-    the `options` of the tools by name, and the `metadata`, `timeout`, and `max_retries` of the toolset,
-    which tools take unless their own options say otherwise.
-
-    Raises:
-        ValueError: If `options` names a tool that is not among the tools.
+    Wrap a tool in `ToolOptions` to set its hooks or override the shared `metadata`, `timeout`, and `max_retries`.
+    The host can add `tool_metadata` by tool name after these options.
+    The declared effect always takes precedence.
 
     Examples:
         >>> from exar.tools import effect
         >>> @effect("execute")
         ... async def mail(to: str) -> str:
         ...     return to
-        >>> tools = toolset([mail], options={"mail": ToolOptions(metadata={"trusted": True}, max_retries=1)})
+        >>> tools = toolset([ToolOptions(mail, metadata={"trusted": True}, max_retries=1)])
         >>> tools.tools["mail"].metadata, tools.tools["mail"].max_retries
         ({'trusted': True, 'effect': 'execute'}, 1)
     """
-    chosen = options or {}
-    built = [
-        _pydantic_ai_tool(tool, chosen.get(get_name(tool), ToolOptions()))
-        for tool in tools
-    ]
-
-    if unknown := sorted(chosen.keys() - {made.name for made in built}):
-        raise ValueError(f"The options name no tools {', '.join(unknown)}")
-
     return FunctionToolset(
-        built,
+        [_pydantic_ai_tool(item, tool_metadata) for item in tools],
         instructions=instructions,
         metadata=None if metadata is None else dict(metadata),
         timeout=timeout,

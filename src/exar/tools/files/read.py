@@ -107,7 +107,7 @@ def _no_advice(mount: Mount, local: str, /) -> str:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Read(ToolConfig):
+class Read(ToolConfig[ToolResult[BatchData[DocumentRange]]]):
     """Reads documents below mounts as windows of numbered lines, a tool of effect `"read"`.
 
     Two budgets sit on different axes.

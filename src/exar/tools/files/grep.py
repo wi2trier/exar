@@ -211,7 +211,7 @@ def format_matches(matches: Sequence[GrepMatch], clip: LineClip) -> str:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Grep(ToolConfig):
+class Grep(ToolConfig[ToolResult[list[GrepMatch]]]):
     """Searches the files below mounts for a pattern, a tool of effect `"read"`.
 
     Every mode counts the matches of every file in one parallel run per mount,

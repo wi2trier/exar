@@ -194,7 +194,7 @@ def _never_case_base(mount: Mount, local: str, /) -> bool:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Ls(ToolConfig):
+class Ls(ToolConfig[ToolResult[list[DocumentSummary]]]):
     """Lists the files and folders below mounts with their sizes and dates, a tool of effect `"read"`.
 
     Without patterns it lists files and folders down to `max_depth`,

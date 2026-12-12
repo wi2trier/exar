@@ -10,7 +10,7 @@
 - `reading_agent`: A pydantic-ai agent of an output type without deps that counts its usage, the base of `decide` and `Generation`.
 - `Generation`: Structured responses to many prompts on any model, such as for the language models of cbrkit.
 - `toolset`: exar tools as a pydantic-ai toolset, with their effects as metadata (`EFFECT`, `tool_effect`)
-  and everything a host sets on tools, `ToolOptions` per tool and a timeout, retries, and metadata for all of them.
+  with `ToolOptions` wrapping individual tools and shared defaults for timeout, retries, and metadata.
   `as_return` turns the `exar.typing.ToolResult` of a tool into the `ToolReturn` its hooks and history see, and `from_return` reads any of them back.
 - `call_tool`: Calls a tool of a toolset as a run does, gated and validated, for hosts that serve tools outside a run,
   such as over MCP with `exar.pydantic_ai.serve.mcp_tools`.

@@ -58,7 +58,7 @@ from .experience import CYCLES
 from .memory import AnyMemory
 from .policy import AnyPolicy, Effect
 from .schema import Model
-from .tools import TOOLS
+from .tools import TOOLS, ToolConfig
 from .tools.sql import Engine, HostEngine
 from .tools.web import Client, HostClient, HostSession, WebSession
 from .typing import Agent, Experience, Memory, RunConfig, Tool
@@ -179,7 +179,7 @@ class Spec(Model):
     )
     policy: AnyPolicy = Field(default_factory=Effect)
     memories: Mapping[str, AnyMemory] = {}
-    tools: Sequence[Annotated[_Tools, TOOLS]] = ()
+    tools: Sequence[Annotated[ToolConfig[Any] | _Tools, TOOLS]] = ()
     max_depth: int = 5
     max_cost: Decimal | None = None
     workflows: Annotated[
@@ -252,6 +252,10 @@ def build(spec: Spec, /) -> App:
             policy=spec.policy, max_depth=spec.max_depth, max_cost=spec.max_cost
         ),
         memories=spec.memories,
-        tools=tuple(built for tool in spec.tools for built in tool.tools()),
+        tools=tuple(
+            built
+            for tool in spec.tools
+            for built in ((tool.tool(),) if isinstance(tool, ToolConfig) else tool.tools())
+        ),
         workflows=spec.workflows,
     )

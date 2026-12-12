@@ -11,7 +11,7 @@ from pydantic_ai.models.test import TestModel
 from pydantic_core import from_json
 
 from exar.errors import Retry
-from exar.pydantic_ai import EFFECT, toolset
+from exar.pydantic_ai import EFFECT, ToolOptions, toolset
 from exar.tools.http import OpenApi, OpenApiDocument
 from exar.tools.transport import public_client
 from exar.tools.web import HostClient
@@ -173,7 +173,8 @@ async def test_cuts_response_and_refuses_unknown_operation() -> None:
 
 
 async def test_toolset_carries_effects() -> None:
-    served = toolset(api("getPet", "addPet")[0].tools())
+    get_pet, add_pet = api("getPet", "addPet")[0].tools()
+    served = toolset([ToolOptions(get_pet, metadata={EFFECT: "execute"}), add_pet])
     agent = Agent(TestModel(call_tools=["getPet"]), toolsets=[served])
     result = await agent.run("go")
 
@@ -236,10 +237,9 @@ def test_public_client_trusts_the_certificate_bundle_of_the_environment(
 
 
 def test_head_returns_only_headers_that_describe_the_resource() -> None:
-    from exar.tools._http import _decode
+    from exar.tools._http import decode
     from exar.tools.transport import Response
 
-    openapi, _ = api("getPet")
     headers = {"content-type": "text/plain", "set-cookie": "s=1", "server": "x"}
     response = Response(
         url="https://api.example/",
@@ -250,4 +250,4 @@ def test_head_returns_only_headers_that_describe_the_resource() -> None:
         truncated=False,
     )
 
-    assert _decode(openapi, "HEAD", response) == {"content-type": "text/plain"}
+    assert decode("HEAD", response) == {"content-type": "text/plain"}

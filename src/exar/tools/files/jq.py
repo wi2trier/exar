@@ -147,7 +147,7 @@ class JqResult:
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Jq(ToolConfig):
+class Jq(ToolConfig[ToolResult[BatchData[JqResult]]]):
     """Filters JSON documents below mounts with the `jq` binary, which must be installed, a tool of effect `"read"`.
 
     The filter runs over the whole document and returns only what it selects.

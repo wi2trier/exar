@@ -62,6 +62,40 @@ for tool in ({"kind": "sql", "engine": "db"}, {"kind": "table", "mounts": []}, {
     assert all(f"exar[{extra}]" in output for extra in ("sql", "table", "media"))
 
 
+def test_missing_dependencies_fail_once_per_batch() -> None:
+    code = """
+import asyncio
+import sys
+
+sys.modules["httpx2"] = sys.modules["PIL"] = None
+
+from exar.errors import MissingExtra
+from exar.tools.media import BinaryRead, View
+from exar.tools.web import HostClient, HostSession, Searxng, WebFetch, WebQuery, WebRead, WebSearch, WebSession
+
+session = WebSession()
+urls = ["https://example.org/a", "https://example.org/b"]
+web = {"client": HostClient("web"), "session": HostSession("web", func=lambda: session)}
+search = WebSearch(**web, backend=Searxng(url="https://example.org"))
+
+async def check() -> None:
+    for tool, items in (
+        (WebFetch(**web), [WebRead(url=url) for url in urls]),
+        (search, [WebQuery(query=q) for q in ("a", "b")]),
+        (View(mounts=[]), [BinaryRead(file_path=f"{i}.png") for i in range(2)]),
+    ):
+        try:
+            await tool.run(items)
+        except MissingExtra as error:
+            assert f"exar[{tool.extra}]" in str(error)
+        else:
+            raise AssertionError(tool.name)
+
+asyncio.run(check())
+"""
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
 def test_processes_name_the_bpmn_extra() -> None:
     code = """
 import sys

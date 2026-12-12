@@ -84,6 +84,16 @@ async def test_table(tmp_path: Path) -> None:
     )
 
 
+async def test_table_clipping_hints_are_per_query(tmp_path: Path) -> None:
+    (tmp_path / "a.csv").write_text("n\n1\n")
+    tool = Table(mounts=[Mount(source=tmp_path)], max_cell_chars=8, concurrency=1)
+    output = await tool.run(
+        ["a.csv"], ["SELECT 'abcdefghijklmnop' AS n", "SELECT 'ok' AS n"]
+    )
+
+    assert output.text.count("cells clipped at 8 chars") == 1
+
+
 async def test_table_hints_name_only_mixed_columns(tmp_path: Path) -> None:
     makes = ["a4", "a6", "golf", "polo", "astra", "corsa", "200"]
     (tmp_path / "cars.csv").write_text(

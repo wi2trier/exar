@@ -1,22 +1,37 @@
 """`WebFetch`, which fetches pages as readable text numbered by line."""
 
+import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import ClassVar
 
+import anyio.to_thread
+
 from ..._lazy import EXTRAS
-from ...schema import serializable
+from ..._tooling import ToolConfig
+from ...errors import Retry
+from ...schema import PythonOnly, serializable
+from ...text import LineClip, fit_window, hint_suffix
 from ...typing import Effect, ToolResult
-from ..batch import BatchData
-from ..common import FullLinesArg
-from ._fields import WebFetchFields
-from .models import WebPage, WebReadsArg
+from .._host import HostClient
+from ..batch import BatchData, BatchShare, serve_batch
+from ..common import FullLinesArg, line_clip
+from ..extract import HtmlExtractor
+from .models import WebPage, WebRead, WebReadsArg
+from .session import HostSession, Page, url_key
 
 __all__ = ["WebFetch"]
+
+logger = logging.getLogger(__name__)
+
+
+def _bytes(size: int) -> str:
+    return f"{size} bytes"
 
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class WebFetch(WebFetchFields):
+class WebFetch(ToolConfig[ToolResult[BatchData[WebPage]]]):
     """Fetches web pages and returns their readable content, a tool of effect `"read"`.
 
     Only a URL in the known URLs of the session is fetched, and every page a fetched page links to on its own host joins it.
@@ -40,9 +55,58 @@ class WebFetch(WebFetchFields):
     """
 
     effect: ClassVar[Effect] = "read"
-    name: str = "web_fetch"
-
     extra: ClassVar[str | None] = "web"
+
+    name: str = "web_fetch"
+    client: HostClient
+    session: HostSession
+    timeout_seconds: float = 20.0
+    max_response_bytes: int = 5_000_000
+    max_chars: int = 40_000
+    max_line_chars: int = 2000
+    user_agent: str | None = None
+    fast: bool = False
+    html: PythonOnly[HtmlExtractor | None] = None
+    size: PythonOnly[Callable[[int], str]] = _bytes
+
+    def _window(
+        self, read: WebRead, fetched: Page, clip: LineClip, max_chars: int
+    ) -> ToolResult[WebPage]:
+        """The window of a fetched page that a read asks for."""
+        window = fit_window(fetched.lines, read.offset, max_chars, clip)
+        page = WebPage(
+            requested_url=read.url,
+            url=fetched.url,
+            title=fetched.title,
+            start_line=window.start,
+            end_line=window.end,
+            total_lines=window.total,
+            content=window.content,
+            truncated=fetched.truncated,
+            published=fetched.published,
+            links=fetched.links,
+        )
+
+        if not window.total:
+            return ToolResult(data=page, text="(no readable text on this page)")
+
+        if past_end := window.past_end("page"):
+            return ToolResult(data=page, text=past_end)
+
+        header = f"{page.title} ({page.url})" if page.title else page.url
+
+        if page.published:
+            header += f", published {page.published}"
+
+        hints = clip.hints() + window.hints()
+
+        if page.truncated:
+            cap = self.size(self.max_response_bytes)
+            hints.append(f"page cut at the {cap} download cap")
+
+        return ToolResult(
+            data=page, text=f"{header}\n{window.rendered}{hint_suffix(hints)}"
+        )
 
     async def run(
         self, pages: WebReadsArg, full_lines: FullLinesArg = False
@@ -63,6 +127,54 @@ class WebFetch(WebFetchFields):
         already fetched is not shown twice.
         """
         with EXTRAS.hint("WebFetch", "web"):
-            from ._fetch import fetch
+            from ..transport import request
+            from ._fetch import check, extract_page
 
-        return await fetch(self, pages, full_lines)
+        session = self.session()
+
+        async def download(url: str) -> Page:
+            response = await request(
+                self.client(),
+                "GET",
+                url,
+                timeout_seconds=self.timeout_seconds,
+                max_bytes=self.max_response_bytes,
+                headers=None
+                if self.user_agent is None
+                else {"User-Agent": self.user_agent},
+                check=check,
+            )
+
+            # Parsing a multi-megabyte page is CPU-bound, so it must not stall the
+            # event loop every other request of the server shares.
+            try:
+                return await anyio.to_thread.run_sync(
+                    extract_page, response, self.html, self.fast
+                )
+            except Exception as error:
+                logger.exception("Extracting the text of %r failed", url)
+
+                raise Retry("the text of the page could not be extracted.") from error
+
+        async def one(read: WebRead, share: BatchShare) -> ToolResult[WebPage]:
+            if (url := url_key(read.url)) is None or url not in session.known.urls:
+                raise Retry(
+                    "this URL has not appeared in the conversation; fetch only URLs "
+                    "the user gave, search results, or links of fetched pages to their own host."
+                )
+
+            page = await session.pages.get(url, lambda: download(url))
+            clip = line_clip(self.max_line_chars, full_lines)
+
+            return self._window(read, page, clip, share.of(self.max_chars))
+
+        output = await serve_batch(
+            pages,
+            one,
+            key=lambda read: read.key,
+            concurrency=self.concurrency,
+            identity=lambda page: (page.url, page.start_line),
+        )
+        session.known.add_results(output.data)
+
+        return output

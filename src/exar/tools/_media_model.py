@@ -1,19 +1,11 @@
-"""The configuration, arguments, and results of `exar.tools.media.View`, which import no decoder."""
+"""The arguments and results of `exar.tools.media.View`, which import no decoder."""
 
-from abc import ABC
-from collections.abc import Callable
-from concurrent.futures import Executor
 from dataclasses import dataclass
-from typing import Annotated, Literal
+from typing import Annotated
 
 from pydantic import ConfigDict, Field
 
-from .._tooling import ToolConfig
-from ..ingest.model import MAX_DIMENSION, MAX_FRAMES, MAX_PAGES, vision_media_type
-from ..memory.mounts import Mounts
-from ..schema import PythonOnly
 from .batch import batch_field
-from .common import Hint, no_hint
 
 __all__ = [
     "MAX_BYTES",
@@ -21,7 +13,6 @@ __all__ = [
     "BinaryRead",
     "BinaryReadResult",
     "BinaryReadsArg",
-    "ViewFields",
 ]
 
 MAX_BYTES = 20 * 1024 * 1024
@@ -29,23 +20,6 @@ MAX_BYTES = 20 * 1024 * 1024
 
 MAX_VIDEO_BYTES = 128 * 1024 * 1024
 """Default cap on the bytes of a video, which is read whole into memory to be sampled and exceeds the upload cap of hivegent (50 MiB)."""
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class ViewFields(ToolConfig, ABC):
-    """The configuration of `exar.tools.media.View`, which its calls read."""
-
-    mounts: Mounts
-    pdf: Literal["images", "native"] = "images"
-    max_bytes: int = MAX_BYTES
-    max_video_bytes: int = MAX_VIDEO_BYTES
-    max_pages: int = MAX_PAGES
-    max_frames: int = MAX_FRAMES
-    max_dimension: int = MAX_DIMENSION
-    max_images: int | None = None
-    hint: PythonOnly[Hint] = no_hint
-    media_type: PythonOnly[Callable[[str], str | None]] = vision_media_type
-    executor: PythonOnly[Executor | None] = None
 
 
 BinaryFilePathArg = Annotated[

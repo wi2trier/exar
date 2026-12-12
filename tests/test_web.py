@@ -99,6 +99,19 @@ def ok_page(result: ToolResult[BatchData[WebPage]]) -> WebPage:
     return page
 
 
+async def test_fetch_clipping_hints_are_per_page() -> None:
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, text=request.url.path)
+
+    client, session, state = bind(httpx2.MockTransport(respond))
+    urls = ("https://a.example/long-page", "https://a.example/short")
+    state.known.add(*urls)
+    fetch = WebFetch(client=client, session=session, max_line_chars=8, concurrency=1)
+    output = await fetch.run([WebRead(url=url) for url in urls])
+
+    assert output.text.count("lines clipped at 8 chars") == 1
+
+
 async def test_fetch_failures_and_paging() -> None:
     def respond(request: httpx2.Request) -> httpx2.Response:
         if request.url.path == "/gone":

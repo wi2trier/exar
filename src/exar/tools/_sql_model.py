@@ -1,4 +1,4 @@
-"""The configuration, the arguments of a selection, and the statements of `exar.tools.sql.Sql`, which import no SQLAlchemy."""
+"""The arguments of a selection and the statements of `exar.tools.sql.Sql`, which import no SQLAlchemy."""
 
 import datetime
 from collections.abc import Mapping
@@ -9,7 +9,6 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..schema import serializable
-from ._host import HostEngine
 
 __all__ = [
     "PARAM_TYPES",
@@ -17,16 +16,19 @@ __all__ = [
     "Filter",
     "Order",
     "ParamType",
+    "ParamValue",
     "Rows",
     "Selection",
-    "SqlFields",
     "Statement",
 ]
 
 type ParamType = Literal["string", "integer", "number", "boolean", "date", "datetime"]
 """The type of a parameter of a statement, as the model passes it in JSON."""
 
-PARAM_TYPES: Mapping[ParamType, type[object]] = MappingProxyType(
+type Scalar = bool | int | float | str
+type ParamValue = Scalar | datetime.date | datetime.datetime
+
+PARAM_TYPES: Mapping[ParamType, type[ParamValue]] = MappingProxyType(
     {
         "string": str,
         "integer": int,
@@ -36,8 +38,6 @@ PARAM_TYPES: Mapping[ParamType, type[object]] = MappingProxyType(
         "datetime": datetime.datetime,
     }
 )
-
-type Scalar = bool | int | float | str
 
 
 class _Argument(BaseModel):
@@ -124,17 +124,3 @@ class Statement:
     description: str
     params: Mapping[str, ParamType] = field(default_factory=dict)
     effect: Literal["read", "write"] = "read"
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class SqlFields:
-    """The configuration of `exar.tools.sql.Sql`, which its selections and statements read."""
-
-    engine: HostEngine
-    prefix: str = ""
-    tables: tuple[str, ...] = ()
-    statements: Mapping[str, Statement] = field(default_factory=dict)
-    max_rows: int = 100
-    max_cell_chars: int = 200
-    timeout_seconds: float = 20.0
-    notes: str = ""

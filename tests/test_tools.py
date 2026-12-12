@@ -164,7 +164,7 @@ async def test_to_spec_keeps_a_spec_and_a_configured_class() -> None:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Echo(ToolConfig):
+class Echo(ToolConfig[str]):
     async def run(self, text: str) -> str:
         """Echoes."""
         return text

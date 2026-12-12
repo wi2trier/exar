@@ -8,6 +8,7 @@ The document is data, so `$ref`s to its own components are inlined while it is v
 It needs `httpx2` of the `http` extra only when the tools are built or called.
 """
 
+from collections import Counter
 from dataclasses import dataclass
 
 from pydantic import JsonValue
@@ -17,12 +18,8 @@ from ..schema import serializable
 from ..text import first_line
 from ..typing import ToolSpec
 from ._describe import checked_spec
-from ._openapi import (
-    OpenApiDocument,
-    OpenApiFields,
-    OpenApiOperation,
-    operation_schema,
-)
+from ._host import HostClient
+from ._openapi import OpenApiDocument, OpenApiOperation, operation_schema
 
 __all__ = ["OpenApi", "OpenApiDocument", "OpenApiOperation"]
 
@@ -32,7 +29,7 @@ _IGNORED_HEADERS = frozenset({"accept", "content-type", "authorization"})
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class OpenApi(OpenApiFields):
+class OpenApi:
     """The allowed operations of an HTTP API described by an OpenAPI 3 document.
 
     Args:
@@ -44,6 +41,14 @@ class OpenApi(OpenApiFields):
         max_response_bytes: Bytes of a response that are read, the rest is reported as cut.
         timeout_seconds: Bound of a request as a whole.
     """
+
+    client: HostClient
+    base_url: str
+    document: OpenApiDocument
+    operations: tuple[str, ...]
+    prefix: str = ""
+    max_response_bytes: int = 1_000_000
+    timeout_seconds: float = 20.0
 
     def instructions(self) -> str:
         """What to tell the model about the tools, naming each with the first line of its description.
@@ -75,7 +80,8 @@ class OpenApi(OpenApiFields):
         self, name: str, method: str, path: str, operation: OpenApiOperation
     ) -> ToolSpec:
         with EXTRAS.hint("OpenApi", "http"):
-            from ._http import send
+            from ._http import build, decode
+            from .transport import request
 
         # An operation's own parameter replaces one of its path with the same name and location.
         declared = {
@@ -95,7 +101,7 @@ class OpenApi(OpenApiFields):
         )
 
         if clashing := sorted(
-            {argument for argument in names if names.count(argument) > 1}
+            name for name, count in Counter(names).items() if count > 1
         ):
             raise ValueError(
                 f"The operation {name} names several arguments {', '.join(clashing)}"
@@ -103,8 +109,25 @@ class OpenApi(OpenApiFields):
 
         text = "\n\n".join(filter(None, (operation.summary, operation.description)))
 
-        async def call(**arguments: JsonValue) -> object:
-            return await send(self, method, path, parameters, arguments)
+        async def call(**arguments: JsonValue) -> JsonValue:
+            built = build(path, parameters, arguments)
+            client = self.client()
+            response = await request(
+                client,
+                method,
+                self.base_url.rstrip("/") + built.path,
+                timeout_seconds=self.timeout_seconds,
+                max_bytes=self.max_response_bytes,
+                params=built.query,
+                headers={
+                    name: value
+                    for name, value in built.headers.items()
+                    if name not in client.headers
+                },
+                json=arguments.get("body"),
+            )
+
+            return decode(method, response)
 
         return checked_spec(
             name=f"{self.prefix}{name}",

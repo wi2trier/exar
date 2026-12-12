@@ -22,7 +22,7 @@ from ..errors import Retry
 from ..text import markdown_cell, markdown_table, truncate_line
 from ..typing import ToolResult
 from ._host import HostEngine
-from ._sql_model import Aggregate, Filter, Rows, Selection, SqlFields, Statement
+from ._sql_model import Aggregate, Filter, ParamValue, Rows, Selection, Statement
 
 logger = logging.getLogger(__name__)
 
@@ -245,14 +245,16 @@ def check_statement(name: str, statement: Statement) -> None:
 
 
 async def _run[R](
-    config: SqlFields, work: Callable[[sa.Connection], R], *, write: bool = False
+    engine: HostEngine,
+    timeout_seconds: float,
+    work: Callable[[sa.Connection], R],
+    *,
+    write: bool = False,
 ) -> R:
     """Runs blocking work in a thread on a connection that commits if it may `write`, turning database errors into `Retry`."""
 
     def blocking() -> R:
-        with _connection(
-            _sqlalchemy(config.engine), config.timeout_seconds, write=write
-        ) as conn:
+        with _connection(_sqlalchemy(engine), timeout_seconds, write=write) as conn:
             done = work(conn)
 
             if write:
@@ -270,12 +272,12 @@ async def _run[R](
 
 
 def _reflect(
-    config: SqlFields, conn: sa.Connection, name: str, *, resolve_fks: bool
+    tables: tuple[str, ...], conn: sa.Connection, name: str, *, resolve_fks: bool
 ) -> sa.Table:
     """The allowed table or view *name* as the database describes it, with the tables its foreign keys refer to if `resolve_fks`."""
     unknown = Retry(f"unknown table {name!r}, list the tables first.")
 
-    if name not in config.tables:
+    if name not in tables:
         raise unknown
 
     try:
@@ -286,32 +288,36 @@ def _reflect(
         raise unknown from error
 
 
-async def list_tables(config: SqlFields) -> str:
+async def list_tables(
+    engine: HostEngine, timeout_seconds: float, tables: tuple[str, ...]
+) -> str:
     """The sorted names of the allowed tables and views that exist."""
 
     def work(conn: sa.Connection) -> list[str]:
         inspector = sa.inspect(conn)
         existing = {*inspector.get_table_names(), *inspector.get_view_names()}
 
-        return sorted(existing.intersection(config.tables))
+        return sorted(existing.intersection(tables))
 
-    return "\n".join(await _run(config, work)) or "(no tables)"
+    return "\n".join(await _run(engine, timeout_seconds, work)) or "(no tables)"
 
 
-async def describe(config: SqlFields, table: str) -> str:
+async def describe(
+    engine: HostEngine, timeout_seconds: float, tables: tuple[str, ...], table: str
+) -> str:
     """The DDL of an allowed table or view in the dialect of the database, with its columns, primary key, and foreign keys to allowed tables."""
 
     def work(conn: sa.Connection) -> str:
-        reflected = _reflect(config, conn, table, resolve_fks=True)
+        reflected = _reflect(tables, conn, table, resolve_fks=True)
 
         # a foreign key would name a table and column the model may not see
         for key in list(reflected.foreign_key_constraints):
-            if key.referred_table.name not in config.tables:
+            if key.referred_table.name not in tables:
                 reflected.constraints.discard(key)
 
         return str(CreateTable(reflected).compile(conn)).strip()
 
-    return await _run(config, work)
+    return await _run(engine, timeout_seconds, work)
 
 
 def _column(table: sa.Table, name: str) -> sa.Column[object]:
@@ -408,28 +414,41 @@ def build_select(table: sa.Table, selection: Selection) -> sa.Select[*tuple[Any,
     )
 
 
-async def select(config: SqlFields, selection: Selection) -> ToolResult[Rows]:
+async def select(
+    engine: HostEngine,
+    timeout_seconds: float,
+    tables: tuple[str, ...],
+    selection: Selection,
+    max_cell_chars: int,
+) -> ToolResult[Rows]:
     """The rows of a selection, cut after its limit."""
 
     def work(conn: sa.Connection) -> ToolResult[Rows]:
-        table = _reflect(config, conn, selection.table, resolve_fks=False)
+        table = _reflect(tables, conn, selection.table, resolve_fks=False)
         statement = build_select(table, selection)
 
-        return _rows(conn.execute(statement), selection.limit, config.max_cell_chars)
+        return _rows(conn.execute(statement), selection.limit, max_cell_chars)
 
-    return await _run(config, work)
+    return await _run(engine, timeout_seconds, work)
 
 
 async def run_statement(
-    config: SqlFields, statement: Statement, values: dict[str, object]
+    engine: HostEngine,
+    timeout_seconds: float,
+    statement: Statement,
+    values: Mapping[str, ParamValue],
+    max_rows: int,
+    max_cell_chars: int,
 ) -> ToolResult[Rows]:
     """The rows a statement returns, or the count of rows it changed, committed if it writes."""
 
     def work(conn: sa.Connection) -> ToolResult[Rows]:
         return _rows(
             conn.execute(sa.text(statement.sql), values),
-            config.max_rows,
-            config.max_cell_chars,
+            max_rows,
+            max_cell_chars,
         )
 
-    return await _run(config, work, write=statement.effect == "write")
+    return await _run(
+        engine, timeout_seconds, work, write=statement.effect == "write"
+    )

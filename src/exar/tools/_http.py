@@ -8,8 +8,10 @@ from pydantic import JsonValue
 from pydantic_core import from_json, to_json
 
 from ..errors import Retry
-from ._openapi import OpenApiFields, OpenApiParameter
-from .transport import Response, media_type, request
+from ._openapi import OpenApiParameter
+from .transport import Response, media_type
+
+__all__ = ["Request", "build", "decode"]
 
 _HEAD_HEADERS = (
     "content-type",
@@ -31,9 +33,9 @@ def _text(value: JsonValue) -> str:
 
 
 class Request(NamedTuple):
-    """What `_build` makes of the arguments of an operation."""
+    """What `build` makes of the arguments of an operation."""
 
-    url: str
+    path: str
     query: dict[str, str | list[str]]
     headers: dict[str, str]
 
@@ -50,8 +52,7 @@ def _segment(parameter: OpenApiParameter, value: JsonValue) -> str:
     return segment
 
 
-def _build(
-    config: OpenApiFields,
+def build(
     path: str,
     parameters: Sequence[OpenApiParameter],
     arguments: dict[str, JsonValue],
@@ -90,10 +91,10 @@ def _build(
     ]:
         headers["Cookie"] = "; ".join(cookies)
 
-    return Request(config.base_url.rstrip("/") + path, query, headers)
+    return Request(path, query, headers)
 
 
-def _decode(config: OpenApiFields, method: str, response: Response) -> object:
+def decode(method: str, response: Response) -> JsonValue:
     """The response as JSON, text, or the headers of a `HEAD` that describe the resource, which fails with `Retry` on an error status.
 
     The body was streamed, so it is parsed from the bytes read, and a JSON body that does not parse is returned as text.
@@ -111,7 +112,7 @@ def _decode(config: OpenApiFields, method: str, response: Response) -> object:
         }
 
     if response.truncated:
-        return f"{text}\n\n(response cut at {config.max_response_bytes} bytes)"
+        return f"{text}\n\n(response cut at {len(response.body)} bytes)"
 
     if not (media_type(response.headers).endswith("json") and text):
         return text
@@ -120,34 +121,3 @@ def _decode(config: OpenApiFields, method: str, response: Response) -> object:
         return from_json(text)
     except ValueError:
         return text
-
-
-async def send(
-    config: OpenApiFields,
-    method: str,
-    path: str,
-    parameters: Sequence[OpenApiParameter],
-    arguments: dict[str, JsonValue],
-) -> object:
-    """Sends a request built from the arguments and returns the response as JSON, text, or the headers of a `HEAD`.
-
-    A header the client of the host sets, such as its credentials, is never replaced by an argument of the model.
-    """
-    built = _build(config, path, parameters, arguments)
-    client = config.client()
-    response = await request(
-        client,
-        method,
-        built.url,
-        timeout_seconds=config.timeout_seconds,
-        max_bytes=config.max_response_bytes,
-        params=built.query,
-        headers={
-            name: value
-            for name, value in built.headers.items()
-            if name not in client.headers
-        },
-        json=arguments.get("body"),
-    )
-
-    return _decode(config, method, response)

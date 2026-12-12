@@ -81,22 +81,34 @@ async def test_toolset_takes_the_options_of_tools() -> None:
         return None
 
     tools = toolset(
-        [look, save],
-        options={
-            "save": ToolOptions(
+        [
+            look,
+            ToolOptions(
+                save,
                 args_validator=refuse_empty,
                 prepare=hide,
                 metadata={"gateway": True},
                 timeout=5,
                 max_retries=2,
-            )
-        },
+            ),
+        ],
         metadata={"host": "x"},
+        tool_metadata=lambda name: {"source": name},
         timeout=30,
     )
     made = tools.tools["save"]
 
-    assert made.metadata == {"host": "x", "gateway": True, EFFECT: "write"}
+    assert made.metadata == {
+        "host": "x",
+        "gateway": True,
+        "source": "save",
+        EFFECT: "write",
+    }
+    assert tools.tools["look"].metadata == {
+        "host": "x",
+        "source": "look",
+        EFFECT: "read",
+    }
     assert (made.timeout, made.max_retries, made.prepare) == (5, 2, hide)
     assert tools.timeout == 30
     assert tools.tools["look"].function_schema.return_schema is not None
@@ -107,13 +119,10 @@ async def test_toolset_takes_the_options_of_tools() -> None:
         assert inspect.isawaitable(outcome)
         await outcome
 
-    with pytest.raises(ValueError, match="no tools nothing"):
-        toolset([look], options={"nothing": ToolOptions()})
-
 
 def test_toolset_takes_a_configured_tool() -> None:
     @dataclass(slots=True, frozen=True, kw_only=True)
-    class Echo(ToolConfig):
+    class Echo(ToolConfig[str]):
         async def run(self, text: str) -> str:
             """Echoes."""
             return text
@@ -271,9 +280,7 @@ async def test_toolset_factory_and_hidden_tools_are_served_per_caller() -> None:
         return run_context("ada")
 
     def built(ctx: RunContext[str]) -> FunctionToolset[str]:
-        return toolset(
-            [look, save], options={"save": ToolOptions(metadata={"internal": True})}
-        )
+        return toolset([look, ToolOptions(save, metadata={"internal": True})])
 
     mcp = server(
         mcp_tools(

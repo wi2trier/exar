@@ -10,7 +10,8 @@ The engine is not serialized but bound by name (`HostEngine`), so the host owns 
 It needs the `sql` extra only when the tools are built or called, and supports PostgreSQL and SQLite, and MySQL and MariaDB for reads alone.
 """
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Annotated
 
 from pydantic import Field, JsonValue, TypeAdapter, ValidationError
@@ -31,7 +32,6 @@ from ._sql_model import (
     ParamType,
     Rows,
     Selection,
-    SqlFields,
     Statement,
 )
 
@@ -80,7 +80,7 @@ LimitArg = Annotated[
 
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
-class Sql(SqlFields):
+class Sql:
     """Lists, describes, and selects from the allowed tables of a database, and runs the statements of the host.
 
     Args:
@@ -93,6 +93,15 @@ class Sql(SqlFields):
         timeout_seconds: Bound of a statement, enforced by the database.
         notes: What to add to the description of the select tool, such as the meaning of the data.
     """
+
+    engine: HostEngine
+    prefix: str = ""
+    tables: tuple[str, ...] = ()
+    statements: Mapping[str, Statement] = field(default_factory=dict)
+    max_rows: int = 100
+    max_cell_chars: int = 200
+    timeout_seconds: float = 20.0
+    notes: str = ""
 
     def instructions(self) -> str:
         """What to tell the model about the tools, naming them after `prefix`."""
@@ -186,7 +195,14 @@ class Sql(SqlFields):
             with EXTRAS.hint("Sql", "sql"):
                 from ._sql import run_statement
 
-            return await run_statement(self, statement, values)
+            return await run_statement(
+                self.engine,
+                self.timeout_seconds,
+                statement,
+                values,
+                self.max_rows,
+                self.max_cell_chars,
+            )
 
         return checked_spec(
             name=f"{self.prefix}{name}",
@@ -208,14 +224,14 @@ class Sql(SqlFields):
         with EXTRAS.hint("Sql", "sql"):
             from ._sql import list_tables
 
-        return await list_tables(self)
+        return await list_tables(self.engine, self.timeout_seconds, self.tables)
 
     async def describe(self, table: TableArg) -> str:
         """Describe a table with its columns, their types, its primary key, and its foreign keys."""
         with EXTRAS.hint("Sql", "sql"):
             from ._sql import describe
 
-        return await describe(self, table)
+        return await describe(self.engine, self.timeout_seconds, self.tables, table)
 
     async def select(
         self,
@@ -244,4 +260,6 @@ class Sql(SqlFields):
         with EXTRAS.hint("Sql", "sql"):
             from ._sql import select
 
-        return await select(self, selection)
+        return await select(
+            self.engine, self.timeout_seconds, self.tables, selection, self.max_cell_chars
+        )

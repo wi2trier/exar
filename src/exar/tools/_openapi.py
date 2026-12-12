@@ -1,16 +1,12 @@
-"""The configuration of `OpenApi`, its OpenAPI documents, and the input schemas of their operations."""
+"""OpenAPI documents and the input schemas of their operations."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, model_validator
 
-from ._host import HostClient
-
 __all__ = [
     "OpenApiDocument",
-    "OpenApiFields",
     "OpenApiOperation",
     "OpenApiParameter",
     "operation_schema",
@@ -157,16 +153,3 @@ def operation_schema(
         "required": required,
         "additionalProperties": False,
     }
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class OpenApiFields:
-    """The configuration of `exar.tools.http.OpenApi`, which its requests read."""
-
-    client: HostClient
-    base_url: str
-    document: OpenApiDocument
-    operations: tuple[str, ...]
-    prefix: str = ""
-    max_response_bytes: int = 1_000_000
-    timeout_seconds: float = 20.0
