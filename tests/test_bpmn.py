@@ -182,6 +182,39 @@ def test_validate() -> None:
     )
 
 
+def test_selected_process_reports_flows_between_node_and_condition_problems() -> None:
+    graph = parse_process("""
+        <definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL">
+          <process id="p">
+            <startEvent id="s"/><subProcess id="sub"><startEvent id="inner"/></subProcess>
+            <endEvent id="e"/><dataObjectReference id="data"/>
+            <sequenceFlow id="start" sourceRef="s" targetRef="sub"/>
+            <sequenceFlow id="nested" sourceRef="inner" targetRef="e">
+              <conditionExpression>True</conditionExpression>
+            </sequenceFlow>
+            <sequenceFlow id="leave" sourceRef="sub" targetRef="other"/>
+            <sequenceFlow id="enter" sourceRef="other" targetRef="s"/>
+            <sequenceFlow id="invalid" sourceRef="data" targetRef="data"/>
+          </process>
+          <process id="q"><task id="other"/></process>
+          <collaboration id="c">
+            <participant id="recipient"/>
+            <messageFlow id="message" sourceRef="other" targetRef="recipient"/>
+          </collaboration>
+        </definitions>
+    """)
+
+    assert validate(graph, None, {}, process="p") == [
+        "Invalid outgoing sequence flows of 'sub'",
+        "Sequence flow 'nested' crosses process or subprocess boundaries",
+        "Sequence flow 'leave' crosses process or subprocess boundaries",
+        "Sequence flow 'enter' crosses process or subprocess boundaries",
+        "Sequence flow 'invalid' must connect flow nodes",
+        "Unsupported message flow 'message'",
+        "Condition of 'nested' requires an exclusive gateway",
+    ]
+
+
 @pytest.mark.parametrize(
     ("outputs", "problem"),
     [({}, "outputs` names no field"), ({"combine": "total"}, "state lacks")],

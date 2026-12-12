@@ -120,7 +120,7 @@ def check[S](
         *_scopes(index),
         *_outputs(index, state, names, outputs),
         *_nodes(index, agents),
-        *_flows(graph, index),
+        *index.flow_problems,
         *condition_problems,
     ]:
         raise ProcessError(problems)
@@ -301,37 +301,6 @@ def _event(index: Index, key: str, node: BpmnNode, /) -> list[str]:
             return [f"Timer {key!r} needs an ISO 8601 timeDuration"]
 
     return []
-
-
-def _scope(node: BpmnNode, /) -> tuple[str | None, str | None]:
-    return bpmn_text(node.value, "process"), bpmn_text(node.value, "parent")
-
-
-def _flows(graph: BpmnGraph, index: Index, /) -> list[str]:
-    """The problems of the flows between the elements of the process.
-
-    Data associations are no flows of tokens and left alone.
-    """
-    problems: list[str] = []
-
-    for key, edge in graph.edges.items():
-        kind = kind_of(edge.value)
-        ends = (edge.source, edge.target)
-
-        if issubclass(kind, bpmn.TMessageFlow):
-            problems.append(f"Unsupported message flow {key!r}")
-        elif not issubclass(kind, bpmn.TSequenceFlow) or not any(
-            end.key in index.nodes for end in ends
-        ):
-            continue
-        elif _scope(edge.source) != _scope(edge.target):
-            problems.append(
-                f"Sequence flow {key!r} crosses process or subprocess boundaries"
-            )
-        elif not all(issubclass(kind_of(end.value), bpmn.TFlowNode) for end in ends):
-            problems.append(f"Sequence flow {key!r} must connect flow nodes")
-
-    return problems
 
 
 def _conditions(

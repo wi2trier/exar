@@ -1,6 +1,6 @@
 """The supported BPMN elements, the agents that tasks call, and the index of a process graph."""
 
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from functools import lru_cache
@@ -181,6 +181,52 @@ def _walk(elements: Iterable[bpmn.TFlowElement], /) -> Iterator[bpmn.TFlowElemen
             yield from _walk(element.flow_element)
 
 
+def _scope(node: BpmnNode, /) -> tuple[str | None, str | None]:
+    return bpmn_text(node.value, "process"), bpmn_text(node.value, "parent")
+
+
+type _Adjacency = dict[str, list[BpmnEdge]]
+
+
+def _flows(
+    graph: BpmnGraph, nodes: Collection[str], /
+) -> tuple[_Adjacency, _Adjacency, list[str]]:
+    """Index the selected sequence flows and report problems in document order."""
+    outgoing: _Adjacency = {key: [] for key in nodes}
+    incoming: _Adjacency = {key: [] for key in nodes}
+    problems: list[str] = []
+
+    for key, edge in graph.edges.items():
+        kind = kind_of(edge.value)
+
+        if not issubclass(kind, bpmn.TSequenceFlow):
+            if issubclass(kind, bpmn.TMessageFlow):
+                problems.append(f"Unsupported message flow {key!r}")
+
+            continue
+
+        source, target = edge.source, edge.target
+        leaving, entering = outgoing.get(source.key), incoming.get(target.key)
+
+        # Ports and conditions still need invalid flows within the selected process.
+        if leaving is not None and entering is not None:
+            leaving.append(edge)
+            entering.append(edge)
+        elif leaving is None and entering is None:
+            continue
+
+        if _scope(source) != _scope(target):
+            problems.append(
+                f"Sequence flow {key!r} crosses process or subprocess boundaries"
+            )
+        elif not all(
+            issubclass(kind_of(end.value), bpmn.TFlowNode) for end in (source, target)
+        ):
+            problems.append(f"Sequence flow {key!r} must connect flow nodes")
+
+    return outgoing, incoming, problems
+
+
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Index:
     """The selected process and its sequence flows and start events.
@@ -189,6 +235,7 @@ class Index:
         nodes: The nodes of the selected process by ID, those of its subprocesses included.
         outgoing: The sequence flows that leave a node.
         incoming: The sequence flows that enter a node.
+        flow_problems: Problems of the flows in document order.
         starts: The start events by the subprocess they start, None for the process itself.
         referencing: The ids of the events that refer to event definitions of the document.
     """
@@ -196,6 +243,7 @@ class Index:
     nodes: Mapping[str, BpmnNode]
     outgoing: Mapping[str, list[BpmnEdge]]
     incoming: Mapping[str, list[BpmnEdge]]
+    flow_problems: list[str]
     starts: Mapping[str | None, list[BpmnNode]]
     referencing: frozenset[str]
 
@@ -234,18 +282,8 @@ class Index:
             for key, node in graph.nodes.items()
             if "process" in node.value and node.value["process"] == chosen.id
         }
-        outgoing: dict[str, list[BpmnEdge]] = {key: [] for key in own}
-        incoming: dict[str, list[BpmnEdge]] = {key: [] for key in own}
+        outgoing, incoming, flow_problems = _flows(graph, own)
         starts: dict[str | None, list[BpmnNode]] = {}
-
-        for edge in graph.edges.values():
-            if (
-                edge.source.key in own
-                and edge.target.key in own
-                and issubclass(kind_of(edge.value), bpmn.TSequenceFlow)
-            ):
-                outgoing[edge.source.key].append(edge)
-                incoming[edge.target.key].append(edge)
 
         for node in own.values():
             if issubclass(kind_of(node.value), bpmn.TStartEvent):
@@ -255,6 +293,7 @@ class Index:
             nodes=own,
             outgoing=outgoing,
             incoming=incoming,
+            flow_problems=flow_problems,
             starts=starts,
             referencing=frozenset(
                 element.id
