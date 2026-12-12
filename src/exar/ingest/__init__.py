@@ -30,296 +30,194 @@ from typing import TYPE_CHECKING
 from .._lazy import EXTRAS
 
 if TYPE_CHECKING:
-    from .assets import (
-        ANIMATION_INSTRUCTIONS,
-        IMAGE_INSTRUCTIONS,
-        Describe,
-        caption,
-        caption_assets,
-        contexts,
-        drop_assets,
-        group_assets,
-        informative,
-        perceptual_key,
-        prompt_parts,
-        relink,
-    )
-    from .chunkers import (
-        MarkdownChunker,
-        RecursiveChunker,
-        SemanticChunker,
-        SentenceChunker,
-        TableChunker,
-        TokenChunker,
-        Whole,
-        annotate,
-    )
-    from .coref import COREF_INSTRUCTIONS, CorefMerge
-    from .executors import (
-        LazyPool,
-        ProcessPool,
-        WorkerCrashed,
-        limit_threads,
-        limit_worker,
-        preload_workers,
-        release_device_memory,
-    )
-    from .host import (
-        COMPONENT,
-        RUNTIME,
-        Device,
-        Host,
-        IncompleteConversion,
-        Offloaded,
-        RemoteOcr,
-        configure,
-        fingerprint,
-        offloaded,
-        prepare,
-        prepare_sync,
-    )
-    from .macros import extract_macros
-    from .media import (
-        extract_pages,
-        normalize,
-        png,
-        render_pages,
-        sample_animation,
-        sample_video,
-        still,
-        visual,
-    )
-    from .model import (
-        ANIMATED_MEDIA_TYPES,
-        BINARY_MEDIA_TYPES,
-        MARKUP_SUFFIXES,
-        MAX_DIMENSION,
-        MAX_FRAMES,
-        MAX_PAGES,
-        PAGED_MEDIA_TYPES,
-        VISION_MEDIA_TYPES,
-        Frame,
-        Media,
-        PageImage,
-        Sample,
-        Visual,
-        binary_media_type,
-        collect_assets,
-        link_images,
-        vision_media_type,
-    )
-    from .parsers import (
-        Anydoc,
-        AsyncWithFallback,
-        Docling,
-        Email,
-        Json,
-        Kreuzberg,
-        MarkItDown,
-        Pandoc,
-        PdfInspector,
-        PdfOxide,
-        Pdftotext,
-        PlainText,
-        Repaired,
-        WithMacros,
-        cut_short,
-        failed,
-        garbled,
-    )
-    from .pipeline import ChunkStore, Ingested, index_document
-    from .registry import Registration, Registry, match_extension
-    from .repair import dehyphenate, inline_footnotes
+    from .assets import ANIMATION_INSTRUCTIONS as ANIMATION_INSTRUCTIONS
+    from .assets import IMAGE_INSTRUCTIONS as IMAGE_INSTRUCTIONS
+    from .assets import Describe as Describe
+    from .assets import caption as caption
+    from .assets import caption_assets as caption_assets
+    from .assets import contexts as contexts
+    from .assets import drop_assets as drop_assets
+    from .assets import group_assets as group_assets
+    from .assets import informative as informative
+    from .assets import perceptual_key as perceptual_key
+    from .assets import prompt_parts as prompt_parts
+    from .assets import relink as relink
+    from .chunkers import MarkdownChunker as MarkdownChunker
+    from .chunkers import RecursiveChunker as RecursiveChunker
+    from .chunkers import SemanticChunker as SemanticChunker
+    from .chunkers import SentenceChunker as SentenceChunker
+    from .chunkers import TableChunker as TableChunker
+    from .chunkers import TokenChunker as TokenChunker
+    from .chunkers import Whole as Whole
+    from .chunkers import annotate as annotate
+    from .coref import COREF_INSTRUCTIONS as COREF_INSTRUCTIONS
+    from .coref import CorefMerge as CorefMerge
+    from .executors import LazyPool as LazyPool
+    from .executors import ProcessPool as ProcessPool
+    from .executors import WorkerCrashed as WorkerCrashed
+    from .executors import limit_threads as limit_threads
+    from .executors import limit_worker as limit_worker
+    from .executors import preload_workers as preload_workers
+    from .executors import release_device_memory as release_device_memory
+    from .host import COMPONENT as COMPONENT
+    from .host import RUNTIME as RUNTIME
+    from .host import Device as Device
+    from .host import Host as Host
+    from .host import IncompleteConversion as IncompleteConversion
+    from .host import Offloaded as Offloaded
+    from .host import RemoteOcr as RemoteOcr
+    from .host import configure as configure
+    from .host import fingerprint as fingerprint
+    from .host import offloaded as offloaded
+    from .host import prepare as prepare
+    from .host import prepare_sync as prepare_sync
+    from .macros import extract_macros as extract_macros
+    from .media import extract_pages as extract_pages
+    from .media import normalize as normalize
+    from .media import png as png
+    from .media import render_pages as render_pages
+    from .media import sample_animation as sample_animation
+    from .media import sample_video as sample_video
+    from .media import still as still
+    from .media import visual as visual
+    from .model import ANIMATED_MEDIA_TYPES as ANIMATED_MEDIA_TYPES
+    from .model import BINARY_MEDIA_TYPES as BINARY_MEDIA_TYPES
+    from .model import MARKUP_SUFFIXES as MARKUP_SUFFIXES
+    from .model import MAX_DIMENSION as MAX_DIMENSION
+    from .model import MAX_FRAMES as MAX_FRAMES
+    from .model import MAX_PAGES as MAX_PAGES
+    from .model import PAGED_MEDIA_TYPES as PAGED_MEDIA_TYPES
+    from .model import VISION_MEDIA_TYPES as VISION_MEDIA_TYPES
+    from .model import Frame as Frame
+    from .model import Media as Media
+    from .model import PageImage as PageImage
+    from .model import Sample as Sample
+    from .model import Visual as Visual
+    from .model import binary_media_type as binary_media_type
+    from .model import collect_assets as collect_assets
+    from .model import link_images as link_images
+    from .model import vision_media_type as vision_media_type
+    from .parsers import Anydoc as Anydoc
+    from .parsers import AsyncWithFallback as AsyncWithFallback
+    from .parsers import Docling as Docling
+    from .parsers import Email as Email
+    from .parsers import Json as Json
+    from .parsers import Kreuzberg as Kreuzberg
+    from .parsers import MarkItDown as MarkItDown
+    from .parsers import Pandoc as Pandoc
+    from .parsers import PdfInspector as PdfInspector
+    from .parsers import PdfOxide as PdfOxide
+    from .parsers import Pdftotext as Pdftotext
+    from .parsers import PlainText as PlainText
+    from .parsers import Repaired as Repaired
+    from .parsers import WithMacros as WithMacros
+    from .parsers import cut_short as cut_short
+    from .parsers import failed as failed
+    from .parsers import garbled as garbled
+    from .pipeline import ChunkStore as ChunkStore
+    from .pipeline import Ingested as Ingested
+    from .pipeline import index_document as index_document
+    from .registry import Registration as Registration
+    from .registry import Registry as Registry
+    from .registry import match_extension as match_extension
+    from .repair import dehyphenate as dehyphenate
+    from .repair import inline_footnotes as inline_footnotes
 
-__all__ = [
-    "ANIMATED_MEDIA_TYPES",
-    "ANIMATION_INSTRUCTIONS",
-    "BINARY_MEDIA_TYPES",
-    "COMPONENT",
-    "COREF_INSTRUCTIONS",
-    "IMAGE_INSTRUCTIONS",
-    "MARKUP_SUFFIXES",
-    "MAX_DIMENSION",
-    "MAX_FRAMES",
-    "MAX_PAGES",
-    "PAGED_MEDIA_TYPES",
-    "RUNTIME",
-    "VISION_MEDIA_TYPES",
-    "Anydoc",
-    "AsyncWithFallback",
-    "ChunkStore",
-    "CorefMerge",
-    "Describe",
-    "Device",
-    "Docling",
-    "Email",
-    "Frame",
-    "Host",
-    "IncompleteConversion",
-    "Ingested",
-    "Json",
-    "Kreuzberg",
-    "LazyPool",
-    "MarkItDown",
-    "MarkdownChunker",
-    "Media",
-    "Offloaded",
-    "PageImage",
-    "Pandoc",
-    "PdfInspector",
-    "PdfOxide",
-    "Pdftotext",
-    "PlainText",
-    "ProcessPool",
-    "RecursiveChunker",
-    "Registration",
-    "Registry",
-    "RemoteOcr",
-    "Repaired",
-    "Sample",
-    "SemanticChunker",
-    "SentenceChunker",
-    "TableChunker",
-    "TokenChunker",
-    "Visual",
-    "Whole",
-    "WithMacros",
-    "WorkerCrashed",
-    "annotate",
-    "binary_media_type",
-    "caption",
-    "caption_assets",
-    "collect_assets",
-    "configure",
-    "contexts",
-    "cut_short",
-    "dehyphenate",
-    "drop_assets",
-    "extract_macros",
-    "extract_pages",
-    "failed",
-    "fingerprint",
-    "garbled",
-    "group_assets",
-    "index_document",
-    "informative",
-    "inline_footnotes",
-    "limit_threads",
-    "limit_worker",
-    "link_images",
-    "match_extension",
-    "normalize",
-    "offloaded",
-    "perceptual_key",
-    "png",
-    "preload_workers",
-    "prepare",
-    "prepare_sync",
-    "prompt_parts",
-    "release_device_memory",
-    "relink",
-    "render_pages",
-    "sample_animation",
-    "sample_video",
-    "still",
-    "vision_media_type",
-    "visual",
-]
-
-__getattr__ = EXTRAS.lazy(
-    __name__,
-    {
-        "ANIMATION_INSTRUCTIONS": ".assets",
-        "IMAGE_INSTRUCTIONS": ".assets",
-        "Describe": ".assets",
-        "caption": ".assets",
-        "caption_assets": ".assets",
-        "contexts": ".assets",
-        "drop_assets": ".assets",
-        "group_assets": ".assets",
-        "informative": ".assets",
-        "perceptual_key": ".assets",
-        "prompt_parts": ".assets",
-        "relink": ".assets",
-        "MarkdownChunker": ".chunkers",
-        "RecursiveChunker": ".chunkers",
-        "SemanticChunker": ".chunkers",
-        "SentenceChunker": ".chunkers",
-        "TableChunker": ".chunkers",
-        "TokenChunker": ".chunkers",
-        "Whole": ".chunkers",
-        "annotate": ".chunkers",
-        "COREF_INSTRUCTIONS": ".coref",
-        "CorefMerge": ".coref",
-        "LazyPool": ".executors",
-        "ProcessPool": ".executors",
-        "WorkerCrashed": ".executors",
-        "limit_threads": ".executors",
-        "limit_worker": ".executors",
-        "preload_workers": ".executors",
-        "release_device_memory": ".executors",
-        "COMPONENT": ".host",
-        "RUNTIME": ".host",
-        "Device": ".host",
-        "Host": ".host",
-        "IncompleteConversion": ".host",
-        "Offloaded": ".host",
-        "RemoteOcr": ".host",
-        "configure": ".host",
-        "fingerprint": ".host",
-        "offloaded": ".host",
-        "prepare": ".host",
-        "prepare_sync": ".host",
-        "extract_macros": ".macros",
-        "extract_pages": ".media",
-        "normalize": ".media",
-        "png": ".media",
-        "render_pages": ".media",
-        "sample_animation": ".media",
-        "sample_video": ".media",
-        "still": ".media",
-        "visual": ".media",
+    __all__: list[str]
+else:
+    _EXPORTS = {
         "ANIMATED_MEDIA_TYPES": ".model",
+        "ANIMATION_INSTRUCTIONS": ".assets",
         "BINARY_MEDIA_TYPES": ".model",
+        "COMPONENT": ".host",
+        "COREF_INSTRUCTIONS": ".coref",
+        "IMAGE_INSTRUCTIONS": ".assets",
         "MARKUP_SUFFIXES": ".model",
         "MAX_DIMENSION": ".model",
         "MAX_FRAMES": ".model",
         "MAX_PAGES": ".model",
         "PAGED_MEDIA_TYPES": ".model",
+        "RUNTIME": ".host",
         "VISION_MEDIA_TYPES": ".model",
-        "Frame": ".model",
-        "Media": ".model",
-        "PageImage": ".model",
-        "Sample": ".model",
-        "Visual": ".model",
-        "binary_media_type": ".model",
-        "collect_assets": ".model",
-        "link_images": ".model",
-        "vision_media_type": ".model",
         "Anydoc": ".parsers",
         "AsyncWithFallback": ".parsers",
+        "ChunkStore": ".pipeline",
+        "CorefMerge": ".coref",
+        "Describe": ".assets",
+        "Device": ".host",
         "Docling": ".parsers",
         "Email": ".parsers",
+        "Frame": ".model",
+        "Host": ".host",
+        "IncompleteConversion": ".host",
+        "Ingested": ".pipeline",
         "Json": ".parsers",
         "Kreuzberg": ".parsers",
+        "LazyPool": ".executors",
         "MarkItDown": ".parsers",
+        "MarkdownChunker": ".chunkers",
+        "Media": ".model",
+        "Offloaded": ".host",
+        "PageImage": ".model",
         "Pandoc": ".parsers",
         "PdfInspector": ".parsers",
         "PdfOxide": ".parsers",
         "Pdftotext": ".parsers",
         "PlainText": ".parsers",
-        "Repaired": ".parsers",
-        "WithMacros": ".parsers",
-        "cut_short": ".parsers",
-        "failed": ".parsers",
-        "garbled": ".parsers",
-        "ChunkStore": ".pipeline",
-        "Ingested": ".pipeline",
-        "index_document": ".pipeline",
+        "ProcessPool": ".executors",
+        "RecursiveChunker": ".chunkers",
         "Registration": ".registry",
         "Registry": ".registry",
-        "match_extension": ".registry",
+        "RemoteOcr": ".host",
+        "Repaired": ".parsers",
+        "Sample": ".model",
+        "SemanticChunker": ".chunkers",
+        "SentenceChunker": ".chunkers",
+        "TableChunker": ".chunkers",
+        "TokenChunker": ".chunkers",
+        "Visual": ".model",
+        "Whole": ".chunkers",
+        "WithMacros": ".parsers",
+        "WorkerCrashed": ".executors",
+        "annotate": ".chunkers",
+        "binary_media_type": ".model",
+        "caption": ".assets",
+        "caption_assets": ".assets",
+        "collect_assets": ".model",
+        "configure": ".host",
+        "contexts": ".assets",
+        "cut_short": ".parsers",
         "dehyphenate": ".repair",
+        "drop_assets": ".assets",
+        "extract_macros": ".macros",
+        "extract_pages": ".media",
+        "failed": ".parsers",
+        "fingerprint": ".host",
+        "garbled": ".parsers",
+        "group_assets": ".assets",
+        "index_document": ".pipeline",
+        "informative": ".assets",
         "inline_footnotes": ".repair",
-    },
-)
+        "limit_threads": ".executors",
+        "limit_worker": ".executors",
+        "link_images": ".model",
+        "match_extension": ".registry",
+        "normalize": ".media",
+        "offloaded": ".host",
+        "perceptual_key": ".assets",
+        "png": ".media",
+        "preload_workers": ".executors",
+        "prepare": ".host",
+        "prepare_sync": ".host",
+        "prompt_parts": ".assets",
+        "release_device_memory": ".executors",
+        "relink": ".assets",
+        "render_pages": ".media",
+        "sample_animation": ".media",
+        "sample_video": ".media",
+        "still": ".media",
+        "vision_media_type": ".model",
+        "visual": ".media",
+    }
+    __all__ = list(_EXPORTS)
+    __getattr__ = EXTRAS.lazy(__name__, _EXPORTS)

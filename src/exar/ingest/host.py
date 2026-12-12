@@ -22,6 +22,7 @@ from pydantic import (
     GetCoreSchemaHandler,
     PydanticSchemaGenerationError,
 )
+from pydantic.fields import FieldInfo
 from pydantic_core import CoreSchema, PydanticSerializationError, core_schema
 
 from .._shared.family import adapter
@@ -47,7 +48,7 @@ __all__ = [
 type Device = Literal["cpu", "cuda", "mps"]
 """Where the models of a component run."""
 
-RUNTIME = Field(exclude=True)
+RUNTIME: FieldInfo = Field(exclude=True)
 """Marks an option that tunes how a component runs, not what it outputs, such as `threads: Annotated[int, RUNTIME] = 1`, which `fingerprint` leaves out."""
 
 
