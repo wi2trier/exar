@@ -43,7 +43,7 @@ async def look(name: str) -> ToolResult[dict[str, str]]:
     return ToolResult(
         data={"name": name},
         text="seen",
-        files=(File(name=name, media_type="image/png", data=b"png"),),
+        files=(File(name=name, media_type="image/png", data=b"\x89PNG"),),
     )
 
 
@@ -185,7 +185,12 @@ async def test_call_tool_refuses_what_the_gate_denies_by_its_arguments() -> None
         )
 
 
-async def test_call_tool_runs_in_the_exar_run_of_its_config() -> None:
+async def test_call_tool_runs_in_the_exar_run_of_its_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT", "SPAN_ONLY"
+    )
     seen = await call_tool(
         toolset([look]),
         "look",
@@ -194,7 +199,7 @@ async def test_call_tool_runs_in_the_exar_run_of_its_config() -> None:
         config=RunConfig(policy=allow_all),
     )
 
-    assert seen.text == "seen"
+    assert seen.text == "seen" and seen.files[0].data == b"\x89PNG"
 
 
 async def test_toolset_is_served_over_mcp_with_confirmations() -> None:

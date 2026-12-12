@@ -393,8 +393,11 @@ async def call_tool[D](
     if config is None:
         return await call()
 
-    async with session(dict(args), config, name=name, record=False):
-        return await call()
+    async with session(dict(args), config, name=name, record=False) as opened:
+        result = await call()
+        opened.output = result.text
+
+    return result
 
 
 def definition_action(tool_def: ToolDefinition, args: object = None, /) -> Action:
