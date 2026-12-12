@@ -100,7 +100,7 @@ class ExperienceNote[D, I, O](PerRun[D, tuple[Read, ...]], _Recall[I, O]):
         >>> from exar.experience import StorageExperience
         >>> from exar.typing import Assessment, Verdict
         >>> from exar.pydantic_ai import latest_read
-        >>> cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+        >>> cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
         >>> async def solve(task: str) -> str:
         ...     return "4"
         >>> trace = run_sync(solve, "Add 2 and 2", RunConfig(policy=allow_all))

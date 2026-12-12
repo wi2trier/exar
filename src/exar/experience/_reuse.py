@@ -52,7 +52,7 @@ async def recall[I, O](
         >>> from exar.experience import StorageExperience
         >>> from exar.policy import allow_all
         >>> from exar.typing import Assessment, RunConfig, Verdict
-        >>> cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+        >>> cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
         >>> async def solve(task: str) -> str:
         ...     return "4"
         >>> trace = run_sync(solve, "2 + 2", RunConfig(policy=allow_all))
@@ -252,7 +252,7 @@ class CbrCycle[I, O](Workflow[I, O]):
         ...     return "4"
         >>> async def check(trace):
         ...     return Assessment(trace=trace, verdict=Verdict(score=1.0, passed=trace.output == "4"))
-        >>> cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+        >>> cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
         >>> cycle = CbrCycle[str, str](
         ...     experience=cases, reuse=solve, revise=check,
         ...     augment=lambda task, hints: f"{hints} {task}"

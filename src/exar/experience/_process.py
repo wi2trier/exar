@@ -110,7 +110,7 @@ def by_process[I, O](
         >>> from exar.bpmn import parse_process
         >>> from exar.experience import StorageExperience
         >>> template = parse_process('<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL"><process id="p"><startEvent id="s"/><task id="t" name="write"/><sequenceFlow id="f" sourceRef="s" targetRef="t"/></process></definitions>')
-        >>> experience = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage(), retriever=by_process(WordCoverage(), template))
+        >>> experience = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage(), retriever=by_process(WordCoverage(), template))
         >>> asyncio.run(experience.retrieve("write a poem"))
         []
     """

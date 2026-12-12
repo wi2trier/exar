@@ -3,7 +3,7 @@
 from collections.abc import Callable, Sequence
 from copy import replace
 from dataclasses import dataclass
-from typing import Any, Self
+from typing import Self
 
 from cbrkit.maintain import Maintainer
 from cbrkit.retain import Retainer
@@ -41,12 +41,12 @@ def by_verdict[I, O](case: _Case[I, O]) -> bool:
     return _run(case).verdict.passed
 
 
-def _changes[I, O](outcome: Outcome[Any, _Case[I, O]]) -> list[Edit[Any, _Run[I, O]]]:
+def _changes[K, I, O](outcome: Outcome[K, _Case[I, O]]) -> list[Edit[K, _Run[I, O]]]:
     return [] if outcome.changes is None else from_changes(outcome.changes.items, _run)
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class StorageExperience[I, O]:
+class StorageExperience[K, I, O]:
     """Assessed runs as the cases of a `cbrkit.system.System`, the first-party `exar.typing.Experience`.
 
     A case is a `cbrkit.typing.Case` whose problem is the task of a run and whose solution is the `exar.typing.Assessment`,
@@ -71,7 +71,7 @@ class StorageExperience[I, O]:
         >>> from exar.agents import run_sync
         >>> from exar.typing import Assessment, RunConfig, Verdict
         >>> from exar.policy import allow_all
-        >>> cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+        >>> cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
         >>> async def answer(task: str) -> str:
         ...     return "4" if task.endswith("2") else "6"
         >>> for task, output in [("Add 2 and 2", "4"), ("Add 2 and 3", "6")]:
@@ -84,19 +84,19 @@ class StorageExperience[I, O]:
         [('4', 0.75), ('6', 0.5)]
     """
 
-    system: System[Any, _Case[I, O]]
+    system: System[K, _Case[I, O]]
     penalty: float = 0.5
 
     @classmethod
-    def of(
+    def of[S: Float](
         cls,
-        storage: Storage[Any, _Case[I, O]],
+        storage: Storage[K, _Case[I, O]],
         measure: SimFunc[I, float],
         /,
         *,
-        retriever: CbrFunc[Any, _Case[I, O], Float] | None = None,
-        retainer: Retainer[Any, _Case[I, O]] | None = None,
-        maintainer: Maintainer[Any, _Case[I, O]] | None = None,
+        retriever: CbrFunc[K, _Case[I, O], S] | None = None,
+        retainer: Retainer[K, _Case[I, O]] | None = None,
+        maintainer: Maintainer[K, _Case[I, O]] | None = None,
         penalty: float = 0.5,
         searches_storage: bool = False,
     ) -> Self:
@@ -105,9 +105,8 @@ class StorageExperience[I, O]:
         Args:
             storage: The cases, such as a `cbrkit.indexable.InMemory` or a `cbrkit.io.TypedStorage` over a `cbrkit.io.FileStorage`.
             measure: Similarity of the task of a case to a new task, any measure of `cbrkit.sim`.
-            retriever: Finds the cases, such as a storage retriever of `cbrkit.indexable`,
-                a `cbrkit.retrieve.Retriever` of the measure over all cases if None.
-                The penalty and `passed` apply to the cases it keeps, so a limit above the one of a retrieval leaves room for them.
+            retriever: A `cbrkit.retrieve.Retriever` over all cases by default.
+                Other retrievers, such as a storage retriever of `cbrkit.indexable`, supply a bounded set of candidates.
             retainer: How runs are retained, such as with a `duplicate` threshold and a `merge`,
                 one that adds every run if None, partitioned `by_verdict` unless it has a partition.
             maintainer: How `maintain` restores the cases, partitioned `by_verdict` unless it has a partition, none if None.
@@ -115,7 +114,7 @@ class StorageExperience[I, O]:
             searches_storage: Whether a retriever that wraps a storage retriever, such as a `cbrkit.retrieve.Fuse` of them,
                 searches the storage itself, see `cbrkit.system.System`.
         """
-        retainer = retainer or Retainer[Any, _Case[I, O]]()
+        retainer = retainer or Retainer[K, _Case[I, O]]()
 
         return cls(
             system=System(
@@ -132,8 +131,12 @@ class StorageExperience[I, O]:
 
     async def retrieve(
         self, task: I, /, *, limit: int = 3, passed: bool = False
-    ) -> list[Hit[Any, _Run[I, O]]]:
+    ) -> list[Hit[K, _Run[I, O]]]:
         """The `limit` runs of the tasks most similar to a task, failed ones with their similarity reduced by `penalty`.
+
+        A `Retriever` scores all cases before the verdict filter, penalty and system limit apply.
+        For other retrievers the system requests `max_limit` candidates.
+        Only the cases the retriever returns can be reranked.
 
         Raises:
             ValueError: If the limit is negative.
@@ -141,25 +144,41 @@ class StorageExperience[I, O]:
         if limit < 0:
             raise ValueError(f"limit must not be negative, got {limit}")
 
-        # `passed` filters after the retrieval, so it needs the deepest pool the system allows
-        pool = self.system.limits.max_limit if passed else None
+        if not limit:
+            return []
+
+        query: _Case[I, O] = Case(problem=task)
+        retriever = self.system.retriever
+        maximum = self.system.limits.max_limit
 
         with translated():
-            outcome = await self.system.retrieve(Case(problem=task), limit=pool)
+            if isinstance(retriever, Retriever) and not self.system.searches_storage:
+                stored = await self.system.storage.get_index()
+                [(cases, similarities)] = await replace(retriever, limit=None)(
+                    [Batch(stored, query)]
+                )
+            else:
+                outcome = await self.system.retrieve(query, limit=maximum)
+                cases = {hit.key: hit.value for hit in outcome.hits}
+                similarities = {hit.key: hit.score for hit in outcome.hits}
 
-        runs = {hit.key: _run(hit.value) for hit in outcome.hits}
-        scores = {
-            hit.key: float(hit.score)
-            * (1.0 if runs[hit.key].verdict.passed else self.penalty)
-            for hit in outcome.hits
-            if not passed or runs[hit.key].verdict.passed
-        }
+        runs: dict[K, _Run[I, O]] = {}
+        scores: dict[K, float] = {}
 
-        return top_hits(scores, runs, limit)
+        for key, score in similarities.items():
+            run = _run(cases[key])
+
+            if passed and not run.verdict.passed:
+                continue
+
+            runs[key] = run
+            scores[key] = float(score) * (1.0 if run.verdict.passed else self.penalty)
+
+        return top_hits(scores, runs, min(limit, maximum))
 
     async def retain(
         self, assessments: Sequence[_Run[I, O]], /
-    ) -> list[Edit[Any, _Run[I, O]]]:
+    ) -> list[Edit[K, _Run[I, O]]]:
         """Stores assessed runs, as positive cases if they passed and as negative cases otherwise.
 
         The retainer of the system plans all runs at once, so a run that duplicates an earlier one is merged into it,
@@ -181,7 +200,7 @@ class StorageExperience[I, O]:
         with translated():
             return _changes(await self.system.retain_batches(batches))
 
-    async def maintain(self, *, dry_run: bool = False) -> list[Edit[Any, _Run[I, O]]]:
+    async def maintain(self, *, dry_run: bool = False) -> list[Edit[K, _Run[I, O]]]:
         """Restores the cases with the maintainer of the system, such as merging duplicate runs, nothing without one.
 
         Returns:
@@ -192,7 +211,7 @@ class StorageExperience[I, O]:
 
     async def forget(
         self, select: Callable[[_Run[I, O]], bool], /, *, reason: str
-    ) -> list[Edit[Any, _Run[I, O]]]:
+    ) -> list[Edit[K, _Run[I, O]]]:
         """Removes the runs a predicate selects, such as the runs of a trace id or of a user.
 
         Returns:
@@ -208,7 +227,7 @@ class StorageExperience[I, O]:
             >>> async def upper(text: str) -> str:
             ...     return text.upper()
             >>> trace = run_sync(upper, "hi", RunConfig(policy=allow_all))
-            >>> cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+            >>> cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
             >>> _ = asyncio.run(cases.retain([Assessment(trace=trace, verdict=Verdict(score=1, passed=True))]))
             >>> changes = asyncio.run(cases.forget(lambda run: run.trace.id == trace.id, reason="Requested"))
             >>> [(change.op, change.key) for change in changes], dict(asyncio.run(cases.system.storage.get_index()))

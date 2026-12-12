@@ -11,10 +11,10 @@ from cbrkit.io import FileStorage, Source, TypedStorage
 from cbrkit.maintain import Maintainer
 from cbrkit.model.graph import bpmn_document, from_bpmn, parse_bpmn
 from cbrkit.retain import Retainer
-from cbrkit.retrieve import Retriever
+from cbrkit.retrieve import Blend, Retriever
 from cbrkit.sim import Transpose
 from cbrkit.sim.strings import WordCoverage
-from cbrkit.typing import Case, Patch
+from cbrkit.typing import Case, CbrFunc, Patch
 from pydantic import TypeAdapter
 
 from exar import otel
@@ -129,7 +129,7 @@ async def test_storage_experience(tmp_path: Path) -> None:
 
 
 async def test_cbr_cycle_with_trajectories() -> None:
-    cases = StorageExperience[str, str].of(InMemory(key_type=int), WORDS)
+    cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WORDS)
     seen: list[str] = []
 
     async def lead(task: str) -> str:
@@ -183,7 +183,7 @@ async def test_trajectories_adapt_runs_concurrently() -> None:
 
 
 async def test_storage_experience_keeps_failed_and_passed_runs_of_a_task() -> None:
-    cases = StorageExperience[str, str].of(
+    cases = StorageExperience[int, str, str].of(
         InMemory(key_type=int), WORDS, retainer=Retainer(measure=WORDS, duplicate=0.99)
     )
 
@@ -199,20 +199,33 @@ async def test_storage_experience_keeps_failed_and_passed_runs_of_a_task() -> No
     ]
 
 
-async def test_storage_experience_finds_passed_runs_beyond_its_retrieval_limit() -> (
-    None
-):
-    cases = StorageExperience[str, str].of(
-        InMemory(key_type=int), WORDS, retriever=Retriever(measure=WORDS, limit=1)
+@pytest.mark.parametrize(
+    ("retriever", "failures"),
+    [
+        (None, None),
+        (Retriever(measure=WORDS, limit=1), 1),
+        (Blend(retrievers=[Retriever(measure=WORDS)], limit=1), 1),
+    ],
+)
+async def test_storage_experience_ranks_verdicts_before_the_limit(
+    retriever: CbrFunc[int, Case[str, Assessment[str, str | Failed]]] | None,
+    failures: int | None,
+) -> None:
+    cases = StorageExperience[int, str, str].of(
+        InMemory(key_type=int), WORDS, retriever=retriever
     )
 
-    for task, output in [("Add 2 and 2", "5"), ("Add 2", "4")]:
+    for task, output, copies in [
+        ("Add 2 and 3", "5", failures or cases.system.limits.max_limit),
+        ("Add 2 and 2", "4", 1),
+    ]:
         trace = await run(returning(output), task, RunConfig(policy=allow_all))
-        await cases.retain([await contains("4")(trace)])
+        await cases.retain([await contains("4")(trace)] * copies)
 
-    hits = await cases.retrieve("Add 2 and 2", passed=True)
+    for passed in (False, True):
+        [hit] = await cases.retrieve("Add 2 and 3", limit=1, passed=passed)
 
-    assert [hit.value.trace.task for hit in hits] == ["Add 2"]
+        assert hit.value.trace.output == "4" and hit.score == 0.75
 
 
 async def test_storage_experience_retains_a_batch_as_one_mutation(
@@ -229,7 +242,7 @@ async def test_storage_experience_retains_a_batch_as_one_mutation(
         return await patch_index(self, patch)
 
     monkeypatch.setattr(InMemory, "patch_index", counted)
-    cases = StorageExperience[str, str].of(
+    cases = StorageExperience[int, str, str].of(
         InMemory(key_type=int), WORDS, retainer=Retainer(measure=WORDS, duplicate=0.99)
     )
     trace = await run(returning("4"), "Add 2 and 2", RunConfig(policy=allow_all))
@@ -241,7 +254,7 @@ async def test_storage_experience_retains_a_batch_as_one_mutation(
 
 
 async def test_cbr_cycle_maintains_the_experience_every_n_runs() -> None:
-    cases = StorageExperience[str, str].of(
+    cases = StorageExperience[int, str, str].of(
         InMemory(key_type=int),
         WORDS,
         maintainer=Maintainer(measure=WORDS, duplicate=0.99),
@@ -293,7 +306,7 @@ def test_cbr_cycle_validates_maintenance_on_creation() -> None:
 
 
 async def test_cbr_cycle_retains_failed_run() -> None:
-    cases = StorageExperience[str, str].of(InMemory(key_type=int), WORDS)
+    cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WORDS)
 
     async def broken(task: str) -> str:
         raise ValueError("boom")
@@ -315,7 +328,7 @@ async def test_cbr_cycle_retains_failed_run() -> None:
 
 
 async def test_cbr_cycle_does_not_retain_refusal() -> None:
-    cases = StorageExperience[str, str].of(InMemory(key_type=int), WORDS)
+    cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WORDS)
 
     async def deep(task: str) -> str:
         return await call(upper, task)
@@ -351,7 +364,7 @@ async def test_process_reuse() -> None:
         },
         outputs={"reject": "verdict"},
     )
-    cases = StorageExperience[Review, Review].of(
+    cases = StorageExperience[int, Review, Review].of(
         InMemory(key_type=int),
         Transpose(measure=WORDS, conversion=lambda state: state.draft),
     )
@@ -453,7 +466,7 @@ async def test_retrieval_by_task_and_process() -> None:
     }
     config = RunConfig(policy=allow_all)
     task = Transpose(measure=WORDS, conversion=draft_of)
-    cases = StorageExperience[Review, Review].of(
+    cases = StorageExperience[int, Review, Review].of(
         InMemory(key_type=int), task, retriever=by_process(task, wanted)
     )
 
@@ -487,7 +500,7 @@ async def test_retrieval_by_task_and_process() -> None:
 
 async def test_retrieval_by_process_skips_malformed_processes() -> None:
     wanted = from_bpmn(parse_bpmn((DATA / "exclusive.bpmn").read_text()))
-    cases = StorageExperience[str, str].of(
+    cases = StorageExperience[int, str, str].of(
         InMemory(key_type=int), WORDS, retriever=by_process(WORDS, wanted)
     )
     trace = await run(returning("4"), "Add 2 and 2", RunConfig(policy=allow_all))

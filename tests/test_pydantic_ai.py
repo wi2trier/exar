@@ -640,7 +640,7 @@ async def four(task: str) -> str:
 
 @pytest.mark.parametrize(("text", "hinted"), [(["Add 2 and 3"], True), ([], False)])
 async def test_experience_note_multimodal(text: list[str], hinted: bool) -> None:
-    cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+    cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
     trace = await run(four, "Add 2 and 2", RunConfig(policy=allow_all))
     await cases.retain(
         [Assessment(trace=trace, verdict=Verdict(score=1.0, passed=True))]
@@ -670,7 +670,7 @@ def test_prompts_render_media_as_placeholders() -> None:
 
 
 async def test_experience_tool() -> None:
-    cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+    cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
     trace = await run(four, "Add 2 and 2", RunConfig(policy=allow_all))
     await cases.retain(
         [Assessment(trace=trace, verdict=Verdict(score=1.0, passed=True))]

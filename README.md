@@ -320,7 +320,7 @@ Failed runs are retained as negative cases and rank lower by a `penalty`, and a 
 >>> from cbrkit.sim.strings import WordCoverage
 >>> from exar.experience import CbrCycle, ProcessReuse, StorageExperience, Substitute
 >>> from exar.typing import Assessment, Verdict
->>> cases = StorageExperience[str, str].of(InMemory(key_type=int), WordCoverage())
+>>> cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
 >>> async def check(trace):
 ...     return Assessment(trace=trace, verdict=Verdict(score=1.0, passed=trace.output == "4"))
 >>> async def reuse(task: str) -> str:
@@ -340,7 +340,7 @@ As the reuse agent of a `CbrCycle`, it closes the loop of retrieving, adapting, 
 
 ```python
 >>> from cbrkit.sim import Transpose
->>> processes = StorageExperience[Review, Review].of(
+>>> processes = StorageExperience[int, Review, Review].of(
 ...     InMemory(key_type=int), Transpose(measure=WordCoverage(), conversion=lambda state: state.draft)
 ... )
 >>> async def published(trace):
@@ -368,7 +368,7 @@ Processes are compared by `cbrkit.sim.graphs.bpmn.measure`, which weighs element
 ```python
 >>> from exar.experience import by_process
 >>> words = Transpose(measure=WordCoverage(), conversion=lambda state: state.draft)
->>> runs = StorageExperience[Review, Review].of(InMemory(key_type=int), words, retriever=by_process(words, graph, weight=0.5))
+>>> runs = StorageExperience[int, Review, Review].of(InMemory(key_type=int), words, retriever=by_process(words, graph, weight=0.5))
 >>> trace = run_sync(review, Review(draft="A draft"), anything)
 >>> assessment = asyncio.run(published(trace))
 >>> changes = asyncio.run(runs.retain([assessment]))
