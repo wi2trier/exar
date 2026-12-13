@@ -47,7 +47,7 @@ async def improve(draft: Attempt[None, int] | None) -> int:
 
 
 async def judge(attempt: Attempt[None, int]) -> Verdict:
-    return Verdict(score=attempt.output / 10, passed=attempt.output >= 3)
+    return Verdict(score=1 - attempt.output / 10, passed=attempt.output >= 3)
 
 
 async def search(query: str) -> list[str]:
@@ -75,18 +75,6 @@ def test_workflows() -> None:
             RunConfig(policy=allow_all),
         ).output
         == 15
-    )
-    assert (
-        run_sync(
-            EvaluateOptimize(
-                generator=improve,
-                evaluator=judge,
-                max_rounds=5,
-            ),
-            None,
-            RunConfig(policy=allow_all),
-        ).output
-        == 3
     )
     assert (
         run_sync(
@@ -162,6 +150,14 @@ def test_parallel_raises_the_first_failure() -> None:
             4,
             RunConfig(policy=allow_all),
         )
+
+
+def test_evaluate_optimize_prefers_a_pass_and_keeps_the_best_failure() -> None:
+    optimize = EvaluateOptimize(generator=improve, evaluator=judge, max_rounds=5)
+    config = RunConfig(policy=allow_all)
+
+    assert run_sync(optimize, None, config).output == 3
+    assert run_sync(replace(optimize, max_rounds=2), None, config).output == 1
 
 
 def test_evaluate_optimize_needs_a_round() -> None:

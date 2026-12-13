@@ -273,7 +273,7 @@ class Grep(ToolConfig[ToolResult[list[GrepMatch]]]):
         )
 
     def _candidates(
-        self, mount: Mount, glob: str | None, ignoring: bool
+        self, mounts: Sequence[Mount], mount: Mount, glob: str | None, ignoring: bool
     ) -> tuple[list[str], int]:
         """The visible files and the number of hidden entries, counting a skipped tree once."""
 
@@ -284,7 +284,7 @@ class Grep(ToolConfig[ToolResult[list[GrepMatch]]]):
         skipped = 0
 
         for local, status in mount.walk(
-            "", glob, dirs=ignoring, prune=hidden if ignoring else None
+            "", glob, mounts=mounts, dirs=ignoring, prune=hidden if ignoring else None
         ):
             if ignoring and hidden(local):
                 skipped += 1
@@ -294,7 +294,12 @@ class Grep(ToolConfig[ToolResult[list[GrepMatch]]]):
         return visible, skipped
 
     async def _hits(
-        self, mount: Mount, query: GrepQuery, glob: str | None, ignoring: bool
+        self,
+        mounts: Sequence[Mount],
+        mount: Mount,
+        query: GrepQuery,
+        glob: str | None,
+        ignoring: bool,
     ) -> tuple[list[_Hit], int]:
         """The files with matches in one mount, and how many files it hid.
 
@@ -310,7 +315,7 @@ class Grep(ToolConfig[ToolResult[list[GrepMatch]]]):
 
         async with self.limiter:
             files, hidden = await anyio.to_thread.run_sync(
-                self._candidates, mount, glob, ignoring
+                self._candidates, mounts, mount, glob, ignoring
             )
             counts = await self.engine.count(query, root, files)
 
@@ -401,9 +406,10 @@ class Grep(ToolConfig[ToolResult[list[GrepMatch]]]):
         ignoring = not include_ignored
         # A prefix of a mount on the glob narrows the search to that mount.
         # The pattern stays raw, since it matches file content, which is never normalized.
-        scoped, glob = narrow(current(self.mounts), glob)
+        mounts = current(self.mounts)
+        scoped, glob = narrow(mounts, glob)
         results = await gather(
-            lambda mount: self._hits(mount, query, glob, ignoring), scoped
+            lambda mount: self._hits(mounts, mount, query, glob, ignoring), scoped
         )
         hits = sorted(
             (hit for batch, _hidden in results for hit in batch),

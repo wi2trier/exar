@@ -255,6 +255,7 @@ async def test_case_base_tools_tell_the_ranking_the_case_base_and_what_the_query
 
     described = await tools["describe"]()
     ranked = await tools["retrieve"](query={"price": 2, "fuel": "Diesel"}, limit=2)
+    keyed = await tools["retrieve"](key=1, limit=1)
     missing = await tools["retrieve"](query={"fuel": "hybrid", "price": 9}, limit=2)
 
     assert described.text.startswith("4 records compared by attribute_value")
@@ -262,6 +263,8 @@ async def test_case_base_tools_tell_the_ranking_the_case_base_and_what_the_query
     assert "| price | linear " in described.text
     assert "| # | key | score | price | fuel |" in ranked.text
     assert "| 1 | 1 | 1.00 | 2 (1.00) | diesel (1.00) |" in ranked.text
+    assert "|  | query |  | 2 | diesel |" in keyed.text
+    assert "| 1 | 3 | 1.00 | 2 (1.00) | diesel (1.00) |" in keyed.text
     assert missing.text.startswith("No case shares anything with the query")
     assert "Note: fuel hybrid is none of its values (diesel, petrol)" in missing.text
     assert "Note: price 9 is above the largest value 2 of the records." in missing.text

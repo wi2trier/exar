@@ -1,10 +1,8 @@
 """`Ls`, which lists the files and folders of a tree."""
 
-import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from itertools import chain
 from pathlib import PurePosixPath
 from stat import S_ISDIR
 from typing import Annotated, ClassVar
@@ -180,15 +178,6 @@ def _empty_message(noun: str, mounts: Sequence[Mount], subdir: str | None, /) ->
     return f"({noun}{location})"
 
 
-def _walk_entries(
-    folders: tuple[tuple[Mount, str], ...], pattern: str | None, *, include_dirs: bool
-) -> Iterator[tuple[Mount, str, os.stat_result]]:
-    """The entries below folders by mount, path local to the mount, and own stat, see `exar.memory.Mount.walk`."""
-    for mount, folder in folders:
-        for local, status in mount.walk(folder, pattern, dirs=include_dirs):
-            yield mount, local, status
-
-
 def _never_case_base(mount: Mount, local: str, /) -> bool:
     return False
 
@@ -230,6 +219,7 @@ class Ls(ToolConfig[ToolResult[list[DocumentSummary]]]):
 
     def _scan(
         self,
+        mounts: Sequence[Mount],
         folders: tuple[tuple[Mount, str], ...],
         patterns: list[str] | None,
         subdir: str | None,
@@ -243,20 +233,22 @@ class Ls(ToolConfig[ToolResult[list[DocumentSummary]]]):
         since unlike a scoped subdirectory it passes no mount.
         One walk per pattern keeps the semantics of each, and a file that two of them match is listed once.
         """
-        if patterns:
-            unique = dict.fromkeys(nfc(pattern) for pattern in patterns)
+        globs = tuple(dict.fromkeys(map(nfc, patterns))) if patterns else (None,)
+        include_dirs = not patterns
 
-            with retry_on(ValueError):
-                for pattern in unique:
-                    check_pattern(pattern)
+        with retry_on(ValueError):
+            for pattern in globs:
+                check_pattern(pattern)
 
-            walk = chain.from_iterable(
-                _walk_entries(folders, pattern, include_dirs=False)
-                for pattern in unique
+        walk = (
+            (mount, local, status)
+            for pattern in globs
+            for mount, folder in folders
+            for local, status in mount.walk(
+                folder, pattern, mounts=mounts, dirs=include_dirs
             )
-            max_depth = None
-        else:
-            walk = _walk_entries(folders, None, include_dirs=True)
+        )
+        max_depth = max_depth if include_dirs else None
 
         results: dict[str, DocumentSummary] = {}
         hidden: set[str] = set()
@@ -307,8 +299,9 @@ class Ls(ToolConfig[ToolResult[list[DocumentSummary]]]):
         include_ignored: bool,
     ) -> ToolResult[list[DocumentSummary]]:
         """Scans the mounts and renders one line per entry."""
-        mounts, folders, subdir = _scoped_directory(mounts, path)
+        scoped, folders, subdir = _scoped_directory(mounts, path)
         entries, hints = self._scan(
+            mounts,
             folders,
             patterns,
             subdir,
@@ -322,7 +315,7 @@ class Ls(ToolConfig[ToolResult[list[DocumentSummary]]]):
             noun = "no matches" if patterns else "no documents"
 
             return ToolResult(
-                data=entries, text=_empty_message(noun, mounts, subdir) + note
+                data=entries, text=_empty_message(noun, scoped, subdir) + note
             )
 
         lines = [

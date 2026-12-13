@@ -50,9 +50,11 @@ from .typing import Agent, Verdict
 
 __all__ = [
     "WORKFLOWS",
+    "Attempt",
     "Bpmn",
     "Chain",
     "EvaluateOptimize",
+    "Grounded",
     "Named",
     "Parallel",
     "Rag",
@@ -154,7 +156,7 @@ class EvaluateOptimize[I, O](Workflow[I, O]):
     Args:
         generator: The generating agent.
         evaluator: The evaluating agent.
-        max_rounds: Most generations, after which the best scored output is returned.
+        max_rounds: Maximum generations, returning the highest scoring output if none passes.
     """
 
     generator: Named[I | Attempt[I, O], O]
@@ -168,24 +170,24 @@ class EvaluateOptimize[I, O](Workflow[I, O]):
     @override
     async def __call__(self, task: I, /) -> O:
         generator, evaluator = self.generator, self.evaluator
-        attempts: list[Attempt[I, O]] = []
+        best: tuple[float, O] | None = None
         draft: I | Attempt[I, O] = task
 
         for _ in range(self.max_rounds):
             output = await call(generator, draft)
             verdict = await call(evaluator, Attempt(task=task, output=output))
-            draft = Attempt(task=task, output=output, verdict=verdict)
-            attempts.append(draft)
 
             if verdict.passed:
-                break
+                return output
 
-        best = max(
-            attempts,
-            key=lambda attempt: attempt.verdict.score if attempt.verdict else 0.0,
-        )
+            if best is None or verdict.score > best[0]:
+                best = verdict.score, output
 
-        return best.output
+            draft = Attempt(task=task, output=output, verdict=verdict)
+
+        assert best is not None
+
+        return best[1]
 
 
 class Grounded[Q, C](TypedDict):

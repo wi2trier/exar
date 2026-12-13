@@ -177,6 +177,7 @@ class Mount:
         pattern: str | None = None,
         /,
         *,
+        mounts: Sequence[Mount] = (),
         dirs: bool = False,
         prune: Callable[[str], bool] | None = None,
     ) -> Iterator[tuple[str, os.stat_result]]:
@@ -185,6 +186,7 @@ class Mount:
         The files are listed, and the folders with `dirs`, without those that the mount excludes and without symlinks,
         since a symlink is an alias for a file that the mount was never asked about.
         The stat is handed on because the size and date of a listing come off exactly that stat.
+        With the full list of mounts, entries owned by another mount are skipped, including entire nested trees.
         A directory matching `prune` can itself be listed with `dirs`, but is never entered.
         A pattern is a glob with `{a,b}` alternatives that matches at any depth like `Path.rglob`, see `anchored`, matched against the paths relative to the folder.
         Every folder is opened relative to the one above it without following a symlink, so the walk never leaves the mount, even if a folder is swapped meanwhile,
@@ -196,6 +198,8 @@ class Mount:
             else [anchored(glob, deep=True) for glob in _alternatives(pattern)]
         )
         found: list[tuple[str, os.stat_result]] = []
+        prefix = _prefix(local)
+        check_owner = len(mounts) > 1
 
         def scan(folder: int, relative: str, /) -> None:
             try:
@@ -203,7 +207,16 @@ class Mount:
             except OSError:
                 return
 
-            for name in names:
+            for name in sorted(names):
+                path = relative + name
+                entry = prefix + path
+
+                if check_owner:
+                    owner = resolve(mounts, self.render(entry))
+
+                    if owner is None or owner[0] is not self:
+                        continue
+
                 try:
                     status = os.stat(name, dir_fd=folder, follow_symlinks=False)
                 except OSError:
@@ -213,9 +226,6 @@ class Mount:
 
                 if not (is_dir or S_ISREG(status.st_mode)):
                     continue
-
-                path = relative + name
-                entry = f"{_prefix(local)}{path}"
 
                 if (
                     (dirs or not is_dir)
@@ -250,7 +260,7 @@ class Mount:
         except OSError:
             return
 
-        yield from sorted(found, key=lambda entry: entry[0].split("/"))
+        yield from found
 
 
 type Mounts = Sequence[Mount] | SkipJsonSchema[Callable[[], Sequence[Mount]]]
@@ -335,11 +345,11 @@ def claim(mounts: Sequence[Mount], raw: str, /) -> tuple[Mount, str] | None:
         >>> claim(mounts, "@team/x.md") == (mounts[1], "x.md"), claim(mounts, "x.md")
         (True, None)
     """
-    claims = [
+    claims = (
         (mount, local)
         for mount in mounts
         if (local := strip(mount.target, raw)) is not None
-    ]
+    )
 
     return max(claims, key=lambda found: len(found[0].target), default=None)
 

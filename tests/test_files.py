@@ -14,14 +14,15 @@ from pydantic_core import to_json
 
 from exar.errors import Retry
 from exar.helpers import effect_of, get_name
-from exar.ingest import MAX_DIMENSION
+from exar.ingest.model import MAX_DIMENSION
 from exar.memory import Mount
 from exar.memory.mounts import canonical, narrow, open_beneath, resolve
 from exar.text import hint_suffix
 from exar.tools import ItemFailure, as_result
 from exar.tools.common import WorkerLimiter, resolve_file_or_retry
-from exar.tools.files import DocumentRead, Grep, Jq, Ls, Read
+from exar.tools.files import Grep, Jq, Ls, Read
 from exar.tools.files.engines import GrepQuery, Python
+from exar.tools.files.read import DocumentRead
 from exar.tools.media import BinaryRead, View
 from exar.typing import File, ToolResult
 
@@ -65,6 +66,22 @@ def test_mounts_include_exclude_hidden(tmp_path: Path) -> None:
 
     assert mount.excludes("docs/b.txt") and not mount.excludes("docs/a.md")
     assert [local for local, _ in mount.walk()] == ["docs/a.md"]
+
+
+async def test_scoped_file_tools_skip_shadowed_entries(tmp_path: Path) -> None:
+    outer = tmp_path / "outer"
+    inner = tmp_path / "inner"
+    (outer / "team").mkdir(parents=True)
+    (outer / "team" / "a.md").write_text("outer")
+    inner.mkdir()
+    (inner / "a.md").write_text("inner")
+    both = mounts((outer, "/notes"), (inner, "/notes/team"))
+    grep = Grep(mounts=both)
+    ls = Ls(mounts=both)
+
+    assert (await ls.run(path="/notes", patterns=["*.md"])).data == []
+    assert (await grep.run("outer", glob="/notes/*.md")).data == []
+    assert (await grep.run("inner")).text == "/notes/team/a.md\n1:inner"
 
 
 async def test_grep(tmp_path: Path) -> None:

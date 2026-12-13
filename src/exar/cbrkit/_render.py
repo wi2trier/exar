@@ -173,7 +173,17 @@ def _records[K, V](hits: _Hits[K, V], query: Mapping[str, Any]) -> str:
             ),
         )
 
-    columns = list(dict.fromkeys(chain(query, (name for row in records for name in row))))
+    if not query:
+        query = {
+            name: attribute.query
+            for hit in hits
+            if hit.explanation
+            for name, attribute in hit.explanation.attributes.items()
+        }
+
+    columns = list(
+        dict.fromkeys(chain(query, (name for row in records for name in row)))
+    )
     lines = (
         [["", "query", "", *(_cell(query.get(name)) for name in columns)]]
         if query

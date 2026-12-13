@@ -17,9 +17,9 @@ from exar.memory import (
     InMemory,
     Mount,
     Mounted,
-    _files,
     memory_tools,
 )
+from exar.memory.mounts import MAX_FILE_BYTES
 from exar.policy import Effect, allow_all
 from exar.tools import to_spec
 from exar.tools.files import file_tools
@@ -163,6 +163,39 @@ async def test_file_memory_reads_a_skipped_file_again_once_its_mode_allows(
     await memory.sync("/notes")
 
     assert await index.keys() == ["/notes/lake.md"]
+
+
+@pytest.mark.parametrize("nested_first", [False, True])
+async def test_nested_mount_owns_its_whole_path(
+    tmp_path: Path, nested_first: bool
+) -> None:
+    parent = Mount(source=tmp_path / "outer", target="/notes")
+    child = Mount(source=tmp_path / "inner", target="/notes/team")
+    (parent.source / "team").mkdir(parents=True)
+    (parent.source / "team" / "doc.md").write_text("outer")
+    child.source.mkdir()
+    path = child.source / "doc.md"
+    path.write_text("inner")
+    key = "/notes/team/doc.md"
+    mounts = [child, parent] if nested_first else [parent, child]
+    memory = Mounted(mounts=mounts)
+
+    assert await memory.keys() == [key]
+    assert await memory.read([key]) == {key: Document(text="inner")}
+    [hit] = await memory.search("outer")
+    assert hit.key == key and hit.value.text == "inner"
+
+    path.unlink()
+
+    assert await memory.keys() == []
+    assert await memory.read([key]) == {}
+    assert await memory.search("outer") == []
+
+    index = InMemory[str, Document](key_type=str, entries={key: Document(text="outer")})
+    indexed = Mounted(mounts=mounts, indexes={parent.target: index})
+
+    assert await indexed.search("outer") == []
+    assert await index.keys() == []
 
 
 async def test_file_memory(tmp_path: Path) -> None:
@@ -346,12 +379,14 @@ def test_unloadable_frontmatter_is_kept_as_text(frontmatter: str) -> None:
 
 
 async def test_files_are_read_safely_and_approved_by_their_resolved_address(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     (tmp_path / "ok.md").write_text("fine")
-    (tmp_path / "big.md").write_text("x" * 100)
+
+    with (tmp_path / "big.md").open("wb") as file:
+        file.truncate(MAX_FILE_BYTES + 1)
+
     os.mkfifo(tmp_path / "pipe.md")
-    monkeypatch.setattr(_files, "MAX_FILE_BYTES", 50)
     memory = Mounted(mounts=[Mount(source=tmp_path, target="/notes", write="ask")])
     read = await memory.read([f"/notes/{name}.md" for name in ("ok", "big", "pipe")])
     approved: list[str | None] = []

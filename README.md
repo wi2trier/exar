@@ -214,6 +214,8 @@ A search takes several queries at once and fuses their rankings by reciprocal ra
 A `Mounted` memory keeps documents as files of mounted folders, with metadata such as confidence and provenance as YAML frontmatter.
 A `Mount` (`exar.memory.mounts`) is one frozen, serializable access record that memories and file tools share: its `source`, the local folder where the files live, its `target`, the mount point that addresses them (`/notes/sky.md`), and its `write` mode, which refuses (`"deny"`, the default), asks the approver about, or allows (`"allow"`) the writes of a memory.
 Its `include`, `exclude`, and `hidden` globs say which entries exist, which never exist (hidden files by default), and which tools skip unless asked, and its pure methods (`render`, `excludes`, `hides`, `canonical`, `walk`) apply them, while plain functions over a sequence of mounts (`resolve`, `narrow`, `targets`) find the mount of an address.
+The longest matching target wins for reads, listings, and searches.
+When targets are identical, the first mount wins even if the file exists only in a later mount.
 What a `Mounted` memory keeps per mount, its search `indexes` and `trust` weights, is keyed by the target of the mount.
 
 ```python

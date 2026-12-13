@@ -184,7 +184,7 @@ class Mounted:
         """The files of a mount by key, leaving out those too large to read as documents."""
         return {
             mount.render(local): _File.of(local, status)
-            for local, status in mount.walk()
+            for local, status in mount.walk(mounts=self.mounts)
             if status.st_size <= MAX_FILE_BYTES
         }
 
