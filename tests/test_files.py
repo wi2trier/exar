@@ -110,7 +110,7 @@ async def test_grep(tmp_path: Path) -> None:
         await grep.run("needle", case_sensitive=True, context=0)
     ).text == f"/notes/a.md\n5:needle{hint}"
     assert (await grep.run("e.*e", literal=True)).text == f"(no matches){hint}"
-    assert (await grep.run("needle", glob="*.txt")).text == "(no matches)"
+    assert (await grep.run("needle", glob="*.txt")).text == f"(no matches){hint}"
     assert (
         await grep.run("needle", include_ignored=True, output_mode="files_with_matches")
     ).text == "/notes/a.md\n/notes/node_modules/b.md"
@@ -119,7 +119,8 @@ async def test_grep(tmp_path: Path) -> None:
         await grep.run("needle(")
 
 
-async def test_grep_prunes_ignored_trees(tmp_path: Path) -> None:
+@pytest.mark.parametrize("glob", [None, "*.md", "**/*.md"])
+async def test_grep_prunes_ignored_trees(tmp_path: Path, glob: str | None) -> None:
     ignored = tmp_path / "nested" / "node_modules"
     ignored.mkdir(parents=True)
 
@@ -127,8 +128,8 @@ async def test_grep_prunes_ignored_trees(tmp_path: Path) -> None:
         (ignored / name).write_text("needle")
 
     grep = Grep(mounts=mounts((tmp_path, "")))
-    assert "1 hidden entry" in (await grep.run("needle")).text
-    assert len((await grep.run("needle", include_ignored=True)).data) == 2
+    assert "1 hidden entry" in (await grep.run("needle", glob=glob)).text
+    assert len((await grep.run("needle", glob=glob, include_ignored=True)).data) == 2
 
 
 async def test_grep_matches_each_line_alone(tmp_path: Path) -> None:

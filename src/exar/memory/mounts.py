@@ -187,7 +187,7 @@ class Mount:
         since a symlink is an alias for a file that the mount was never asked about.
         The stat is handed on because the size and date of a listing come off exactly that stat.
         With the full list of mounts, entries owned by another mount are skipped, including entire nested trees.
-        A directory matching `prune` can itself be listed with `dirs`, but is never entered.
+        A directory matching `prune` is never entered and is listed with `dirs` even if the pattern misses it.
         A pattern is a glob with `{a,b}` alternatives that matches at any depth like `Path.rglob`, see `anchored`, matched against the paths relative to the folder.
         Every folder is opened relative to the one above it without following a symlink, so the walk never leaves the mount, even if a folder is swapped meanwhile,
         and a pattern that is absolute or has a `..` segment matches nothing, which `check_pattern` refuses up front.
@@ -227,21 +227,23 @@ class Mount:
                 if not (is_dir or S_ISREG(status.st_mode)):
                     continue
 
+                if is_dir and _matched(self.exclude, PurePosixPath(entry)):
+                    continue
+
+                pruned = is_dir and prune is not None and prune(entry)
+
                 if (
                     (dirs or not is_dir)
                     and (
-                        globs is None
+                        pruned
+                        or globs is None
                         or any(PurePosixPath(path).full_match(glob) for glob in globs)
                     )
                     and not self.excludes(entry)
                 ):
                     found.append((entry, status))
 
-                if (
-                    not is_dir
-                    or _matched(self.exclude, PurePosixPath(entry))
-                    or (prune and prune(entry))
-                ):
+                if not is_dir or pruned:
                     continue
 
                 try:
