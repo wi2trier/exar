@@ -23,7 +23,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import Executor, Future, InvalidStateError
+from concurrent.futures import BrokenExecutor, Executor, Future, InvalidStateError
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import cache, partial
@@ -40,6 +40,7 @@ else:
     from multiprocessing.connection import Connection
 
 __all__ = [
+    "WORKER_ERRORS",
     "WORKER_TMP_PREFIX",
     "LazyPool",
     "ProcessPool",
@@ -112,6 +113,9 @@ type _Outcome = tuple[Any, BaseException | None]
 
 class WorkerCrashed(Exception):
     """A worker process exited without returning the result of its task."""
+
+
+WORKER_ERRORS = (BrokenExecutor, MemoryError, TimeoutError, WorkerCrashed)
 
 
 def limit_threads(threads: int) -> None:

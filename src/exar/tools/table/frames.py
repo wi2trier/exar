@@ -2,6 +2,7 @@
 
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Hashable, Mapping, Sequence
+from concurrent.futures import Executor
 from copy import replace
 from dataclasses import dataclass, field
 from pathlib import PurePosixPath
@@ -509,29 +510,24 @@ def _rehead(source: Source, above: int, below: int) -> Source:
     )
 
 
-def _check_columns(file_path: str, columns: int, max_columns: int) -> None:
-    """Refuses a table of more columns than the budget allows, whose typing takes time quadratic in them.
+def _check_shape(file_path: str, rows: int, columns: int, budget: Budget) -> None:
+    """Check the shape before typing a table or returning it from a worker.
 
     Raises:
-        Retry: If the table holds too many columns.
+        Retry: If the table holds too many cells or columns.
     """
-    if columns > max_columns:
-        raise Retry(
-            f"'{file_path}' is too wide to query here ({columns} columns, "
-            f"and one table may hold at most {max_columns})."
-        )
+    cells = rows * columns
 
-
-def _check_cells(file_path: str, cells: int, max_cells: int) -> None:
-    """Refuses a table of more cells than the budget allows, known before it is decoded.
-
-    Raises:
-        Retry: If the table holds too many cells.
-    """
-    if cells > max_cells:
+    if cells > budget.max_cells:
         raise Retry(
             f"'{file_path}' is too large to query here ({cells} cells, "
-            f"and one table may hold at most {max_cells})."
+            f"and one table may hold at most {budget.max_cells})."
+        )
+
+    if columns > budget.max_columns:
+        raise Retry(
+            f"'{file_path}' is too wide to query here ({columns} columns, "
+            f"and one table may hold at most {budget.max_columns})."
         )
 
 
@@ -547,7 +543,7 @@ def _load_parquet(data: bytes, file_path: str, budget: Budget) -> Source:
     schema = frame.collect_schema()
     nested = tuple(name for name, dtype in schema.items() if dtype.is_nested())
     rows: int = frame.select(pl.len()).collect().item()
-    _check_cells(file_path, rows * (len(schema) - len(nested)), budget.max_cells)
+    _check_shape(file_path, rows, len(schema) - len(nested), budget)
 
     return Source(
         frame=frame.drop(nested),
@@ -604,7 +600,7 @@ def _load_excel(
     # Reading through Polars rather than off `book` narrows a column of whole
     # numbers back to an integer, which Excel stores as a double either way.
     frame = pl.read_excel(data, sheet_name=name, infer_schema_length=None)
-    _check_cells(file_path, frame.height * frame.width, budget.max_cells)
+    _check_shape(file_path, frame.height, frame.width, budget)
 
     return Source(
         frame=frame.lazy(),
@@ -620,7 +616,12 @@ def _load_excel(
 
 
 def _load(
-    mount: Mount, local: str, file_path: str, sheet: str | None, budget: Budget
+    mount: Mount,
+    local: str,
+    file_path: str,
+    sheet: str | None,
+    budget: Budget,
+    executor: Executor | None,
 ) -> Source:
     """Load the file at *local* of *mount* as a frame, however its format has to be read.
 
@@ -644,7 +645,17 @@ def _load(
         if suffix == ".parquet":
             return _load_parquet(data, file_path, budget)
 
-        return _load_excel(data, file_path, sheet, budget)
+        if executor is None:
+            return _load_excel(data, file_path, sheet, budget)
+
+        from ...ingest.executors import WORKER_ERRORS
+
+        try:
+            return executor.submit(_load_excel, data, file_path, sheet, budget).result()
+        except WORKER_ERRORS as error:
+            raise Retry(
+                f"Could not decode spreadsheet '{file_path}' in the worker."
+            ) from error
 
     decoded = read_text_or_retry(mount, local, file_path, budget.max_chars)
 
@@ -663,7 +674,7 @@ def _load(
         infer_schema=False,
         n_rows=1,
     )
-    _check_cells(file_path, frame.height * frame.width, budget.max_cells)
+    _check_shape(file_path, frame.height, frame.width, budget)
 
     return Source(
         frame=frame.lazy(),
@@ -673,30 +684,6 @@ def _load(
         report_complete=False,
         size=int(frame.estimated_size()),
     )
-
-
-def _open(
-    file_path: str,
-    mount: Mount,
-    local: str,
-    sheet: str | None,
-    above: int,
-    below: int,
-    budget: Budget,
-) -> Source:
-    """Load, rehead, and retype the file.
-
-    Loading parses a file whole, so one that cannot be read fails now rather
-    than mid-query, and the query phase is left with only its own failures to report.
-    """
-    try:
-        loaded = _load(mount, local, file_path, sheet, budget)
-        _check_columns(file_path, len(loaded.columns), budget.max_columns)
-
-        return _coerce(_rehead(loaded, above, below))
-
-    except pl.exceptions.PolarsError as exc:
-        raise Retry(f"could not read the table: {polars_message(exc)}") from exc
 
 
 @dataclass(slots=True)
@@ -721,6 +708,9 @@ class _Loaded:
 
         source = load()
 
+        if source.size > self.max_bytes:
+            return source
+
         with self._lock:
             self._sources[key] = source
 
@@ -744,8 +734,9 @@ def open_source(
     above: int,
     below: int,
     budget: Budget,
+    executor: Executor | None = None,
 ) -> Source:
-    """Load, rehead, and retype the file, as `_open` does, reusing an earlier load of a file that did not change.
+    """Load, rehead, and retype the file, reusing an earlier load if it did not change.
 
     The modification time, change time, size, and inode key the reuse, so a replaced file or changed permissions load again, and a file that is gone meanwhile is refused with `Retry`.
     """
@@ -754,9 +745,17 @@ def open_source(
     if status is None:
         raise Retry(f"'{file_path}' cannot be read.")
 
+    def load() -> Source:
+        try:
+            loaded = _load(mount, local, file_path, sheet, budget, executor)
+
+            return _coerce(_rehead(loaded, above, below))
+        except pl.exceptions.PolarsError as exc:
+            raise Retry(f"could not read the table: {polars_message(exc)}") from exc
+
     key = (file_path, mount, local, sheet, above, below, budget)
 
     return _LOADED.get(
         (*key, status.st_mtime_ns, status.st_ctime_ns, status.st_size, status.st_ino),
-        lambda: _open(*key),
+        load,
     )

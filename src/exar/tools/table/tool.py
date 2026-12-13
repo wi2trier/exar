@@ -1,5 +1,6 @@
 """`Table`, which runs DuckDB SQL over the tables below mounts, loaded and typed by Polars, which it imports when it is built or called."""
 
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, ClassVar
@@ -136,6 +137,8 @@ class Table(ToolConfig[ToolResult[BatchData[TableResult]]]):
         timeout_seconds: Bound of a query, after which DuckDB is interrupted.
         threads: Threads a query may use.
         memory_limit: Memory a query may use, in DuckDB's notation, past which it fails rather than spills.
+        executor: Decodes spreadsheets on cache misses, in the calling thread if None.
+            Use a memory-limited process pool for untrusted workbooks.
         hint: What to add to a refusal of a directory or a file of another format, a tool to use instead.
         limiter: Bounds the calls that load and query tables at once, four by default, and is shared between tools by passing it to each.
 
@@ -170,6 +173,7 @@ class Table(ToolConfig[ToolResult[BatchData[TableResult]]]):
     timeout_seconds: float = 30.0
     threads: int = 4
     memory_limit: str = "1GB"
+    executor: PythonOnly[Executor | None] = None
     hint: PythonOnly[Hint] = no_hint
     limiter: Derived[WorkerLimiter] = field(
         default_factory=WorkerLimiter, repr=False, compare=False
@@ -245,6 +249,7 @@ class Table(ToolConfig[ToolResult[BatchData[TableResult]]]):
                         skip_above_header,
                         skip_below_header,
                         budget,
+                        self.executor,
                     ),
                     resolved,
                 )

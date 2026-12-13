@@ -1,11 +1,13 @@
 import asyncio
 import zipfile
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
 from exar.errors import Retry
 from exar.helpers import effect_of, get_name
+from exar.ingest.executors import ProcessPool, WorkerCrashed
 from exar.memory import Mount
 from exar.tools import ItemFailure
 from exar.tools.table import Table, frames
@@ -21,7 +23,7 @@ def table(path: Path) -> Table:
     return Table(mounts=[Mount(source=path)])
 
 
-async def test_empty_tables_are_evicted(
+async def test_table_cache_limits_entries_and_skips_oversized_tables(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     cache = frames._Loaded(max_bytes=1024, max_sources=1)
@@ -32,6 +34,10 @@ async def test_empty_tables_are_evicted(
         (tmp_path / name).write_text("n\n")
         await tool.run([name])
 
+    (tmp_path / "large.csv").write_text("n\n" + "x" * (cache.max_bytes + 1))
+    result = await tool.run(["large.csv"])
+
+    assert ok(result.data[0]).total_rows == 1
     assert [source.file_path for source in cache._sources.values()] == ["b.csv"]
 
 
@@ -211,7 +217,18 @@ async def test_table_reads_a_workbook_with_an_empty_column(tmp_path: Path) -> No
         sheet.write_row(0, 0, ["a", None, "c"])
         sheet.write_row(1, 0, [1, None, 3])
 
-    described = await table(tmp_path).run(["gap.xlsx"])
+    with ProcessPool(1, timeout=30, max_tasks=1) as pool:
+        executor = Mock(wraps=pool)
+        tool = Table(mounts=[Mount(source=tmp_path)], executor=executor)
+        described = await tool.run(["gap.xlsx"])
+        executor.submit.side_effect = WorkerCrashed()
+        cached = await tool.run(["gap.xlsx"], ["SELECT c FROM t"])
+
+        assert ok(cached.data[0]).rows == (("3",),)
+        executor.submit.assert_called_once()
+
+        with pytest.raises(Retry, match="worker"):
+            await tool.run(["gap.xlsx"], sheet="Sheet1")
 
     assert ok(described.data[0]).columns == ("a", "c")
 
