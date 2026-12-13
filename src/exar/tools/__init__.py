@@ -16,6 +16,11 @@ The text helpers that render and fit tool output are in `exar.text`.
 `TOOLS` is the family of the configurable tools, which a spec lists.
 """
 
+from functools import cache
+from types import ModuleType
+from typing import TYPE_CHECKING
+
+from .._lazy import EXTRAS
 from .._tooling import (
     MAX_BATCH_ITEMS,
     ToolConfig,
@@ -29,13 +34,24 @@ from .._tooling import (
 from ..schema import Family
 from ._describe import to_spec
 from .batch import BatchData, ItemFailure
-from .case_base import CaseBase
-from .files import Grep, Jq, Ls, Read
-from .http import OpenApi
-from .media import View
-from .sql import Sql
-from .table import Table
-from .web import WebFetch, WebSearch
+
+if TYPE_CHECKING:
+    from . import (
+        batch,
+        case_base,
+        common,
+        extract,
+        files,
+        formats,
+        http,
+        media,
+        sql,
+        table,
+        transport,
+        web,
+    )
+
+    TOOLS: Family
 
 __all__ = [
     "MAX_BATCH_ITEMS",
@@ -45,15 +61,42 @@ __all__ = [
     "ToolConfig",
     "as_result",
     "as_tool",
+    "batch",
+    "case_base",
+    "common",
     "effect",
+    "extract",
+    "files",
+    "formats",
+    "http",
+    "media",
     "retry_on",
+    "sql",
+    "table",
     "to_spec",
     "tool_action",
     "translate_retry",
+    "transport",
+    "web",
 ]
 
-TOOLS = Family(
-    "tool",
-    (Read, Ls, Grep, Jq, View, Table, WebFetch, WebSearch, Sql, OpenApi, CaseBase),
-)
-"""The configurable tools of a spec, whose host-bound names `exar.spec.load` binds."""
+if not TYPE_CHECKING:
+    _submodule = EXTRAS.lazy(__name__, submodules=__all__)
+
+    @cache
+    def __getattr__(name: str) -> ModuleType | Family:
+        """Combine the tool families only when the full registry is requested."""
+        if name != "TOOLS":
+            return _submodule(name)
+
+        from . import case_base, files, http, media, sql, table, web
+
+        return (
+            files.TOOLS
+            | media.TOOLS
+            | table.TOOLS
+            | web.TOOLS
+            | sql.TOOLS
+            | http.TOOLS
+            | case_base.TOOLS
+        )

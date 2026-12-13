@@ -19,7 +19,7 @@ from pydantic import Field, JsonValue, TypeAdapter, ValidationError
 from .._lazy import EXTRAS
 from .._tooling import as_tool
 from ..errors import Retry
-from ..schema import serializable
+from ..schema import Family, serializable
 from ..text import first_line
 from ..typing import Tool, ToolResult, ToolSpec
 from ._describe import checked_spec
@@ -36,6 +36,7 @@ from ._sql_model import (
 )
 
 __all__ = [
+    "TOOLS",
     "Aggregate",
     "Engine",
     "Filter",
@@ -261,5 +262,12 @@ class Sql:
             from ._sql import select
 
         return await select(
-            self.engine, self.timeout_seconds, self.tables, selection, self.max_cell_chars
+            self.engine,
+            self.timeout_seconds,
+            self.tables,
+            selection,
+            self.max_cell_chars,
         )
+
+
+TOOLS = Family("tool", (Sql,))

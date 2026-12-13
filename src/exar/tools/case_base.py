@@ -11,10 +11,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .._lazy import EXTRAS
-from ..schema import serializable
+from ..schema import Family, serializable
 from ..typing import Tool
 
-__all__ = ["CaseBase"]
+__all__ = ["TOOLS", "CaseBase"]
 
 
 @serializable
@@ -57,3 +57,6 @@ class CaseBase:
                 reviewed=self.reviewed,
             ).values()
         )
+
+
+TOOLS = Family("tool", (CaseBase,))

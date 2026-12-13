@@ -48,8 +48,21 @@ The extras add the integrations and ingestion backends:
 
 The tools that run a binary need it installed, which exar never bundles: `Ripgrep` needs `rg` and `Jq` needs `jq` (`exar.tools.files`).
 
-`import exar` loads no module, so an integration is imported by its own module, such as `import exar.pydantic_ai`.
-The names of an optional backend, such as `exar.ingest.Docling`, are imported on first access, and a missing extra raises an `AttributeError` that names it.
+Import `exar` once and access its public submodules as attributes.
+`dir()` lists the available modules before use, and accessing an integration with a missing dependency names the extra to install.
+Wildcard imports load every public name in the package and may require additional extras.
+Tool implementations and agent capabilities live in submodules such as `exar.tools.web.backends` and `exar.pydantic_ai.notes`.
+`exar.eval.export` and `exar.eval.optimize` are functions, with supporting types and helpers in `exar.eval.datasets` and `exar.eval.optimization`.
+
+```python
+>>> import exar
+>>> parser = exar.ingest.parsers.PlainText(fence=False)
+>>> parser.parse_bytes(b"hello", ".txt").markdown
+'hello'
+>>> exar.tools.files.Grep.__name__
+'Grep'
+
+```
 
 ## Quickstart
 
@@ -257,7 +270,7 @@ The wording of a tool is data as well, `description` and `arguments` replace its
 
 A tool returns a plain value or, to be richer, an `exar.typing.ToolResult(text=..., data=..., files=...)` with the text and files for the model and the typed data for programs and clients.
 The records are neutral, so tools and their extras need no agent framework.
-The integrations convert once at their boundary, `exar.pydantic_ai.toolset` wraps a result into a `ToolReturn` (`as_return`) as pydantic-ai does for a plain value, and everything that consumes a result reads it with `exar.tools.as_result(result)`, which keeps the type of a `ToolResult[T]`, or `exar.pydantic_ai.from_return(result)` in the hooks of pydantic-ai, whether it is plain or rich: its `text`, `files`, and `data`.
+The integrations convert once at their boundary, `exar.pydantic_ai.toolset` wraps a result into a `ToolReturn` (`as_return`) as pydantic-ai does for a plain value, and everything that consumes a result reads it with `exar.tools.as_result(result)`, which keeps the type of a `ToolResult[T]`, or `exar.pydantic_ai.tools.from_return(result)` in the hooks of pydantic-ai, whether it is plain or rich: its `text`, `files`, and `data`.
 `to_spec(tool)` normalizes any tool into a `ToolSpec`, its name, description, input schema, effect, and call, deriving them from the signature and docstring of a plain tool, a `ToolSpec` staying as it is.
 A tool whose input schema is data, such as an operation of an API, is a `ToolSpec` itself, so a configured tool never reaches a framework as its raw `run` and the MCP `server` and the Claude Agent SDK serve every tool the same way, mapping its text and files to the content of the call (`tool_content`).
 
@@ -265,7 +278,7 @@ A tool whose input schema is data, such as an operation of an API, is a `ToolSpe
 `Grep` lists the files with `Mount.walk` and hands the same files to either engine.
 `Jq` filters JSON documents with `jq` instead of reading them.
 `Read` reads documents as numbered windows of lines within a budget of characters, and `Ls` lists a tree with sizes and dates by pattern or depth, both naming what they left out.
-`View` (`exar.tools.media`) attaches images, PDFs, SVGs, and videos to its result for models that see, with what a model sees of a file decided by `exar.ingest.visual`: the pages of a PDF or TIFF rendered (or a PDF forwarded), animations and videos sampled to frames, and any other image encoded anew by `exar.ingest.normalize`.
+`View` (`exar.tools.media`) attaches images, PDFs, SVGs, and videos to its result for models that see, with what a model sees of a file decided by `exar.ingest.media.visual`: the pages of a PDF or TIFF rendered (or a PDF forwarded), animations and videos sampled to frames, and any other image encoded anew by `exar.ingest.media.normalize`.
 It needs the `media` extra, plus the `svg` extra for SVG and the `heif` extra for HEIC, its decoders running in the `executor` of the host, such as a `ProcessPool` that isolates them.
 `Table` (`exar.tools.table`) runs DuckDB SQL over spreadsheets, delimited files, and Parquet files loaded and typed by Polars, on a database locked away from files, extensions, and settings, interrupted after `timeout_seconds` and cut after `max_rows`, and needs the `table` extra.
 A zipped spreadsheet such as an xlsx is bounded by the size its parts unpack to (`max_unpacked_bytes`) and not by the cells it decodes to, so a host that reads untrusted spreadsheets decodes them in a memory-limited worker.
@@ -406,7 +419,7 @@ Every result is a `ToolResult` with cbrkit's typed `Outcome` or `Description` as
 An operation that a system does not enable, such as a `retain` of a read-only storage, is refused when its tool is called, as `Definition.bind` of cbrkit raises `Refused` for it.
 Instead of a fixed system it takes a resolver, a typed async function from one tool argument such as a case base path to its system, so a host that keeps many case bases loads, caches, and limits them there and every tool takes that argument first.
 A `Resolved(system=..., commit=...)` hands all changes a write plans, each shown with cbrkit's rule and reason, to one `Commit` hook, such as a file changeset a person approves as a whole, instead of writing the storage of the system, and `dry_run=True` makes the tools plan unless asked otherwise.
-`exar.cbrkit.traced_models` `exar.cbrkit.traced_models` binds its language models to traced `exar.pydantic_ai.Generation`s, so their calls are policed and count toward `max_cost`.
+`exar.cbrkit.traced_models` binds its language models to traced `exar.pydantic_ai.generation.Generation`s, so their calls are policed and count toward `max_cost`.
 `build` takes the agents and experiences of the host by name and returns the `App` of its objects, refusing unknown names and cycles, whose `config` is the `RunConfig` of the policy and bounds.
 The tools name what the host owns, a database engine (`Sql`) or an HTTP client and session (`OpenApi`, `WebFetch`, `WebSearch`), which `load` binds to the functions of the host given as `engines`, `clients`, and `sessions`.
 `App.tools` are the functions of all tools in order.
@@ -477,7 +490,9 @@ Sandboxes are workspaces of pydantic-ai, such as the `DockerSandbox` or `Bubblew
 from pydantic_ai import Agent, DeferredToolRequests, UsageLimits
 from pydantic_ai_harness.sub_agents import SubAgent, SubAgents
 from exar.policy import Effect
-from exar.pydantic_ai import CountUsage, EffectGate, PydanticAiAgent, instrumentation, toolset
+from exar.pydantic_ai import PydanticAiAgent, instrumentation, toolset
+from exar.pydantic_ai.agent import CountUsage
+from exar.pydantic_ai.tools import EffectGate
 
 Agent.instrument_all(instrumentation())
 writer = Agent(
@@ -507,7 +522,7 @@ Their required `task` projects a prompt onto a task of the experience, skipping 
 ```python
 from exar.eval import Evaluate, KeyFacts
 from exar.experience import CbrCycle, Trajectories
-from exar.pydantic_ai import ExperienceNote, prompt_text
+from exar.pydantic_ai.experience import ExperienceNote, prompt_text
 
 hints = Trajectories(adaptation=Substitute(available={"writer": "Drafts texts from notes"}))
 lead = Agent("anthropic:claude-sonnet-4-6", name="lead", capabilities=[ExperienceNote(experience=cases, task=prompt_text, hints=hints)])
@@ -600,7 +615,7 @@ remote = A2aAgent(name="research", url="https://agents.example.org/research")
 pydantic-evals is the evaluation standard of exar, with the `eval` extra.
 `evaluate` runs pydantic-evals evaluators on a trace, with the gold data of a `Case`, into an `Assessment`, whose verdict experience learns from, passed by its assertions or, where no evaluator asserts, by a mean score of at least `threshold` (default 0.5).
 The evaluators see the spans of the trace as `ctx.span_tree` (`span_tree`), so span-based evaluators work on traces of every framework.
-exar adds native evaluators: `KeyFacts`, `AnswerabilityJudge` with a `Decide` agent, such as `exar.pydantic_ai.decide` of a model, `exar.cbrkit.RetrievalMetric` with the ranking metrics of cbrkit.
+exar adds native evaluators: `KeyFacts`, `AnswerabilityJudge` with a `Decide` agent, such as `exar.pydantic_ai.decision.decide` of a model, `exar.cbrkit.RetrievalMetric` with the ranking metrics of cbrkit.
 
 ```python
 >>> from pydantic_evals import Case

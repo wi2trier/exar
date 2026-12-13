@@ -1,7 +1,7 @@
 """Native pydantic-evals evaluators for agentic applications: key facts, answerability, and judged questions.
 
 They run in pydantic-evals datasets like its own evaluators, and on exar traces through `exar.eval.evaluate`.
-The judges ask an `exar.typing.Decide`, such as `exar.pydantic_ai.decide` of a model or any agent of the same signature,
+The judges ask an `exar.typing.Decide`, such as `exar.pydantic_ai.decision.decide` of a model or any agent of the same signature,
 and `Judged` asks an `exar.typing.Judge` a yes/no question about the output and scores its probability.
 `KeyFacts` and `Judged` report a score under their name and whether it passed under `<name>_passed`, see `scored`,
 and `exar.cbrkit.RetrievalMetric` adds the ranking metrics of cbrkit.
@@ -106,7 +106,7 @@ class KeyFacts(Scored):
 
     Args:
         facts: The key facts.
-        decide: Decides the numbers of the key facts the output states, such as `exar.pydantic_ai.decide` of a model.
+        decide: Decides the numbers of the key facts the output states, such as `exar.pydantic_ai.decision.decide` of a model.
     """
 
     facts: Sequence[KeyFact]
@@ -162,7 +162,7 @@ class AnswerabilityJudge(Scored):
 
     Args:
         expected: The gold answerability.
-        decide: Classifies how the output treats the question, such as `exar.pydantic_ai.decide` of a model.
+        decide: Classifies how the output treats the question, such as `exar.pydantic_ai.decision.decide` of a model.
     """
 
     expected: Answerability
@@ -194,7 +194,7 @@ class Judged(Scored):
 
     Args:
         question: The yes/no question, such as "Is the answer grounded in the question?".
-        judge: Answers the question, such as `exar.pydantic_ai.judge` of a model.
+        judge: Answers the question, such as `exar.pydantic_ai.decision.judge` of a model.
         threshold: Probability from which the output passes.
 
     Examples:

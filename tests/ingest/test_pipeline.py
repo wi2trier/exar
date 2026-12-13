@@ -1,6 +1,8 @@
 import pytest
 
-from exar.ingest import Ingested, Offloaded, Whole, index_document
+from exar.ingest.chunkers import Whole
+from exar.ingest.host import Offloaded
+from exar.ingest.pipeline import Ingested, index_document
 from exar.memory import digest
 
 whole = Offloaded(Whole())

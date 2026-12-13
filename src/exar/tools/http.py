@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pydantic import JsonValue
 
 from .._lazy import EXTRAS
-from ..schema import serializable
+from ..schema import Family, serializable
 from ..text import first_line
 from ..typing import ToolSpec
 from ._describe import checked_spec
@@ -26,7 +26,7 @@ from ._openapi import (
     operation_schema,
 )
 
-__all__ = ["OpenApi", "OpenApiDocument", "OpenApiOperation"]
+__all__ = ["TOOLS", "OpenApi", "OpenApiDocument", "OpenApiOperation"]
 
 
 @serializable
@@ -148,3 +148,6 @@ class OpenApi:
             effect="read" if method in ("GET", "HEAD") else "write",
             call=call,
         )
+
+
+TOOLS = Family("tool", (OpenApi,))

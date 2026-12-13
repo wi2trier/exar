@@ -18,7 +18,8 @@ from exar.policy import Rules
 from exar.spec import Spec, build, load
 from exar.tools import as_result, effect
 from exar.tools.sql import Sql
-from exar.tools.web import WebFetch, WebSession
+from exar.tools.web import WebFetch
+from exar.tools.web.session import WebSession
 
 DATA = Path(__file__).parent / "data"
 

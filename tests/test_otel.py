@@ -66,7 +66,7 @@ async def test_redact_drops_content() -> None:
     from pydantic_ai import Agent
     from pydantic_ai.models.test import TestModel
 
-    from exar.eval.export import chat_messages
+    from exar.eval.datasets import chat_messages
     from exar.pydantic_ai import PydanticAiAgent, instrumentation
 
     Agent.instrument_all(instrumentation())

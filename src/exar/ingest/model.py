@@ -16,6 +16,7 @@ __all__ = [
     "MAX_PAGES",
     "PAGED_MEDIA_TYPES",
     "VISION_MEDIA_TYPES",
+    "ZIP_CONTAINER_EXTENSIONS",
     "Frame",
     "Media",
     "PageImage",
@@ -96,6 +97,9 @@ def vision_media_type(file_path: str, /) -> str | None:
 
 MARKUP_SUFFIXES = frozenset({".svg"})
 """The suffixes of the vision media that is markup, which a reader of text reads too."""
+
+ZIP_CONTAINER_EXTENSIONS = frozenset({".docx", ".epub", ".odt", ".pptx", ".xlsx"})
+"""Document containers from which a converter extracts embedded media."""
 
 BINARY_MEDIA_TYPES: Mapping[str, str] = MappingProxyType(
     {

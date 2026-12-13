@@ -14,15 +14,9 @@ from pydantic_ai.messages import (
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
-from exar.pydantic_ai import (
-    ExperienceNote,
-    ExperienceTool,
-    Read,
-    RunNote,
-    ToolNote,
-    latest_read,
-)
 from exar.pydantic_ai.compaction import compaction_window, is_compaction
+from exar.pydantic_ai.experience import ExperienceNote, ExperienceTool
+from exar.pydantic_ai.notes import Read, RunNote, ToolNote, latest_read
 from exar.typing import Assessment, Edit, Experience, Failed, Hit
 
 

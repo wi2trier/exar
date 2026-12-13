@@ -22,7 +22,9 @@ from pydantic_ai.toolsets import FunctionToolset
 from exar.errors import Refused, Retry
 from exar.mcp import Confirmations, server
 from exar.policy import Effect, allow_all
-from exar.pydantic_ai import (
+from exar.pydantic_ai import toolset
+from exar.pydantic_ai.serve import mcp_tools
+from exar.pydantic_ai.tools import (
     EFFECT,
     EffectGate,
     ToolOptions,
@@ -30,9 +32,7 @@ from exar.pydantic_ai import (
     call_tool,
     from_return,
     run_context,
-    toolset,
 )
-from exar.pydantic_ai.serve import mcp_tools
 from exar.tools import ToolConfig, effect
 from exar.typing import Action, Decision, File, RunConfig, ToolResult
 

@@ -3,7 +3,7 @@
 Policies guard the surfaces exar owns: the agent invocations of workflows and processes (`exar.agents.call`),
 the tools served over MCP (`exar.mcp`), runs served over A2A (`exar.a2a`), and memory writes (`exar.memory`).
 Agent frameworks gate their tools natively, such as pydantic-ai with approvals,
-which `exar.pydantic_ai.EffectGate` derives from a policy.
+which `exar.pydantic_ai.tools.EffectGate` derives from a policy.
 
 Severity grows from `"allow"` over `"ask"` to `"deny"`, so combining policies keeps the strictest decision.
 The configurable policies are the members of `POLICIES`.

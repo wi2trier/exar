@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 
 from exar.errors import Retry
-from exar.tools.files import GrepLine, GrepMatch, GrepQuery
+from exar.tools.files.engines import GrepLine, GrepMatch, GrepQuery
 from exar.tools.files.jq import jq_filter
 from exar.tools.files.rg import rg_count, rg_search
 

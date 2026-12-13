@@ -21,7 +21,7 @@ from pydantic_evals.evaluators import EqualsExpected, Evaluator, EvaluatorContex
 
 from exar.agents import run
 from exar.eval import evaluate_sequence, export, optimize
-from exar.eval.export import Format, chat_messages
+from exar.eval.datasets import Format, chat_messages
 from exar.otel import handler
 from exar.policy import allow_all
 from exar.pydantic_ai import PydanticAiAgent, instrumentation

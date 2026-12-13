@@ -43,22 +43,8 @@ from exar.agents import call, policy_decision, run, spent
 from exar.errors import Retry
 from exar.experience import CHANGES, FileChanges, Files, StorageExperience
 from exar.policy import Effect, allow_all
-from exar.pydantic_ai import (
-    CountUsage,
-    DeclaredEffects,
-    EffectGate,
-    ExperienceNote,
-    ExperienceTool,
-    PydanticAiAgent,
-    Read,
-    RecordWorkspace,
-    ToolNote,
-    instrumentation,
-    latest_read,
-    prompt_text,
-    toolset,
-    traced_events,
-)
+from exar.pydantic_ai import PydanticAiAgent, instrumentation, toolset
+from exar.pydantic_ai.agent import CountUsage, traced_events
 from exar.pydantic_ai.compaction import (
     COMPACT_PROMPT,
     LLAMACPP_OVERFLOW_TYPE,
@@ -66,6 +52,10 @@ from exar.pydantic_ai.compaction import (
     SummaryCompaction,
     is_compaction,
 )
+from exar.pydantic_ai.experience import ExperienceNote, ExperienceTool, prompt_text
+from exar.pydantic_ai.notes import Read, ToolNote, latest_read
+from exar.pydantic_ai.tools import DeclaredEffects, EffectGate
+from exar.pydantic_ai.workspace import RecordWorkspace
 from exar.text import as_text
 from exar.tools import effect
 from exar.typing import (

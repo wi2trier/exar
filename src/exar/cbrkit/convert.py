@@ -9,7 +9,7 @@ import cbrkit.errors
 import cbrkit.model
 import cbrkit.typing
 
-from .. import errors as exar_errors
+from ..errors import Conflict, Error, MissingExtra, Refused, Unbound
 from ..typing import Add, Change, Edit, Remove, Update
 
 __all__ = ["from_changes", "to_changes", "translated"]
@@ -27,10 +27,10 @@ _EXAR_CHANGES: _Converters[cbrkit.typing.Change[Any], Edit[Any, Any]] = {
     cbrkit.typing.Remove: Remove,
 }
 _EXAR_ERRORS: dict[type[Exception], type[Exception]] = {
-    cbrkit.errors.Refused: exar_errors.Refused,
-    cbrkit.errors.Conflict: exar_errors.Conflict,
-    cbrkit.errors.Unbound: exar_errors.Unbound,
-    cbrkit.errors.MissingExtra: exar_errors.MissingExtra,
+    cbrkit.errors.Refused: Refused,
+    cbrkit.errors.Conflict: Conflict,
+    cbrkit.errors.Unbound: Unbound,
+    cbrkit.errors.MissingExtra: MissingExtra,
 }
 
 
@@ -100,4 +100,4 @@ def translated() -> Generator[None]:
     try:
         yield
     except (cbrkit.errors.Error, cbrkit.errors.MissingExtra) as error:
-        raise _EXAR_ERRORS.get(type(error), exar_errors.Error)(str(error)) from error
+        raise _EXAR_ERRORS.get(type(error), Error)(str(error)) from error

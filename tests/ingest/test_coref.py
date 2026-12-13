@@ -1,4 +1,6 @@
-from exar.ingest import CorefMerge, Offloaded, TokenChunker, annotate, fingerprint
+from exar.ingest.chunkers import TokenChunker, annotate
+from exar.ingest.coref import CorefMerge
+from exar.ingest.host import Offloaded, fingerprint
 from exar.typing import Chunk, Question, SyncChunker
 
 TEXT = "Paris is a city.\n\nIt is old.\n\nIt is large.\n\nRome is old.\n\nIt is huge."

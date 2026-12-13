@@ -19,7 +19,7 @@ __all__ = [
 ]
 
 CHANGES = "exar.workspace.changes"
-"""The attribute of the span of a run under which `exar.pydantic_ai.RecordWorkspace` records its `FileChanges` as JSON."""
+"""The attribute of the span of a run under which `exar.pydantic_ai.workspace.RecordWorkspace` records its `FileChanges` as JSON."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -148,7 +148,7 @@ class FileChanges:
     """The files a run added, updated, or removed in its workspace, such as the scripts it wrote and ran.
 
     Unlike the arguments of its tool calls, they include what the commands of the run wrote.
-    `exar.pydantic_ai.RecordWorkspace` records them on the span of the run under `CHANGES`.
+    `exar.pydantic_ai.workspace.RecordWorkspace` records them on the span of the run under `CHANGES`.
 
     Args:
         files: The changed files by path.

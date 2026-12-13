@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from exar.ingest import ProcessPool, WorkerCrashed, executors
-from exar.ingest.executors import WORKER_TMP_PREFIX
+from exar.ingest import executors
+from exar.ingest.executors import WORKER_TMP_PREFIX, ProcessPool, WorkerCrashed
 from exar.ingest.parsers import _run
 
 

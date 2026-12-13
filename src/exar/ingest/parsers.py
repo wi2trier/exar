@@ -1,11 +1,11 @@
 """Parsers that turn source files into Markdown with the images they contain.
 
 A parser is a callable from the path of a source file to a `Parsed` result, see `exar.typing.Parser`.
-The parsers here are synchronous and picklable (`exar.typing.SyncParser`), so the caller decides where they run with `exar.ingest.Offloaded`,
+The parsers here are synchronous and picklable (`exar.typing.SyncParser`), so the caller decides where they run with `exar.ingest.host.Offloaded`,
 in a thread or a crash-resilient process pool (see `exar.ingest.executors`).
 Backends import their library on the first call, each behind an extra of its own.
 `AsyncWithFallback` recovers from a failed or degraded parse and runs each parser as a task of its own,
-while the other wrappers run synchronous parsers, `Repaired` repairs the prose of what a parser produced (`exar.ingest.repair`), so a composition of them runs as one in a worker of `exar.ingest.Offloaded`.
+while the other wrappers run synchronous parsers, `Repaired` repairs the prose of what a parser produced (`exar.ingest.repair`), so a composition of them runs as one in a worker of `exar.ingest.host.Offloaded`.
 """
 
 import logging
@@ -18,7 +18,7 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from io import BytesIO
 from pathlib import Path
-from typing import Annotated, TypeIs, override
+from typing import Annotated, ClassVar, TypeIs, override
 
 import PIL.Image
 from pydantic import PlainSerializer
@@ -42,7 +42,7 @@ from .host import (
 )
 from .macros import extract_macros, render
 from .media import png
-from .model import collect_assets
+from .model import ZIP_CONTAINER_EXTENSIONS, collect_assets
 from .repair import dehyphenate, inline_footnotes
 
 __all__ = [
@@ -196,6 +196,9 @@ class Json(SyncParser):
         | 1 | 2 |
         | 2 |  |
     """
+
+    extensions: ClassVar[frozenset[str]] = _JSON_LINES | {".json"}
+    """Suffixes that identify JSON and JSON Lines files."""
 
     @override
     def __call__(self, source: Path, /) -> Parsed:
@@ -395,7 +398,7 @@ class AsyncWithFallback:
     """Parses with a fallback parser when the outcome of the primary one triggers it.
 
     Each parser runs as a task of its own,
-    such as in a worker process of its own through `exar.ingest.Offloaded`, so a fallback gets an isolated worker.
+    such as in a worker process of its own through `exar.ingest.host.Offloaded`, so a fallback gets an isolated worker.
     The primary outcome is kept if the fallback fails too or yields no text, so its error is raised.
     A recovery is logged as a warning, since it hides the failure of the primary parser.
 
@@ -407,7 +410,7 @@ class AsyncWithFallback:
 
     Examples:
         >>> import anyio, tempfile
-        >>> from exar.ingest import Offloaded
+        >>> from exar.ingest.host import Offloaded
         >>> parser = AsyncWithFallback(primary=Offloaded(Json()), fallback=Offloaded(PlainText(fence=False)))
         >>> with tempfile.TemporaryDirectory() as tmp:
         ...     path = Path(tmp, "a.txt")
@@ -516,10 +519,6 @@ class WithMacros(SyncParser):
         prepare_sync(self.parser)
 
 
-# Formats whose images pandoc reads from inside the file, so it extracts them.
-_ZIP_CONTAINERS = frozenset({".docx", ".epub", ".odt", ".pptx", ".xlsx"})
-
-
 _DROP_IMAGES = "function Image(el) return {} end\n"
 """A pandoc Lua filter that removes every image from the document."""
 
@@ -612,7 +611,7 @@ class Pandoc(SyncParser):
                 drop = media.parent / "drop-images.lua"
                 drop.write_text(_DROP_IMAGES)
                 args += ["--lua-filter", str(drop)]
-            elif suffix in _ZIP_CONTAINERS:
+            elif suffix in ZIP_CONTAINER_EXTENSIONS:
                 # Relative to the working directory, so pandoc references the images by their asset paths.
                 args.append("--extract-media=")
 

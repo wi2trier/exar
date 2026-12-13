@@ -60,7 +60,8 @@ from .policy import AnyPolicy, Effect
 from .schema import Model
 from .tools import TOOLS, ToolConfig
 from .tools.sql import Engine, HostEngine
-from .tools.web import Client, HostClient, HostSession, WebSession
+from .tools.web import Client, HostClient
+from .tools.web.session import HostSession, WebSession
 from .typing import Agent, Experience, Memory, RunConfig, Tool
 from .workflows import WORKFLOWS, Bpmn
 
@@ -255,7 +256,9 @@ def build(spec: Spec, /) -> App:
         tools=tuple(
             built
             for tool in spec.tools
-            for built in ((tool.tool(),) if isinstance(tool, ToolConfig) else tool.tools())
+            for built in (
+                (tool.tool(),) if isinstance(tool, ToolConfig) else tool.tools()
+            )
         ),
         workflows=spec.workflows,
     )

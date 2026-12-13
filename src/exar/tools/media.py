@@ -6,7 +6,7 @@ A PDF is rendered to one image per page for servers that only take images, or fo
 and a TIFF is rendered page by page too.
 The decoders are those of `exar.ingest.media`, which need the `media` extra
 only when the tool is built or called,
-and run in the `executor` of the tool, such as an `exar.ingest.ProcessPool` that isolates them,
+and run in the `executor` of the tool, such as an `exar.ingest.executors.ProcessPool` that isolates them,
 since a decoder crashing on untrusted input belongs in a process of its own.
 """
 
@@ -31,7 +31,7 @@ from ..ingest.model import (
     vision_media_type,
 )
 from ..memory.mounts import Mounts, current
-from ..schema import PythonOnly, serializable
+from ..schema import Family, PythonOnly, serializable
 from ..typing import Effect, File, ToolResult
 from ._media_model import (
     MAX_BYTES,
@@ -46,6 +46,7 @@ from .common import Hint, no_hint, read_bytes_or_retry, resolve_file_or_retry
 __all__ = [
     "MAX_BYTES",
     "MAX_VIDEO_BYTES",
+    "TOOLS",
     "BinaryRead",
     "BinaryReadResult",
     "View",
@@ -150,8 +151,8 @@ class View(ToolConfig[ToolResult[BatchData[BinaryReadResult]]]):
         max_dimension: Longest side of a rendered page or sampled frame in pixels.
         max_images: The image cap of the request, which bounds the pages and frames of a call, none without one.
         hint: What to add to a refusal of a directory or of a file that cannot be shown, a tool to use instead.
-        media_type: The media type of a file that can be shown, `None` for one that cannot, `exar.ingest.vision_media_type` by default.
-        executor: Runs the decoders, such as an `exar.ingest.ProcessPool` that isolates them,
+        media_type: The media type of a file that can be shown, `None` for one that cannot, `exar.ingest.model.vision_media_type` by default.
+        executor: Runs the decoders, such as an `exar.ingest.executors.ProcessPool` that isolates them,
             in a worker thread if None.
             A crash or a timeout of a worker is refused like input the decoders cannot read.
     """
@@ -323,3 +324,6 @@ class View(ToolConfig[ToolResult[BatchData[BinaryReadResult]]]):
             concurrency=self.concurrency,
             shares=lambda item: self._renders_images(media_types[item.key]),
         )
+
+
+TOOLS = Family("tool", (View,))

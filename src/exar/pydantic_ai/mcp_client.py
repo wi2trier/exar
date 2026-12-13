@@ -8,7 +8,7 @@ A call while the connection is down fails at once with that notice, and one the 
 so an outage changes neither the tools nor the instructions of a run, which keeps its cached prefix, and fails no turn.
 
 It needs the `mcp` extra besides the `pydantic-ai` extra, so `exar.pydantic_ai` does not import it.
-Every tool declares the effect the host derives its offering and approval from (`exar.pydantic_ai.EFFECT`):
+Every tool declares the effect the host derives its offering and approval from (`exar.pydantic_ai.tools.EFFECT`):
 the one `effects` names for it, else what the hints of a `trusted` server say (`exar.mcp.hinted_effect`),
 or `execute` when it is not trusted.
 The server's tool list is asked for again every `refresh_seconds`, since not every server announces a change.
@@ -32,16 +32,23 @@ from mcp import types as mcp_types
 from mcp.types import CONNECTION_CLOSED
 from pydantic_ai import ModelRetry, RunContext, ToolReturn
 from pydantic_ai.exceptions import ToolFailed
-from pydantic_ai.mcp import MCPToolset
 from pydantic_ai.messages import InstructionPart
 from pydantic_ai.tools import ToolDefinition
 from pydantic_ai.toolsets import AbstractToolset, ToolsetTool, WrapperToolset
 
+from .._lazy import EXTRAS
 from .._mcp_content import hinted_effect
 from .._shared.aio import task_group
 from ..text import truncate_line
 from ..typing import Effect
 from .tools import EFFECT, as_return
+
+try:
+    from pydantic_ai.mcp import MCPToolset
+except ImportError:
+    # Pydantic AI wraps a missing FastMCP client in a plain ImportError.
+    EXTRAS.require(__name__, "mcp")
+    raise
 
 __all__ = ["McpClient"]
 

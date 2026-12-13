@@ -201,7 +201,7 @@ def _check_counted(name: str, result: AgentRunResult[object]) -> None:
 
     if used and not spent().requests:
         _logger.debug(
-            "The run of %r used tokens that no request counted, add `exar.pydantic_ai.CountUsage` to the agent",
+            "The run of %r used tokens that no request counted, add `exar.pydantic_ai.agent.CountUsage` to the agent",
             name,
         )
 

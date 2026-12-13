@@ -4,7 +4,7 @@ from pathlib import Path
 import PIL.Image
 import pytest
 
-from exar.ingest import (
+from exar.ingest.media import (
     extract_pages,
     normalize,
     render_pages,

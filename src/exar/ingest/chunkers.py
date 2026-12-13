@@ -2,7 +2,7 @@
 
 A chunker is a callable from text to `Chunk`s that know their character span and line range,
 so a retrieved passage can be traced back to its place in the document.
-Chunkers are synchronous and picklable (`exar.typing.SyncChunker`), so the caller decides where they run with `exar.ingest.Offloaded`.
+Chunkers are synchronous and picklable (`exar.typing.SyncChunker`), so the caller decides where they run with `exar.ingest.host.Offloaded`.
 The chonkie backends import chonkie on the first call and cache one instance per configuration and process.
 """
 
@@ -69,7 +69,7 @@ def overlap(
     return overlap(text, chunks, size=size, tokenizer=tokenizer)
 
 
-# Validated where a host builds a component from options, with `exar.ingest.configure`.
+# Validated where a host builds a component from options, with `exar.ingest.host.configure`.
 type _Size = Annotated[int, Field(ge=64, le=32768)]
 type _Rows = Annotated[int, Field(ge=1, le=32768)]
 type _Overlap = Annotated[int, Field(ge=0)]

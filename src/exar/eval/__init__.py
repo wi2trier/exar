@@ -9,11 +9,13 @@ and its datasets drive learning curves and optimization.
 - `evaluators`: Native pydantic-evals evaluators for key facts, answerability, and questions to a judge (`Judged`),
   and `exar.cbrkit.RetrievalMetric` for retrieval metrics.
 - `sequence`: `evaluate_sequence` evaluates an application that learns on a sequence of test cases into a `LearningCurve`.
-- `optimize`: Reflective optimization of the instructions of an agent.
-- `export`: Assessed runs as lossless chat datasets for fine-tuning and reinforcement learning.
+- `optimization`: Reflective optimization of the instructions of an agent.
+- `datasets`: Assessed runs as lossless chat datasets for fine-tuning and reinforcement learning.
 """
 
+from . import assessment, datasets, evaluators, optimization, sequence
 from .assessment import Evaluate, evaluate, verdict_of
+from .datasets import export
 from .evaluators import (
     Answerability,
     AnswerabilityJudge,
@@ -21,8 +23,7 @@ from .evaluators import (
     KeyFact,
     KeyFacts,
 )
-from .export import export
-from .optimize import optimize
+from .optimization import optimize
 from .sequence import LearningCurve, evaluate_sequence
 
 __all__ = [
@@ -33,9 +34,14 @@ __all__ = [
     "KeyFact",
     "KeyFacts",
     "LearningCurve",
+    "assessment",
+    "datasets",
     "evaluate",
     "evaluate_sequence",
+    "evaluators",
     "export",
+    "optimization",
     "optimize",
+    "sequence",
     "verdict_of",
 ]

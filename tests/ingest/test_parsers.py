@@ -13,24 +13,21 @@ import PIL.Image
 import pytest
 from pydantic_core import from_json, to_json
 
-from exar.ingest import (
+from exar.ingest.host import IncompleteConversion, Offloaded, RemoteOcr, fingerprint
+from exar.ingest.media import png
+from exar.ingest.parsers import (
     AsyncWithFallback,
     Docling,
     Email,
-    IncompleteConversion,
     Json,
     Kreuzberg,
-    Offloaded,
     Pandoc,
     PdfOxide,
     Pdftotext,
     PlainText,
-    RemoteOcr,
     Repaired,
     WithMacros,
-    fingerprint,
     garbled,
-    png,
 )
 from exar.typing import Parsed, SyncParser
 
@@ -209,7 +206,7 @@ def test_pandoc_reads_nothing_but_its_file(tmp_path: Path) -> None:
 
 def test_markitdown(tmp_path: Path) -> None:
     pytest.importorskip("markitdown")
-    from exar.ingest import MarkItDown
+    from exar.ingest.parsers import MarkItDown
 
     source = tmp_path / "page.html"
     source.write_text("<html><body><h1>Title</h1><p>Body</p></body></html>")
@@ -261,7 +258,7 @@ def _pdf(path: Path, *lines: str) -> Path:
 
 def test_pdf_inspector(tmp_path: Path) -> None:
     pytest.importorskip("pdf_inspector")
-    from exar.ingest import PdfInspector
+    from exar.ingest.parsers import PdfInspector
 
     source = _pdf(tmp_path / "report.pdf", "Fixture Heading")
     plain = PdfInspector()(source)
@@ -502,7 +499,8 @@ def test_docling_raises_instead_of_dropping_pages_it_did_not_read(
     )
     from docling_core.types.doc import DocItemLabel, DoclingDocument
 
-    from exar.ingest import IncompleteConversion, _docling
+    from exar.ingest import _docling
+    from exar.ingest.host import IncompleteConversion
 
     document = DoclingDocument(name="native")
     _ = document.add_text(label=DocItemLabel.TEXT, text="Native text")
@@ -603,7 +601,7 @@ def test_docling_sends_only_the_pages_needing_ocr_to_the_remote_model(
 
 def test_anydoc_converts_structure_to_markdown(tmp_path: Path) -> None:
     pytest.importorskip("anydoc")
-    from exar.ingest import Anydoc
+    from exar.ingest.parsers import Anydoc
 
     source = tmp_path / "note.rtf"
     source.write_text(r"{\rtf1\ansi \b Heading\b0 \par Plain body text.\par}")

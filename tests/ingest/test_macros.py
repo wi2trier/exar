@@ -8,7 +8,8 @@ from typing import Self
 
 import pytest
 
-from exar.ingest import extract_macros, macros
+from exar.ingest import macros
+from exar.ingest.macros import extract_macros
 
 _OLE_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 

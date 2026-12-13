@@ -30,6 +30,7 @@ Examples:
     [('a', 1.0), ('b', 0.0)]
 """
 
+from . import mounts
 from ._common import RRF_K, authorize_changes, digest, fuse, top_hits, word_coverage
 from ._document import Document
 from ._files import Index, Mounted
@@ -52,6 +53,7 @@ __all__ = [
     "digest",
     "fuse",
     "memory_tools",
+    "mounts",
     "top_hits",
     "word_coverage",
 ]

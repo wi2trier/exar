@@ -74,7 +74,7 @@ class ExperienceNote[D, I, O](PerRun[D, tuple[Read, ...]], _Recall[I, O]):
 
     `task` projects a prompt onto a task of the experience, such as the text of a multimodal prompt (`prompt_text`).
     The runs most similar to the task of the prompt of a run are retrieved once when it starts
-    and their hints are reported as a call of `retrieve_experience` with its result, like an `exar.pydantic_ai.ToolNote`,
+    and their hints are reported as a call of `retrieve_experience` with its result, like an `exar.pydantic_ai.notes.ToolNote`,
     nothing for prompts without a task or without hints.
     They are data written by past runs rather than instructions with the authority of the operator,
     and a later prompt appends its own hints instead of rewriting the cached prefix.
@@ -99,7 +99,7 @@ class ExperienceNote[D, I, O](PerRun[D, tuple[Read, ...]], _Recall[I, O]):
         >>> from exar.policy import allow_all
         >>> from exar.experience import StorageExperience
         >>> from exar.typing import Assessment, Verdict
-        >>> from exar.pydantic_ai import latest_read
+        >>> from exar.pydantic_ai.notes import latest_read
         >>> cases = StorageExperience[int, str, str].of(InMemory(key_type=int), WordCoverage())
         >>> async def solve(task: str) -> str:
         ...     return "4"

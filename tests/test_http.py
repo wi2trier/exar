@@ -11,7 +11,8 @@ from pydantic_ai.models.test import TestModel
 from pydantic_core import from_json
 
 from exar.errors import Retry
-from exar.pydantic_ai import EFFECT, ToolOptions, toolset
+from exar.pydantic_ai import toolset
+from exar.pydantic_ai.tools import EFFECT, ToolOptions
 from exar.tools.http import OpenApi, OpenApiDocument
 from exar.tools.transport import public_client
 from exar.tools.web import HostClient

@@ -5,9 +5,9 @@ and `tool` turns it into the plain function that agent frameworks register, with
 The `mounts` of the files are plain data, or a function of the run for a host that varies them per run,
 and the wording of a tool is data too: its `description` and the descriptions of its `arguments` replace the neutral defaults.
 Results are `exar.typing.ToolResult`s, the text for the model and the typed data for programs and clients.
-The tools that run a binary need it installed: `Ripgrep` needs `rg`, `Jq` needs `jq`.
+The tools that run a binary need it installed: `engines.Ripgrep` needs `rg`, `Jq` needs `jq`.
 
-- `Grep`: Finds the lines of files that match a pattern, with an `engine` that is pure Python (`Python`) or `rg` (`Ripgrep`).
+- `Grep`: Finds the lines of files that match a pattern, with an `engine` that is pure Python (`engines.Python`) or `rg` (`engines.Ripgrep`).
 - `Jq`: Filters JSON documents with `jq` instead of reading them.
 - `Read`: Reads documents as numbered windows of lines within a budget of characters.
 - `Ls`: Lists the files and folders of a tree with their sizes and dates, by pattern or depth.
@@ -18,68 +18,31 @@ from copy import replace
 
 from ..._tooling import as_tool, retry_refused
 from ...memory import Mounted, memory_tools
+from ...schema import Family
 from ...text import hint_suffix, limit_hints, replace_once
 from ...typing import Tool, Update
-from .engines import (
-    GREP_ENGINES,
-    AnyGrepEngine,
-    GrepEngine,
-    GrepLine,
-    GrepMatch,
-    GrepQuery,
-    Python,
-    Ripgrep,
-)
-from .grep import (
-    BLOCK_SEP,
-    GROUP_SEP,
-    Grep,
-    GrepContextArg,
-    GrepOutputMode,
-    GrepPatternArg,
-    format_matches,
-)
-from .jq import SHAPE_FILTER, Jq, JqResult
-from .ls import (
-    DocumentSummary,
-    Ls,
-    LsMaxDepthArg,
-    LsPathArg,
-)
-from .read import (
-    DocumentRange,
-    DocumentRead,
-    Read,
-)
+from . import engines, grep, jq, ls, read, rg
+from .grep import Grep
+from .jq import Jq
+from .ls import Ls
+from .read import Read
 
 __all__ = [
-    "BLOCK_SEP",
-    "GREP_ENGINES",
-    "GROUP_SEP",
-    "SHAPE_FILTER",
-    "AnyGrepEngine",
-    "DocumentRange",
-    "DocumentRead",
-    "DocumentSummary",
+    "TOOLS",
     "Grep",
-    "GrepContextArg",
-    "GrepEngine",
-    "GrepLine",
-    "GrepMatch",
-    "GrepOutputMode",
-    "GrepPatternArg",
-    "GrepQuery",
     "Jq",
-    "JqResult",
     "Ls",
-    "LsMaxDepthArg",
-    "LsPathArg",
-    "Python",
     "Read",
-    "Ripgrep",
+    "engines",
     "file_tools",
-    "format_matches",
+    "grep",
+    "jq",
+    "ls",
+    "read",
+    "rg",
 ]
+
+TOOLS = Family("tool", (Read, Ls, Grep, Jq))
 
 
 def file_tools(

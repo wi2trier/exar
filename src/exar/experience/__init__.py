@@ -9,16 +9,16 @@ What a run reuses is domain dependent:
 - `Examples`: The outputs as few-shot examples for language model agents.
 - `Trajectories`: The trajectories (`Trajectory`), which agents and tools in what order succeeded or failed.
 - `Files`: The files the runs changed in their workspace (`FileChanges`), such as their scripts,
-  which `exar.pydantic_ai.RecordWorkspace` records.
+  which `exar.pydantic_ai.workspace.RecordWorkspace` records.
 - `ProcessReuse`: The processes as executable plans (`Process`), run as `exar.bpmn.BpmnProcess`,
   retrieved by their tasks, or by their tasks and processes together with `by_process`.
 
-`recall` retrieves the runs of the most similar tasks and renders them as hints, as `CbrCycle`, `exar.pydantic_ai.ExperienceNote`, and `exar.pydantic_ai.ExperienceTool` do.
+`recall` retrieves the runs of the most similar tasks and renders them as hints, as `CbrCycle`, `exar.pydantic_ai.experience.ExperienceNote`, and `exar.pydantic_ai.experience.ExperienceTool` do.
 
 An `exar.typing.Adaptation` fits trajectories and processes to the new task:
 `Substitute` replaces agents and tools the deployment lacks by the most similar available ones, deterministically,
 and a `cbrkit.adapt.llm.Rewrite` with the instructions `REWRITE` in an `exar.cbrkit.Adapt` lets a language model adapt them.
-`exar.pydantic_ai.ExperienceNote` and `ExperienceTool` give the hints to pydantic-ai agents natively.
+`exar.pydantic_ai.experience.ExperienceNote` and `ExperienceTool` give the hints to pydantic-ai agents natively.
 
 With the `cbrkit` extra, `StorageExperience` is a thin adapter over a `cbrkit.system.System` whose cases are the runs:
 a case is a split `cbrkit.typing.Case` whose problem is the task of a run and whose solution is the `exar.typing.Assessment`,
@@ -74,14 +74,15 @@ __all__ = [
     "recall",
 ]
 
-__getattr__ = EXTRAS.lazy(
-    __name__,
-    {
-        "StorageExperience": "._cases",
-        "by_verdict": "._cases",
-        "Described": "._process",
-        "Process": "._process",
-        "ProcessReuse": "._process",
-        "by_process": "._process",
-    },
-)
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(
+        __name__,
+        {
+            "StorageExperience": "._cases",
+            "by_verdict": "._cases",
+            "Described": "._process",
+            "Process": "._process",
+            "ProcessReuse": "._process",
+            "by_process": "._process",
+        },
+    )

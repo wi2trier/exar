@@ -7,8 +7,12 @@ from pydantic import ValidationError
 from exar.memory import Gated
 from exar.policy import Effect
 from exar.spec import Spec
-from exar.tools.files import Grep, GrepMatch, GrepQuery
-from exar.tools.web import HostClient, HostSession, SearchPage, WebQuery, WebSearch
+from exar.tools.files import Grep
+from exar.tools.files.engines import GrepMatch, GrepQuery
+from exar.tools.web import HostClient, WebSearch
+from exar.tools.web.backends import SearchPage
+from exar.tools.web.models import WebQuery
+from exar.tools.web.session import HostSession
 from exar.typing import Edit, Hit
 
 

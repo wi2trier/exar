@@ -4,7 +4,7 @@ exar provides the protocols and building blocks of agentic applications after th
 memories, reasoning agents of any framework, orchestrators from workflows to BPMN processes,
 OpenTelemetry traces of every run, and case-based experience that improves future runs.
 
-`import exar` imports no module, so importing one, such as `exar.ingest.executors`, never loads the others.
+`import exar` exposes the public submodules on first access, such as `exar.ingest.executors` and `exar.tools.files`.
 
 Core modules, depending only on pydantic and OpenTelemetry, with `typing` and `errors` on the standard library only:
 
@@ -40,3 +40,61 @@ Integrations, which need extras, so `import exar` never loads an optional depend
   needs the `eval` extra.
 - `exar.ingest`: Parsing, chunking, and syncing documents, each backend needs the extra of its name.
 """
+
+from typing import TYPE_CHECKING
+
+from ._lazy import EXTRAS
+
+if TYPE_CHECKING:
+    from . import (
+        a2a,
+        agents,
+        bpmn,
+        cbrkit,
+        claude_agent_sdk,
+        errors,
+        eval,
+        experience,
+        helpers,
+        ingest,
+        mcp,
+        memory,
+        otel,
+        policy,
+        pydantic_ai,
+        schema,
+        spec,
+        subprocess,
+        text,
+        tools,
+        typing,
+        workflows,
+    )
+
+__all__ = [
+    "a2a",
+    "agents",
+    "bpmn",
+    "cbrkit",
+    "claude_agent_sdk",
+    "errors",
+    "eval",
+    "experience",
+    "helpers",
+    "ingest",
+    "mcp",
+    "memory",
+    "otel",
+    "policy",
+    "pydantic_ai",
+    "schema",
+    "spec",
+    "subprocess",
+    "text",
+    "tools",
+    "typing",
+    "workflows",
+]
+
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(__name__, submodules=__all__)

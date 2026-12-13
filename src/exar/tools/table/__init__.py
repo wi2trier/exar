@@ -6,20 +6,19 @@ It types what a file stores as text, reports what it could not type, and guesses
 It needs the `table` extra.
 """
 
-from ..formats import DELIMITERS, TABULAR_SUFFIXES
-from .result import HeaderGuess, QueriedTable, TableResult, TextColumn
-from .tool import (
-    Table,
-    TableLimitArg,
-)
+from typing import TYPE_CHECKING
 
-__all__ = [
-    "DELIMITERS",
-    "TABULAR_SUFFIXES",
-    "HeaderGuess",
-    "QueriedTable",
-    "Table",
-    "TableLimitArg",
-    "TableResult",
-    "TextColumn",
-]
+from ..._lazy import EXTRAS
+from ...schema import Family
+from . import result, tool
+from .tool import Table
+
+if TYPE_CHECKING:
+    from . import frames, hints
+
+__all__ = ["TOOLS", "Table", "frames", "hints", "result", "tool"]
+
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(__name__, submodules=__all__)
+
+TOOLS = Family("tool", (Table,))

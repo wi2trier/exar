@@ -49,7 +49,7 @@ class Registration[T]:
 
     Args:
         build: Builds it from the options of an operator and the facts of the host,
-            raising `ValueError` or `pydantic.ValidationError` for options it refuses, see `exar.ingest.configure`.
+            raising `ValueError` or `pydantic.ValidationError` for options it refuses, see `exar.ingest.host.configure`.
         dependencies: Top-level modules it needs installed.
         executables: Executables it needs on the path.
         requires: Condition on the host beyond the installed requirements.
@@ -94,9 +94,13 @@ class Registry[R: Registration[Any]](dict[str, R]):
             >>> registry = Registry({
             ...     "pdf": Registration(build=build, auto_extensions=frozenset({".pdf"})),
             ...     "docx": Registration(build=build, auto_extensions=frozenset({".docx"}), dependencies=("missing_module",)),
+            ...     "archive": Registration(build=build, auto_extensions=frozenset({".tar.gz"}), dependencies=("missing_module",)),
+            ...     "compressed": Registration(build=build, auto_extensions=frozenset({".gz"})),
             ... })
             >>> registry.route("a.PDF", "text"), registry.route("a.docx", "text")
             ('pdf', 'text')
+            >>> registry.route("archive.TAR.gz", "text"), registry.route("archive.gz", "text")
+            ('text', 'compressed')
         """
         extension = match_extension(
             filename,

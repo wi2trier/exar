@@ -190,7 +190,7 @@ class Trajectories:
 class Files:
     """Renders the files that retrieved runs changed in their workspace, such as the scripts they wrote and ran.
 
-    The files are those `exar.pydantic_ai.RecordWorkspace` recorded (`FileChanges`),
+    The files are those `exar.pydantic_ai.workspace.RecordWorkspace` recorded (`FileChanges`),
     so a passed run offers its scripts for reuse and a failed one shows what to avoid.
     """
 
@@ -229,7 +229,7 @@ class CbrCycle[I, O](Workflow[I, O]):
     Maintenance of the experience, such as merging duplicate runs, is explicit and off by default:
     with `maintain_every` the cycle maintains it after every n-th retained run, which needs an `exar.typing.Maintainable` experience.
     Agents of frameworks may take the hints natively instead,
-    such as by the capability `exar.pydantic_ai.ExperienceNote`, so `augment` is left out.
+    such as by the capability `exar.pydantic_ai.experience.ExperienceNote`, so `augment` is left out.
     With a `ProcessReuse` as reuse agent, it reuses processes: retrieve, adapt, validate, run, revise, and retain.
     It writes the experience, so its effect is `"write"`, while the agents it invokes are checked on their own.
     The experience and the agents are objects of Python code, which a spec names.
@@ -302,9 +302,7 @@ class CbrCycle[I, O](Workflow[I, O]):
         content = task
 
         if self.augment is not None and (
-            text := await recall(
-                self.experience, self.hints, task, limit=self.limit
-            )
+            text := await recall(self.experience, self.hints, task, limit=self.limit)
         ):
             content = self.augment(task, text)
 

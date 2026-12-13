@@ -75,7 +75,7 @@ type _Resolver[A, K, V] = Callable[[A], Awaitable[_Source[K, V]]]
 
 
 def traced_models(config: Config, /) -> Models:
-    """The language models of the providers section of a configuration as traced generations of `exar.pydantic_ai.Generation`.
+    """The language models of the providers section of a configuration as traced generations of `exar.pydantic_ai.generation.Generation`.
 
     Binding them to a system, such as by `cbrkit.system.System.from_path`, traces the language model calls of its measures and adaptations
     as invocations of the run that calls its tools, so policies see them and they count toward its maximal cost.
@@ -93,7 +93,7 @@ def traced_models(config: Config, /) -> Models:
         return {}
 
     with EXTRAS.hint("traced_models", "pydantic-ai"):
-        from ..pydantic_ai import Generation
+        from ..pydantic_ai.generation import Generation
 
     return {
         name: Generation(model=model, name=name)
@@ -113,15 +113,15 @@ def _retried() -> Generator[None]:
             raise Retry(str(error)) from error
 
 
-def _held[K, V](
-    changes: Changes[K, V], dry_run: bool, enforced: bool
-) -> str | None:
+def _held[K, V](changes: Changes[K, V], dry_run: bool, enforced: bool) -> str | None:
     """Why nothing is written if the call asked for a dry run, the limits enforce one, or there are no changes, else None."""
     if enforced or not changes.items:
         return "Nothing was written."
 
     if dry_run:
-        return "Nothing was written. Call again with dry_run=false to make these changes."
+        return (
+            "Nothing was written. Call again with dry_run=false to make these changes."
+        )
 
     return None
 
@@ -277,7 +277,9 @@ def _tool[A, K, V](
 
         with _retried():
             operation = (
-                source if isinstance(source, Operation) else source.bind(resolved.system)
+                source
+                if isinstance(source, Operation)
+                else source.bind(resolved.system)
             )
 
             try:

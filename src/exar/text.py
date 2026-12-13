@@ -34,6 +34,7 @@ __all__ = [
     "NOT_TEXT_REASON",
     "Decoded",
     "LineClip",
+    "LineWindow",
     "as_text",
     "decode",
     "fenced",

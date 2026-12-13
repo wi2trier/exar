@@ -18,6 +18,7 @@ where cbrkit means its `cbrkit.system.System`, the one bridge to case-based reas
 from typing import TYPE_CHECKING
 
 from .._lazy import EXTRAS
+from . import convert
 from ._adapt import Adapt
 from ._memory import IndexMemory, StorageMemory
 from ._tools import CaseBaseTool, Commit, Resolved, case_base_tools, traced_models
@@ -34,12 +35,14 @@ __all__ = [
     "RetrievalMetric",
     "StorageMemory",
     "case_base_tools",
+    "convert",
     "traced_models",
 ]
 
-__getattr__ = EXTRAS.lazy(
-    __name__,
-    {
-        "RetrievalMetric": "._eval",
-    },
-)
+if not TYPE_CHECKING:
+    __getattr__ = EXTRAS.lazy(
+        __name__,
+        {
+            "RetrievalMetric": "._eval",
+        },
+    )

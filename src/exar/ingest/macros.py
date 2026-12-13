@@ -21,7 +21,7 @@ from xml.etree import ElementTree
 from .._lazy import EXTRAS
 from ..text import decode, fenced, parse_xml
 
-__all__ = ["extract_macros", "render"]
+__all__ = ["Language", "Macro", "extract_macros", "render"]
 
 type Language = Literal["vba", "basic", "python"]
 

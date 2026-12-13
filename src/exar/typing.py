@@ -399,11 +399,11 @@ type Decide[T] = Agent[Question, T]
 """Answers a question with a decision of type `T`, such as a label to pick, a score on a rubric, or labels that apply.
 
 A decision model fills such decisions fast and calibrated and a language model as structured output,
-such as through `exar.pydantic_ai.decide`, and any agent framework or function of the same signature is one too.
+such as through `exar.pydantic_ai.decision.decide`, and any agent framework or function of the same signature is one too.
 """
 
 type Judge = Decide[float]
-"""Answers a yes/no question with the probability of yes, from 0 to 1, such as through `exar.pydantic_ai.judge`."""
+"""Answers a yes/no question with the probability of yes, from 0 to 1, such as through `exar.pydantic_ai.decision.judge`."""
 
 
 class Policy(Protocol):
@@ -734,7 +734,7 @@ class Chunk:
 
 
 class Parser(Protocol):
-    """Parses a source file into Markdown, such as synchronously in an executor of `exar.ingest.Offloaded`.
+    """Parses a source file into Markdown, such as synchronously in an executor of `exar.ingest.host.Offloaded`.
 
     Raises:
         ValueError: If the file cannot be parsed.
@@ -744,7 +744,7 @@ class Parser(Protocol):
 
 
 class SyncParser(Protocol):
-    """A `Parser` that parses synchronously, which synchronous wrappers such as `exar.ingest.WithMacros` hold and `exar.ingest.Offloaded` runs in an executor."""
+    """A `Parser` that parses synchronously, which synchronous wrappers such as `exar.ingest.parsers.WithMacros` hold and `exar.ingest.host.Offloaded` runs in an executor."""
 
     def __call__(self, source: Path, /) -> Parsed: ...
 
@@ -756,7 +756,7 @@ class Chunker(Protocol):
 
 
 class SyncChunker(Protocol):
-    """A `Chunker` that chunks synchronously, such as those of `exar.ingest`, which `exar.ingest.Offloaded` runs in an executor."""
+    """A `Chunker` that chunks synchronously, such as those of `exar.ingest`, which `exar.ingest.host.Offloaded` runs in an executor."""
 
     def __call__(self, text: str, /) -> Sequence[Chunk]: ...
 
@@ -765,7 +765,7 @@ class SyncChunker(Protocol):
 class Preparable(Protocol):
     """A component that loads ahead of its first call every model that call would download, so a host can fetch them and then run offline.
 
-    Optional, see `exar.ingest.prepare`.
+    Optional, see `exar.ingest.host.prepare`.
     """
 
     async def prepare(self) -> None:
@@ -775,7 +775,7 @@ class Preparable(Protocol):
 
 @runtime_checkable
 class SyncPreparable(Protocol):
-    """A `Preparable` that prepares synchronously, such as the components of `exar.ingest` that `exar.ingest.Offloaded` runs in an executor."""
+    """A `Preparable` that prepares synchronously, such as the components of `exar.ingest` that `exar.ingest.host.Offloaded` runs in an executor."""
 
     def prepare(self) -> None:
         """Loads every model the first call would download."""

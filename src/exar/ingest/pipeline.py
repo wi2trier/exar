@@ -1,6 +1,6 @@
 """Ingesting a parsed document into an index of chunks, together with its digest and the fingerprint of its chunker.
 
-The store records the digest of the indexed text and the fingerprint of the chunker, see `exar.ingest.fingerprint`,
+The store records the digest of the indexed text and the fingerprint of the chunker, see `exar.ingest.host.fingerprint`,
 with the chunks in one write, so a document whose stamp names other text or a chunker configured otherwise,
 or that has none, is the one mark of an index that needs work.
 """
@@ -50,9 +50,9 @@ async def index_document[K](
         key: The document.
         text: Its content, such as the Markdown of a parsed document.
         chunk: Splits the content, such as a language model,
-            or a synchronous chunker of `exar.ingest.chunkers`, which runs with `exar.ingest.Offloaded` in a worker thread or an executor.
+            or a synchronous chunker of `exar.ingest.chunkers`, which runs with `exar.ingest.host.Offloaded` in a worker thread or an executor.
         store: Indexes the chunks.
-        fingerprint: What `chunk` was configured as, such as `exar.ingest.fingerprint` of the chunker it runs.
+        fingerprint: What `chunk` was configured as, such as `exar.ingest.host.fingerprint` of the chunker it runs.
 
     Returns:
         The chunks, the digest of the text, and the fingerprint of the chunker, None if the store declined them.

@@ -13,6 +13,7 @@ from ..batch import ItemFailure
 from .models import WebPage, WebSearchResults
 
 __all__ = [
+    "FetchedPages",
     "HostSession",
     "KnownUrls",
     "Page",

@@ -21,7 +21,7 @@ an `invoke_agent` span with `gen_ai.agent.name` or an `invoke_workflow` span wit
 the task and the output as text in `gen_ai.input.messages` and `gen_ai.output.messages`
 if the content capturing mode asks for it, and an error as the status and `error.type`.
 An invocation consumed what the model calls below it consumed, nested invocations included,
-which framework adapters count as each call returns (`spend`), such as `exar.pydantic_ai.CountUsage`,
+which framework adapters count as each call returns (`spend`), such as `exar.pydantic_ai.agent.CountUsage`,
 independently of the spans, so sampling and content settings change nothing about it.
 exar sets it as `exar.usage.*` on the span of the invocation (`exar.otel.usage_attributes`) and checks `exar.typing.RunConfig.max_cost` against it.
 `policy_decision`, `approval`, and `depth` answer the policy questions of framework adapters with the policy and the approver of the run,
@@ -167,7 +167,9 @@ class Workflow[I, O](Agent[I, O], ABC):
         if isinstance(alias, dict) and isinstance(value, Mapping):
             return handler(
                 {
-                    key: pair[1] if (pair := alias.get(key)) and pair[0] is agent else agent
+                    key: pair[1]
+                    if (pair := alias.get(key)) and pair[0] is agent
+                    else agent
                     for key, agent in value.items()
                 }
             )
@@ -243,7 +245,7 @@ def spent() -> Usage:
 def spend(usage: Usage, /) -> None:
     """Counts the usage of a model call toward the running invocation, every invocation enclosing it, and the run.
 
-    Framework adapters call it once for each model call, as `exar.pydantic_ai.CountUsage` does,
+    Framework adapters call it once for each model call, as `exar.pydantic_ai.agent.CountUsage` does,
     and an agent that calls models on its own should too.
     Outside a run it counts nothing.
 
@@ -507,9 +509,7 @@ async def invocation[I, O](
         yield opened
 
 
-async def call[I, O](
-    agent: Agent[I, O], task: I, /, *, name: str | None = None
-) -> O:
+async def call[I, O](agent: Agent[I, O], task: I, /, *, name: str | None = None) -> O:
     """Invokes an agent below the current one and returns its output, see `invocation`, recording no spans in memory.
 
     Examples:

@@ -15,7 +15,7 @@ from ...text import hint_suffix, plural
 from ...typing import Effect, ToolResult
 from .._host import HostClient
 from ..batch import BatchData, BatchShare, serve_batch
-from ..files import BLOCK_SEP
+from ..files.grep import BLOCK_SEP
 from .backends import AnySearchBackend
 from .models import (
     WebMaxResultsArg,
@@ -139,12 +139,16 @@ class WebSearch(ToolConfig[ToolResult[BatchData[WebSearchResults]]]):
                 backend.endpoint,
                 timeout_seconds=self.timeout_seconds,
                 max_bytes=self.max_response_bytes,
-                params={key: value for key, value in params.items() if value is not None},
+                params={
+                    key: value for key, value in params.items() if value is not None
+                },
             )
 
             if response.is_error:
                 logger.warning(
-                    "Web search failed for query %r: HTTP %s", search.query, response.status
+                    "Web search failed for query %r: HTTP %s",
+                    search.query,
+                    response.status,
                 )
                 raise Retry(_FAILED)
 

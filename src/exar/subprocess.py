@@ -248,7 +248,7 @@ async def run(
         limits: Time, CPU, memory, and output the child may use.
         own_group: Whether the child leads a process group of its own, killed with its children.
             Otherwise it joins the group of the caller and is killed alone,
-            such as in a worker of `exar.ingest.ProcessPool`, whose group dies with the worker,
+            such as in a worker of `exar.ingest.executors.ProcessPool`, whose group dies with the worker,
             so the child never outlives a worker that is killed.
 
     Raises:

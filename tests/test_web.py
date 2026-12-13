@@ -9,19 +9,10 @@ from exar.errors import Retry
 from exar.helpers import effect_of, get_name
 from exar.tools import BatchData, ItemFailure
 from exar.tools.extract import Extract
-from exar.tools.web import (
-    HostClient,
-    HostSession,
-    Openserp,
-    Searxng,
-    WebFetch,
-    WebPage,
-    WebQuery,
-    WebRead,
-    WebSearch,
-    WebSession,
-)
-from exar.tools.web.session import KnownUrls
+from exar.tools.web import HostClient, WebFetch, WebSearch
+from exar.tools.web.backends import Openserp, Searxng
+from exar.tools.web.models import WebPage, WebQuery, WebRead
+from exar.tools.web.session import HostSession, KnownUrls, WebSession
 from exar.typing import ToolResult
 
 

@@ -10,7 +10,7 @@ It needs the `mcp` extra besides the `pydantic-ai` extra, so `exar.pydantic_ai` 
 Examples:
     >>> from exar.mcp import Confirmations, server
     >>> from exar.policy import allow_all
-    >>> from exar.pydantic_ai import run_context, toolset
+    >>> from exar.pydantic_ai.tools import run_context, toolset
     >>> from exar.tools import effect
     >>> from exar.typing import RunConfig
     >>> @effect("read")
@@ -60,11 +60,11 @@ def mcp_tools[D](
     Args:
         toolset: The toolset, or a factory that builds it for the context of each request, so callers share no state.
         context: Resolves the run context of the caller from its access token, `None` without authentication,
-            see `exar.pydantic_ai.run_context`, whose deps and usage limits every call stands in for.
+            see `exar.pydantic_ai.tools.run_context`, whose deps and usage limits every call stands in for.
         confirmations: Asks the person at the client about a call the gate asks about.
             It describes the call from the metadata the gate asked with, and the retry they confirm carries what `Confirmations.carry` makes of it.
         config: The exar run each call runs in, see `call_tool`, by the deps of the caller, and whose policy the default gate applies.
-        capability: The hooks that gate and repair the calls, an `exar.pydantic_ai.EffectGate` of the policy of the config by default,
+        capability: The hooks that gate and repair the calls, an `exar.pydantic_ai.tools.EffectGate` of the policy of the config by default,
             which may also withhold tools, such as by their metadata, neither listed nor callable.
             A gate that decides by the policy of the current run (`EffectGate()`) fails when the tools are listed, as no run is going on then.
     """

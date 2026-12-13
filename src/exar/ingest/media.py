@@ -507,7 +507,7 @@ def visual(
 
     Args:
         data: The encoded file.
-        media_type: Its media type, such as from `exar.ingest.vision_media_type`.
+        media_type: Its media type, such as from `exar.ingest.model.vision_media_type`.
         pages: The 1-based pages of a PDF or TIFF, such as `"1,3,5-7"`, all if None.
         max_pages: Pages that may be rendered at once.
         truncate: Whether a document of more pages than `max_pages` is cut to its first ones

@@ -45,7 +45,7 @@ class CorefMerge:
 
     Examples:
         >>> import asyncio
-        >>> from exar.ingest import Offloaded
+        >>> from exar.ingest.host import Offloaded
         >>> from exar.typing import Question, SyncChunker
         >>> async def pronoun(question: Question) -> float:
         ...     return float("<current>\\nIt " in question.text)

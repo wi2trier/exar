@@ -239,7 +239,7 @@ def prompt_parts(content: Visual) -> list[str | Media]:
     """The parts of a prompt that show a visual to a vision model, each frame or page labeled.
 
     Examples:
-        >>> from exar.ingest import PageImage
+        >>> from exar.ingest.model import PageImage
         >>> prompt_parts((PageImage(number=2, data=b""),))
         ['Page 2:', Media(data=b'', media_type='image/png')]
     """
@@ -269,7 +269,7 @@ async def caption(
 
     Args:
         describe: The vision model.
-        content: The visual, such as from `exar.ingest.visual` or `exar.ingest.sample_video`.
+        content: The visual, such as from `exar.ingest.media.visual` or `exar.ingest.media.sample_video`.
         contexts: The text around each occurrence, such as from `contexts`.
         instructions: The task, `IMAGE_INSTRUCTIONS` or `ANIMATION_INSTRUCTIONS` if None.
 
@@ -326,7 +326,7 @@ async def caption_assets(
 ) -> Parsed:
     """Captions every selected image of a parsed document, near duplicates once together.
 
-    Each image is decoded with `exar.ingest.visual`, of a multi-page one its first pages,
+    Each image is decoded with `exar.ingest.media.visual`, of a multi-page one its first pages,
     and one that cannot be decoded keeps its caption.
 
     Args:
@@ -334,7 +334,7 @@ async def caption_assets(
         describe: The vision model.
         select: Whether an image is worth describing.
         concurrency: Most images described at once.
-        executor: Runs the decoders, such as an `exar.ingest.ProcessPool` that isolates them,
+        executor: Runs the decoders, such as an `exar.ingest.executors.ProcessPool` that isolates them,
             in a worker thread if None.
 
     Returns:

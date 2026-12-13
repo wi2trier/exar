@@ -2,7 +2,7 @@ from collections.abc import Callable, Sequence
 
 import pytest
 
-from exar.ingest import (
+from exar.ingest.chunkers import (
     MarkdownChunker,
     RecursiveChunker,
     TableChunker,

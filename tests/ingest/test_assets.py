@@ -3,8 +3,8 @@ from collections.abc import Sequence
 
 import PIL.Image
 
-from exar.ingest import Media, caption_assets
-from exar.ingest.assets import relink
+from exar.ingest.assets import caption_assets, relink
+from exar.ingest.model import Media
 from exar.typing import Asset, AssetRole, Parsed
 
 

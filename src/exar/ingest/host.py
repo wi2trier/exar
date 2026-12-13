@@ -5,7 +5,7 @@ from the facts of its `Host` the component has a field for, then the options of 
 which the pydantic annotations of the component validate,
 and `fingerprint` names what a component was configured as, such as the chunker that made an index,
 leaving out the options marked `RUNTIME`.
-`Offloaded` runs a synchronous component in an executor, such as an `exar.ingest.ProcessPool`,
+`Offloaded` runs a synchronous component in an executor, such as an `exar.ingest.executors.ProcessPool`,
 and `offloaded` does both steps at once.
 A component may `prepare` (`exar.typing.Preparable`), loading ahead of its first call every model that call would download,
 so a host can fetch them and then run offline, see `prepare`.
@@ -136,7 +136,7 @@ class RemoteOcr:
 class IncompleteConversion(Exception):
     """A parser did not read every page of a document, such as for a failed OCR, a timeout, or a truncated or filtered answer of a `RemoteOcr`.
 
-    A host takes it for a failed conversion, see `exar.ingest.cut_short`, which it retries later,
+    A host takes it for a failed conversion, see `exar.ingest.parsers.cut_short`, which it retries later,
     and drops what the document converted to before, since that no longer matches the source.
     So a document that a parser always reads only in part, such as one with a page its OCR always fails on,
     fails every retry and stays without a conversion.
@@ -181,7 +181,7 @@ def configure[C](
         ValidationError: For an option value the field refuses.
 
     Examples:
-        >>> from exar.ingest import TokenChunker, Whole
+        >>> from exar.ingest.chunkers import TokenChunker, Whole
         >>> configure(TokenChunker, {"size": "512"})
         TokenChunker(overlap=0, tokenizer='character', size=512)
         >>> configure(Whole, {"size": 1})
@@ -215,7 +215,7 @@ def offloaded[A, R](
 
     Examples:
         >>> import asyncio
-        >>> from exar.ingest import Whole
+        >>> from exar.ingest.chunkers import Whole
         >>> chunk = offloaded(Whole)({}, Host())
         >>> [part.text for part in asyncio.run(chunk("some text"))]
         ['some text']
@@ -237,14 +237,14 @@ def fingerprint(component: object, /) -> str:
         TypeError: For a component whose options pydantic cannot dump, such as one of an arbitrary class.
 
     Examples:
-        >>> from exar.ingest import Docling, TokenChunker
+        >>> from exar.ingest.chunkers import TokenChunker
+        >>> from exar.ingest.parsers import Docling, WithMacros
         >>> fingerprint(TokenChunker(size=512)) == fingerprint(offloaded(TokenChunker)({"size": "512"}, Host()))
         True
         >>> fingerprint(TokenChunker(size=512)) == fingerprint(TokenChunker(size=256))
         False
         >>> fingerprint(Docling(threads=4)) == fingerprint(Docling())
         True
-        >>> from exar.ingest import WithMacros
         >>> fingerprint(WithMacros(parser=Docling(threads=4))) == fingerprint(WithMacros(parser=Docling()))
         True
         >>> fingerprint(lambda text: [])
