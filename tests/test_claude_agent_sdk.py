@@ -6,16 +6,14 @@ from claude_agent_sdk import HookContext, HookInput
 from claude_agent_sdk.types import HookJSONOutput
 from mcp import Client
 from mcp.types import ImageContent, TextContent
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from exar import policy
 from exar.agents import run
 from exar.claude_agent_sdk import (
     ClaudeAgent,
-    HttpServer,
+    McpServer,
     Sandbox,
-    SseServer,
-    StdioServer,
     Subagent,
     policy_hook,
     tools,
@@ -139,7 +137,7 @@ def test_claude_agent_options_never_approve_before_the_policy() -> None:
         subagents={
             "helper": Subagent(description="Helps", prompt="Help", tools=["Read"])
         },
-        mcp_servers={"git": StdioServer(command="git-mcp")},
+        mcp_servers={"git": {"command": "git-mcp"}},
     )
     options = agent.session_options()
 
@@ -176,23 +174,36 @@ def test_claude_agent_options_never_approve_before_the_policy() -> None:
             name="claude",
             tools=[],
             servers={"git": [search]},
-            mcp_servers={"git": StdioServer(command="git-mcp")},
+            mcp_servers={"git": {"command": "git-mcp"}},
         )
 
 
-def test_mcp_servers_convert_to_the_sdk_configurations() -> None:
-    assert StdioServer(command="git-mcp", args=["-v"]).config() == {
-        "type": "stdio",
-        "command": "git-mcp",
-        "args": ["-v"],
-        "env": {},
+def test_external_servers_use_validated_sdk_configurations() -> None:
+    servers: dict[str, McpServer] = {
+        "git": {"type": "stdio", "command": "git-mcp", "args": ["-v"], "env": {}},
+        "a": {"type": "http", "url": "https://a.example", "headers": {"x": "1"}},
+        "b": {"type": "sse", "url": "https://b.example"},
     }
-    assert HttpServer(url="https://a.example", headers={"x": "1"}).config() == {
-        "type": "http",
-        "url": "https://a.example",
-        "headers": {"x": "1"},
-    }
-    assert SseServer(url="https://b.example").config()["type"] == "sse"
+    options = ClaudeAgent(
+        name="claude", tools=[], mcp_servers=servers
+    ).session_options()
+
+    assert options.mcp_servers == servers
+    assert options.mcp_servers is not servers
+
+
+@pytest.mark.parametrize(
+    "server",
+    [
+        {"type": "sdk", "name": "local", "instance": None},
+        {"type": "http", "url": "https://a.example", "command": "other"},
+        {"type": "stdio", "command": "git-mcp", "args": [1]},
+        {"type": "sse"},
+    ],
+)
+def test_invalid_external_server_is_rejected(server: McpServer) -> None:
+    with pytest.raises(ValidationError):
+        ClaudeAgent(name="claude", tools=[], mcp_servers={"test": server})
 
 
 async def test_policy_hook_maps_the_policy_of_the_run() -> None:

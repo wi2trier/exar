@@ -49,11 +49,8 @@ from .typing import Effect, Tool, Usage
 
 __all__ = [
     "ClaudeAgent",
-    "HttpServer",
     "McpServer",
     "Sandbox",
-    "SseServer",
-    "StdioServer",
     "Subagent",
     "policy_hook",
     "tools",
@@ -139,65 +136,10 @@ def _verdict(decision: Literal["allow", "deny"], reason: str, /) -> HookJSONOutp
     }
 
 
-@dataclass(slots=True, frozen=True, kw_only=True)
-class StdioServer:
-    """An external MCP server that Claude Code starts as a subprocess.
+type McpServer = McpStdioServerConfig | McpHttpServerConfig | McpSSEServerConfig
+"""The SDK configurations for external servers. In-process tools go through `servers`."""
 
-    Args:
-        command: The executable.
-        args: Its arguments.
-        env: Variables it gets besides the environment of the session.
-    """
-
-    command: str
-    args: Sequence[str] = ()
-    env: Mapping[str, str] = field(default_factory=dict)
-
-    def config(self) -> McpStdioServerConfig:
-        """The SDK configuration of the server."""
-        return {
-            "type": "stdio",
-            "command": self.command,
-            "args": list(self.args),
-            "env": dict(self.env),
-        }
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class HttpServer:
-    """An external MCP server that Claude Code reaches over streamable HTTP.
-
-    Args:
-        url: Its URL.
-        headers: Headers of every request, such as for authentication.
-    """
-
-    url: str
-    headers: Mapping[str, str] = field(default_factory=dict)
-
-    def config(self) -> McpHttpServerConfig:
-        """The SDK configuration of the server."""
-        return {"type": "http", "url": self.url, "headers": dict(self.headers)}
-
-
-@dataclass(slots=True, frozen=True, kw_only=True)
-class SseServer:
-    """An external MCP server that Claude Code reaches over server-sent events.
-
-    Args:
-        url: Its URL.
-        headers: Headers of every request, such as for authentication.
-    """
-
-    url: str
-    headers: Mapping[str, str] = field(default_factory=dict)
-
-    def config(self) -> McpSSEServerConfig:
-        """The SDK configuration of the server."""
-        return {"type": "sse", "url": self.url, "headers": dict(self.headers)}
-
-
-type McpServer = StdioServer | HttpServer | SseServer
+_EXTERNAL_SERVERS = TypeAdapter(Mapping[str, McpServer])
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -300,7 +242,8 @@ class ClaudeAgent[O = str]:
         sandbox: Isolates the Bash commands of the session.
         subagents: Subagents of the session by name.
         servers: exar tools by the name of the in-process MCP server that serves them (`tools`).
-        mcp_servers: External MCP servers by name, only these and `servers` are loaded.
+        mcp_servers: External MCP servers by name as SDK stdio, HTTP or SSE configurations.
+            Only these and `servers` are loaded.
             Their tools are assumed to change the environment unless `effects` declares them.
         effects: Effects by tool name as Claude reports it for the policy, for the other tools, such as those of Claude Code,
             calls of tools without an effect are assumed to change the environment.
@@ -330,7 +273,11 @@ class ClaudeAgent[O = str]:
         Raises:
             ValueError: If a server of `servers` and one of `mcp_servers` have the same name.
         """
-        if overlap := self.servers.keys() & self.mcp_servers.keys():
+        external = _EXTERNAL_SERVERS.validate_python(
+            self.mcp_servers, strict=True, extra="forbid"
+        )
+
+        if overlap := self.servers.keys() & external.keys():
             raise ValueError(f"MCP servers served twice: {sorted(overlap)}")
 
         effects: dict[str, Effect] = {
@@ -347,13 +294,7 @@ class ClaudeAgent[O = str]:
             _options=ClaudeAgentOptions(
                 tools=list(self.tools),
                 system_prompt=self.system_prompt,
-                mcp_servers={
-                    **{
-                        name: server.config()
-                        for name, server in self.mcp_servers.items()
-                    },
-                    **served,
-                },
+                mcp_servers={**external, **served},
                 strict_mcp_config=True,
                 permission_mode="default",
                 max_turns=self.max_turns,

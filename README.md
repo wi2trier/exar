@@ -520,7 +520,13 @@ Guards (`exar.pydantic_ai.guards`) cover slips of models and limits of providers
 ### Claude Agent SDK
 
 `ClaudeAgent[O]` runs a prompt as a Claude Code session, whose output is the text of the result or the structured output its `output` adapter validates, recorded as one `chat` span with the usage and cost the SDK reports, `tools` serves exar tools as an in-process MCP server, which the agent does for its `servers`, and `policy_hook` maps the policy of the run to a `PreToolUse` hook of the SDK by the effects of these tools, asking the `approve` callback of the run about the calls the policy asks about, so that every call passes one hook, also of the subagents and of the read-only built-in tools that Claude Code never passes to a permission callback.
-The agent takes no `ClaudeAgentOptions`, it exposes the model, system prompt, working directory, turn limit, the allowlist of built-in `tools` (none for an empty one), a `Sandbox` for Bash that denies reading, writing, and network beyond what it allows, `Subagent`s, and external `mcp_servers` (`StdioServer`, `HttpServer`, and `SseServer`) as typed fields and builds the options itself, so no tool call skips the policy: the permission mode is `default`, no settings, skills, plugins, or extra arguments are loaded, the policy hook is the only hook and blocks a call if it fails, nothing is allowed beforehand, and the sandbox and subagents lack every setting that approves calls. Tools of external MCP servers and of Claude Code change the environment unless `effects` declares them.
+The agent builds `ClaudeAgentOptions` from its model, system prompt, working directory, turn limit, built-in tools, `Sandbox`, `Subagent` definitions and MCP servers.
+Pass external servers as SDK dictionaries in `mcp_servers`, for example `{"git": {"command": "git-mcp"}}` or `{"docs": {"type": "http", "url": "https://docs.example.com/mcp"}}`.
+Exar validates stdio, HTTP and SSE configurations and rejects unknown fields.
+Register in-process tools through `servers` so their effects reach the policy hook.
+The agent uses the default permission mode, blocks calls if the policy hook fails and loads no settings, skills, plugins or extra arguments.
+The sandbox and subagent options exclude automatic approvals.
+Tools of external MCP servers and of Claude Code change the environment unless `effects` declares them.
 The SDK hands the whole environment of the process to the `claude` CLI and options can only add variables, so a host runs sessions in a process with a minimal environment.
 
 ```python
