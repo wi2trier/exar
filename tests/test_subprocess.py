@@ -1,6 +1,7 @@
 """Unit tests for async subprocess wrappers."""
 
 import os
+from functools import partial
 from pathlib import Path
 
 import anyio
@@ -11,8 +12,11 @@ from exar.subprocess import (
     ProcessLimits,
     SubprocessError,
     require,
-    run,
+    sanitized_env,
 )
+from exar.subprocess import run as run_with_env
+
+run = partial(run_with_env, env=sanitized_env())
 
 
 class TestRun:
@@ -39,6 +43,12 @@ class TestRun:
             allowed_returncodes=(1,),
         )
         assert result.returncode == 1
+
+    async def test_env_is_exactly_the_given_one(self) -> None:
+        result = await run_with_env(
+            ["sh", "-c", 'echo "$EXAR_A ${HOME-unset}"'], env={"EXAR_A": "1"}
+        )
+        assert result.stdout.strip() == b"1 unset"
 
     async def test_stdin_pipe(self) -> None:
         result = await run(["cat"], stdin=b"piped input")

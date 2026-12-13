@@ -47,7 +47,7 @@ async def connected() -> AsyncIterator[McpClient[None]]:
     client = McpClient[None](
         name="crm",
         toolset=MCPToolset(_app(), include_instructions=True),
-        blocked={"export"},
+        allowed=frozenset({"lookup", "delete"}),
         trusted=True,
     )
 
@@ -103,7 +103,10 @@ async def test_tools_are_prefixed_and_their_effects_declared(
 
 async def test_an_untrusted_server_executes_but_the_listed_reads() -> None:
     client = McpClient[None](
-        name="crm", toolset=MCPToolset(_app()), effects={"lookup": "read"}
+        name="crm",
+        toolset=MCPToolset(_app()),
+        allowed=frozenset({"lookup", "delete", "export"}),
+        effects={"lookup": "read"},
     )
     client.offer(await client.toolset.list_tools())
 
@@ -117,6 +120,11 @@ async def test_an_untrusted_server_executes_but_the_listed_reads() -> None:
 
     connected_instructions = (await _turn(client))[1]
     assert "Look a record up" not in connected_instructions
+
+
+def test_an_untrusted_server_needs_the_names_of_its_tools() -> None:
+    with pytest.raises(ValueError, match="not trusted"):
+        McpClient[None](name="crm", toolset=MCPToolset(_app()), allowed="*")
 
 
 async def test_a_lost_connection_keeps_the_tools_and_fails_the_calls(
@@ -150,7 +158,13 @@ def _returned(messages: list[ModelMessage]) -> str:
 
 async def test_a_server_is_asked_for_its_tools_again() -> None:
     app = _app()
-    client = McpClient[None](name="crm", toolset=MCPToolset(app), refresh_seconds=0.01)
+    client = McpClient[None](
+        name="crm",
+        toolset=MCPToolset(app),
+        allowed="*",
+        trusted=True,
+        refresh_seconds=0.01,
+    )
 
     async with client.supervised():
         while client.tools is None:

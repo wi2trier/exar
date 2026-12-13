@@ -226,7 +226,7 @@ async def run(
     *,
     stdin: bytes | None = None,
     cwd: Path | None = None,
-    env: Mapping[str, str] | None = None,
+    env: Mapping[str, str],
     allowed_returncodes: Container[int] = (),
     limits: ProcessLimits = DEFAULT_LIMITS,
     own_group: bool = True,
@@ -242,7 +242,7 @@ async def run(
         args: Command and arguments.
         stdin: Bytes to pipe to stdin.
         cwd: Working directory.
-        env: Environment of the child, the server's own when ``None``.
+        env: Environment of the child, which gets exactly this, such as `sanitized_env()`.
         allowed_returncodes: Return codes besides 0 that are acceptable,
             such as 1 of rg for "no matches".
         limits: Time, CPU, memory, and output the child may use.

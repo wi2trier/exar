@@ -15,16 +15,16 @@ The server's tool list is asked for again every `refresh_seconds`, since not eve
 
 Examples:
     >>> from fastmcp import FastMCP
-    >>> client = McpClient(name="notes", toolset=MCPToolset(FastMCP("notes")), blocked={"drop"})
+    >>> client = McpClient(name="notes", toolset=MCPToolset(FastMCP("notes")), allowed=frozenset({"search"}))
     >>> client.tools is None
     True
 """
 
 import logging
-from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
-from typing import Any, NoReturn, Self, override
+from typing import Any, Literal, NoReturn, Self, override
 
 import anyio
 from mcp import MCPError
@@ -80,8 +80,7 @@ class McpClient[D]:
     Args:
         name: Name of the server, which prefixes its tools in a run.
         toolset: The connection to the server.
-        allowed: The tools offered by their names on the server, all when `None`.
-        blocked: The tools never offered.
+        allowed: The tools offered by their names on the server, or `"*"` for all of them, which only a `trusted` server may have.
         effects: The effects of tools by their names on the server, overriding the hints of the server.
         trusted: Whether the hints and instructions of the server count.
         refresh_seconds: Seconds between asking the server for its tools again.
@@ -97,8 +96,7 @@ class McpClient[D]:
 
     name: str
     toolset: MCPToolset[D]
-    allowed: Collection[str] | None = None
-    blocked: Collection[str] = ()
+    allowed: frozenset[str] | Literal["*"]
     effects: Mapping[str, Effect] = field(default_factory=dict)
     trusted: bool = False
     refresh_seconds: float = 300.0
@@ -111,6 +109,17 @@ class McpClient[D]:
     )
     instructions: _Instructions = field(default=None, init=False, repr=False)
     _lost: anyio.Event = field(default_factory=anyio.Event, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        """Checks that the tools are named unless the server is trusted.
+
+        Raises:
+            ValueError: If an untrusted server allows all its tools.
+        """
+        if self.allowed == "*" and not self.trusted:
+            raise ValueError(
+                f"MCP server {self.name} is not trusted, so it needs the names of its allowed tools"
+            )
 
     @property
     def connected(self) -> bool:
@@ -143,14 +152,12 @@ class McpClient[D]:
         return hinted_effect(hints) if self.trusted else "execute"
 
     def _offers(self, name: str) -> bool:
-        return (
-            self.allowed is None or name in self.allowed
-        ) and name not in self.blocked
+        return self.allowed == "*" or name in self.allowed
 
     def offer(self, tools: Sequence[mcp_types.Tool]) -> None:
         """Offer what the server listed, naming the configured tools it lacks."""
         listed = {tool.name for tool in tools}
-        named = {*(self.allowed or ()), *self.blocked, *self.effects}
+        named = {*(() if self.allowed == "*" else self.allowed), *self.effects}
 
         if missing := sorted(named - listed):
             logger.warning(

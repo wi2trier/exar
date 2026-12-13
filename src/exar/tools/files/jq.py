@@ -1,6 +1,5 @@
 """`Jq`, which filters JSON documents with `jq`."""
 
-import re
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -51,28 +50,6 @@ and the only other way to learn them is `.`, which returns the whole file.
 
 _JSON_SUFFIXES = frozenset({".json"})
 
-_DIRECTIVE = re.compile(
-    r"(?:[ \t\r\n]++|#(?:[^\\\n]|\\\r?\n|\\.)*+)*+(?:import|include|module)\b",
-    re.DOTALL,
-)
-"""A program that starts, after the whitespace and comments of jq, with the keyword of a directive that makes jq read a module.
-
-A module is a file that an absolute `search` path puts anywhere on disk.
-The lexer of jq ends a comment at a newline or a carriage return and newline that no odd run of backslashes escapes,
-and treats every other character, such as a lone carriage return or a Unicode line separator, as part of the comment.
-"""
-
-
-def _starts_with_directive(program: str) -> bool:
-    """Whether a jq program starts, after its whitespace and comments, with a module directive.
-
-    Jq allows directives only there, so a keyword anywhere else is a string, a field, or a syntax error that jq handles itself.
-
-    >>> [_starts_with_directive(program) for program in ('# a\\n include "x"; .', '.include', 'select(.type == "module")')]
-    [True, False, False]
-    """
-    return _DIRECTIVE.match(program) is not None
-
 
 async def jq_filter(filter_expr: str, document: str) -> list[JsonValue]:
     """Runs a jq filter against a JSON *document*.
@@ -81,7 +58,8 @@ async def jq_filter(filter_expr: str, document: str) -> list[JsonValue]:
     jq parses it either way, so decoding it here only to re-encode it would hold a large file in memory twice
     and move a malformed-JSON error out of the message of jq and into a traceback of our own.
 
-    The filter sees the document alone: module directives are refused, and jq runs in an empty folder without the environment of the server,
+    The filter sees the document alone: it runs wrapped in parentheses, where jq parses no module directive,
+    which only precede the program and could read any file, and jq runs in an empty folder without the environment of the server,
     which `$ENV` would otherwise expose.
 
     Args:
@@ -94,20 +72,17 @@ async def jq_filter(filter_expr: str, document: str) -> list[JsonValue]:
     Raises:
         Retry: If the document or the filter is invalid, or jq cannot run, fails, times out, or writes too much.
     """
-    if _starts_with_directive(filter_expr):
-        raise Retry(
-            "jq failed: module directives are not available, so the filter may not start with import, include, or module"
-        )
-
     # jq exits 2 for usage errors, 3 for compile errors, and 5 on bad input.
     # An empty folder as the library path and the working directory leaves a relative import no module to find.
-    # An absolute `search` path of an import still reaches any file, which jq has no option to refuse, so the guard above is the barrier.
+    # The newline ends a trailing comment of the filter before the closing parenthesis.
+    program = f"({filter_expr}\n)"
+
     with (
         tempfile.TemporaryDirectory() as empty,
         failing_as_command("jq", "narrow the filter", filter_expr),
     ):
         result = await run(
-            ["jq", "-c", "-L", empty, "--", filter_expr],
+            ["jq", "-c", "-L", empty, "--", program],
             stdin=document.encode("utf-8"),
             cwd=Path(empty),
             env=sanitized_env(),
@@ -183,7 +158,7 @@ class Jq(ToolConfig[ToolResult[BatchData[JqResult]]]):
     async def _filter(
         self, mounts: Sequence[Mount], file_path: str, filter: str | None
     ) -> ToolResult[JqResult]:
-        mount, local, _absolute = resolve_file_or_retry(mounts, file_path, self.hint)
+        mount, local = resolve_file_or_retry(mounts, file_path, self.hint)
 
         if PurePosixPath(file_path).suffix.lower() not in _JSON_SUFFIXES:
             raise Retry(

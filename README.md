@@ -36,7 +36,7 @@ The extras add the integrations and ingestion backends:
 - `bpmn`: BPMN processes read by cbrkit and run by pydantic-graph with conditions of simpleeval (`exar.bpmn`), and their reuse (`ProcessReuse`).
 - `pydantic-ai`: Natively configured pydantic-ai agents as exar agents, an effect gate, toolsets, and guards (`exar.pydantic_ai`).
 - `claude-agent-sdk`: Claude Agent SDK sessions and tools (`exar.claude_agent_sdk`).
-- `mcp`: Serving tools over MCP with FastMCP (`exar.mcp`), and with `pydantic-ai` supervised connections to external MCP servers (`exar.pydantic_ai.mcp_client`).
+- `mcp`: Serving tools over MCP with FastMCP (`exar.mcp`), and with `pydantic-ai` supervised connections to external MCP servers (`exar.pydantic_ai.mcp_client`), where an untrusted server needs the names of its `allowed` tools and only a trusted one may allow `"*"`.
 - `table`: DuckDB SQL over spreadsheets and delimited files (`exar.tools.table`).
 - `sql`: SQL tools for any SQLAlchemy database, typed selections and host-written statements (`exar.tools.sql`).
 - `http`: Tools for the operations of an OpenAPI document (`exar.tools.http`).
@@ -277,6 +277,7 @@ Breaking change: `Sql` refuses statements of effect `write` on MySQL and MariaDB
 Their statement timeouts (`max_execution_time`, `max_statement_time`) bound only a read, and the workaround that killed a running write from a second connection is gone, so a write there could run without a bound.
 Run such writes through PostgreSQL or SQLite, or outside of `Sql`.
 `OpenApi` (`exar.tools.http`) offers the operations of an OpenAPI 3 document that its `operations` allow, one `ToolSpec` each, named by the `operationId` with the schema of the operation, and sends them through the client the host binds (`HostClient`), which owns the origin, authentication, and egress.
+Header and cookie parameters are offered to the model only when their names are in the allowlists `headers` and `cookies`, both empty by default.
 A `GET` or `HEAD` has the effect `read` and any other method `write`, and it needs the `http` extra.
 Their extras need no agent framework, `WebSearch` and `WebFetch` need the `web` one, and an optional tool needs its extra only when it is built or called and otherwise raises `MissingExtra` naming it, `WebSearch` takes one of `SEARCH_BACKENDS` in a spec or any other `SearchBackend`, and a tool that runs a binary fails when it is built if the binary is missing, not on every call.
 
@@ -299,7 +300,7 @@ sql = Sql(
 )
 toolset = exar.pydantic_ai.toolset(sql.tools())
 
-api = OpenApi(client=HostClient("crm", func=lambda: client), base_url="https://crm.example/v1", document=document, operations=("getContact", "addNote"))
+api = OpenApi(client=HostClient("crm", func=lambda: client), base_url="https://crm.example/v1", document=document, operations=("getContact", "addNote"), headers=("X-Request-Id",))
 toolset = exar.pydantic_ai.toolset(api.tools())
 ```
 

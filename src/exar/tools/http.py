@@ -1,7 +1,7 @@
 """Tools that call the operations of an HTTP API, one tool per operation of its OpenAPI document.
 
 `OpenApi` is a keyword-only dataclass like the tools of `exar.tools.files`, whose `tools` returns one `exar.typing.ToolSpec` per allowed operation.
-The name of a tool is the `operationId` and its input schema the one of the operation, its path, query, header, and cookie parameters and its JSON body.
+The name of a tool is the `operationId` and its input schema the one of the operation, its path and query parameters, the header and cookie parameters named in `headers` and `cookies`, and its JSON body.
 A `GET` or `HEAD` has the effect `"read"` and every other method `"write"`, so policies ask before a call changes anything.
 Requests go through the client of the host (`HostClient`), where it enforces its origin, authentication, and egress.
 The document is data, so `$ref`s to its own components are inlined while it is validated, and what it does not describe is ignored.
@@ -19,12 +19,14 @@ from ..text import first_line
 from ..typing import ToolSpec
 from ._describe import checked_spec
 from ._host import HostClient
-from ._openapi import OpenApiDocument, OpenApiOperation, operation_schema
+from ._openapi import (
+    OpenApiDocument,
+    OpenApiOperation,
+    OpenApiParameter,
+    operation_schema,
+)
 
 __all__ = ["OpenApi", "OpenApiDocument", "OpenApiOperation"]
-
-_IGNORED_HEADERS = frozenset({"accept", "content-type", "authorization"})
-"""The header parameters OpenAPI says to ignore, which the client and the body set."""
 
 
 @serializable
@@ -37,6 +39,8 @@ class OpenApi:
         base_url: What the paths of the document are appended to.
         document: The OpenAPI document.
         operations: The `operationId`s of the operations to offer, which must exist in the document.
+        headers: The names of the header parameters to offer, compared without case, none by default so the model sets no header.
+        cookies: The names of the cookie parameters to offer, none by default so the model sets no cookie.
         prefix: What to put before the names of the tools, such as the API they serve.
         max_response_bytes: Bytes of a response that are read, the rest is reported as cut.
         timeout_seconds: Bound of a request as a whole.
@@ -46,6 +50,8 @@ class OpenApi:
     base_url: str
     document: OpenApiDocument
     operations: tuple[str, ...]
+    headers: tuple[str, ...] = ()
+    cookies: tuple[str, ...] = ()
     prefix: str = ""
     max_response_bytes: int = 1_000_000
     timeout_seconds: float = 20.0
@@ -76,6 +82,15 @@ class OpenApi:
 
         return [self._tool(name, *known[name]) for name in self.operations]
 
+    def _offers(self, parameter: OpenApiParameter) -> bool:
+        match parameter.location:
+            case "header":
+                return parameter.name.lower() in {name.lower() for name in self.headers}
+            case "cookie":
+                return parameter.name in self.cookies
+            case "path" | "query":
+                return True
+
     def _tool(
         self, name: str, method: str, path: str, operation: OpenApiOperation
     ) -> ToolSpec:
@@ -90,10 +105,7 @@ class OpenApi:
                 *self.document.paths[path].parameters,
                 *operation.parameters,
             ]
-            if not (
-                parameter.location == "header"
-                and parameter.name.lower() in _IGNORED_HEADERS
-            )
+            if self._offers(parameter)
         }
         parameters = tuple(declared.values())
         names = [parameter.name for parameter in parameters] + (

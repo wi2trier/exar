@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Literal
 
 import anyio.to_thread
 import sqlalchemy as sa
@@ -70,7 +70,9 @@ def _limit_sqlite(
 
 
 def _limit_session(
-    conn: sa.Connection, variable: str, value: float
+    conn: sa.Connection,
+    variable: Literal["max_statement_time", "max_execution_time"],
+    value: float,
 ) -> Callable[[], None]:
     """Sets a session variable of a MySQL or MariaDB connection, returns what restores its value for the next user of the pooled connection."""
     previous = conn.exec_driver_sql(f"SELECT @@SESSION.{variable}").scalar_one()
@@ -449,6 +451,4 @@ async def run_statement(
             max_cell_chars,
         )
 
-    return await _run(
-        engine, timeout_seconds, work, write=statement.effect == "write"
-    )
+    return await _run(engine, timeout_seconds, work, write=statement.effect == "write")

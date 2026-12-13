@@ -108,29 +108,15 @@ class TestJqFilter:
         [
             'import "x" as $d {search: "/"}; $d',
             '# c\ninclude "x"; .',
-            '# c \\\nfoo\nimport "x" as $d {search: "/"}; $d',
             "module {}; .",
-            '# a\x0b\x85\x1c\u2028b\nimport "x" as $d {search: "/"}; $d',
-            '# c\r\ninclude "x"; .',
-            '# c \\\\\nimport "x" as $d {search: "/"}; $d',
         ],
     )
-    async def test_module_directive_refused(self, filter_expr: str) -> None:
-        with pytest.raises(Retry, match="module directives"):
+    async def test_module_directive_fails_to_parse(self, filter_expr: str) -> None:
+        with pytest.raises(Retry, match="jq failed"):
             await jq_filter(filter_expr, "{}")
 
-    async def test_keywords_after_the_start_are_no_directive(self) -> None:
-        document = '{"include": 1, "type": "module"}'
-
-        assert await jq_filter(".include", document) == [1]
-        assert await jq_filter('select(.type == "module") | .include', document) == [1]
-        assert await jq_filter('# import "x"\n.include', document) == [1]
-        assert await jq_filter('"\\(.type)"', document) == ["module"]
-
-        with pytest.raises(Retry, match="jq failed") as error:
-            await jq_filter('. as $x | import "x" as $d {search: "/"}; $d', "{}")
-
-        assert "module directives" not in str(error.value)
+    async def test_definitions_and_trailing_comments_work(self) -> None:
+        assert await jq_filter("def f: .a; f # c", '{"a": 1}') == [1]
 
     async def test_server_environment_hidden(
         self, monkeypatch: pytest.MonkeyPatch

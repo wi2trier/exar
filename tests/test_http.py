@@ -33,6 +33,7 @@ DOCUMENT = {
                 "parameters": [
                     {"name": "verbose", "in": "query", "schema": {"type": "boolean"}},
                     {"name": "X-Version", "in": "header", "schema": {"type": "string"}},
+                    {"name": "session", "in": "cookie", "schema": {"type": "string"}},
                     {
                         "name": "Authorization",
                         "in": "header",
@@ -78,6 +79,8 @@ def api(
     *operations: str,
     max_response_bytes: int = 1000,
     headers: dict[str, str] | None = None,
+    offered_headers: tuple[str, ...] = (),
+    offered_cookies: tuple[str, ...] = (),
 ) -> tuple[OpenApi, list[httpx2.Request]]:
     seen: list[httpx2.Request] = []
 
@@ -102,6 +105,8 @@ def api(
         base_url="https://api.example/v1/",
         document=OpenApiDocument.model_validate(DOCUMENT),
         operations=operations,
+        headers=offered_headers,
+        cookies=offered_cookies,
         max_response_bytes=max_response_bytes,
     ), seen
 
@@ -137,7 +142,7 @@ async def test_operations_become_tools() -> None:
 
 
 async def test_sends_headers_and_keeps_path_segments() -> None:
-    openapi, seen = api("getPet")
+    openapi, seen = api("getPet", offered_headers=("x-version",))
     [tool] = openapi.tools()
 
     assert tool.schema["required"] == ["id"]
@@ -155,8 +160,25 @@ async def test_sends_headers_and_keeps_path_segments() -> None:
             await tool(id=climb)
 
 
+async def test_headers_and_cookies_are_offered_only_when_named() -> None:
+    [none] = api("getPet")[0].tools()
+    [named] = api("getPet", offered_cookies=("session",))[0].tools()
+
+    assert none.schema["properties"] == {
+        "id": {"type": "integer", "description": ""},
+        "verbose": {"type": "boolean", "description": ""},
+    }
+    assert named.schema["properties"] == {
+        "id": {"type": "integer", "description": ""},
+        "verbose": {"type": "boolean", "description": ""},
+        "session": {"type": "string", "description": ""},
+    }
+
+
 async def test_host_headers_win_over_arguments() -> None:
-    openapi, seen = api("getPet", headers={"x-version": "host"})
+    openapi, seen = api(
+        "getPet", headers={"x-version": "host"}, offered_headers=("X-Version",)
+    )
     [tool] = openapi.tools()
 
     assert await tool(id=1, **{"X-Version": "model"}) == {"ok": True}
