@@ -2,7 +2,6 @@
 
 import errno
 import os
-import secrets
 import stat
 import threading
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -30,7 +29,15 @@ from ..typing import (
 from ._common import authorize_changes, digest, fuse, search_entries, word_coverage
 from ._document import Document
 from ._in_memory import InMemory
-from .mounts import MAX_FILE_BYTES, Mount, open_parent, resolve, targets
+from .mounts import (
+    MAX_FILE_BYTES,
+    Mount,
+    open_parent,
+    remove_at,
+    resolve,
+    targets,
+    write_at,
+)
 
 __all__ = ["Index", "Mounted"]
 
@@ -154,12 +161,12 @@ class Mounted:
         if found is None:
             raise ValueError(f"{key!r} names no file of the mount {mount.target!r}")
 
-        if mount.excludes(local) or mount.excludes(found[0]):
+        if mount.excludes(local) or mount.excludes(found):
             raise ValueError(
                 f"{key!r} names an excluded file of the mount {mount.target!r}"
             )
 
-        return mount, found[0]
+        return mount, found
 
     def _mount(self, target: str, /) -> Mount:
         """The mount of a target.
@@ -177,7 +184,7 @@ class Mounted:
         """The files of a mount by key, leaving out those too large to read as documents."""
         return {
             mount.render(local): _File.of(local, status)
-            for local, status in mount.walk(mount.root())
+            for local, status in mount.walk()
             if status.st_size <= MAX_FILE_BYTES
         }
 
@@ -233,8 +240,7 @@ class Mounted:
             raise ValueError("Additions to files need a key")
 
         mount, local = self._locate(change.key)
-        path = mount.root() / local
-        stamp = _stamp(path)
+        stamp = _stamp(mount.root(), local)
         sources = {key: self._locate(key) for key in expected or {}}
         await authorize_changes(
             changes, lambda _: mount.write, self.name, [mount.render(local)]
@@ -404,11 +410,15 @@ def _plan(
     )
 
 
-def _stamp(path: Path, /) -> _File | None:
-    """The stamp of the file at a path, None if it is missing."""
+def _stamp(root: Path, local: str, /) -> _File | None:
+    """The stamp of the file at a local path read through no symlink, None if it or its folder is missing."""
     try:
-        return _File.of("", path.lstat())
-    except FileNotFoundError:
+        with open_parent(root, local) as (folder, name):
+            return _File.of("", os.stat(name, dir_fd=folder, follow_symlinks=False))
+    except OSError as error:
+        if error.errno not in _MOVED:
+            raise
+
         return None
 
 
@@ -422,70 +432,60 @@ def _commit(
 ) -> None:
     """Writes or removes a file if it still has the stamp of its approval and the expected documents are unchanged.
 
+    Folders are created only for a file that was missing at the approval.
+
     Raises:
-        exar.errors.Conflict: If the file or the documents changed, an addition exists, or the path is a folder.
+        exar.errors.Conflict: If the file, its folders, or the documents changed, an addition exists, or the path is a folder.
     """
-    with (
-        _WRITING,
-        open_parent(root, local, create=not isinstance(change, Remove)) as (
-            folder,
-            name,
-        ),
-    ):
-        try:
-            status = os.stat(name, dir_fd=folder, follow_symlinks=False)
-        except FileNotFoundError:
-            status = None
-
-        current = None if status is None else _File.of("", status)
-
-        if current != stamp or (status is not None and stat.S_ISLNK(status.st_mode)):
-            raise Conflict(f"{change.key!r} changed while it awaited approval")
-
-        if status is not None and stat.S_ISDIR(status.st_mode):
-            raise Conflict(f"{change.key!r} is a folder")
-
-        if isinstance(change, Add) and stamp is not None:
-            raise Conflict(f"{change.key!r} exists already")
-
+    with _WRITING:
         if _load(sources) != expected:
             raise Conflict("The documents changed while the change awaited approval")
 
-        if isinstance(change, Remove):
-            try:
-                os.unlink(name, dir_fd=folder)
-            except FileNotFoundError:
-                pass
-        else:
-            _write_at(
-                folder,
-                name,
-                change.value.dump().encode(),
-                None if status is None else status.st_mode & 0o777,
-            )
-
-        os.fsync(folder)
-
-
-def _write_at(folder: int, name: str, data: bytes, mode: int | None, /) -> None:
-    """Replaces a file of an open folder durably through a partial file, which takes the `mode` of the file it replaces."""
-    partial = f".~{secrets.token_hex(8)}.partial"
-    descriptor = os.open(
-        partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=folder
-    )
-
-    try:
-        with os.fdopen(descriptor, "wb") as file:
-            if mode is not None:
-                os.fchmod(file.fileno(), mode)
-
-            file.write(data)
-            file.flush()
-            os.fsync(file.fileno())
-
-        os.rename(partial, name, src_dir_fd=folder, dst_dir_fd=folder)
-    finally:
         try:
-            os.unlink(partial, dir_fd=folder)
-        except FileNotFoundError:
-            pass
+            with open_parent(
+                root, local, create=stamp is None and not isinstance(change, Remove)
+            ) as (folder, name):
+                _commit_at(folder, name, stamp, change)
+        except OSError as error:
+            if error.errno not in _MOVED:
+                raise
+
+            # A file missing at the approval, whose folder is missing too, is removed already.
+            if stamp is None and isinstance(change, Remove):
+                return
+
+            raise Conflict(
+                f"{change.key!r} changed while it awaited approval"
+            ) from error
+
+
+_MOVED = frozenset({errno.ENOENT, errno.ENOTDIR, errno.ELOOP})
+"""Errors of opening a folder that was removed or replaced by a file or symlink."""
+
+
+def _commit_at(
+    folder: int, name: str, stamp: _File | None, change: Edit[str, Document], /
+) -> None:
+    """Writes or removes a file of an open folder if it still has the stamp of its approval."""
+    try:
+        status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        status = None
+
+    current = None if status is None else _File.of("", status)
+
+    if current != stamp or (status is not None and stat.S_ISLNK(status.st_mode)):
+        raise Conflict(f"{change.key!r} changed while it awaited approval")
+
+    if status is not None and stat.S_ISDIR(status.st_mode):
+        raise Conflict(f"{change.key!r} is a folder")
+
+    if isinstance(change, Add) and stamp is not None:
+        raise Conflict(f"{change.key!r} exists already")
+
+    if isinstance(change, Remove):
+        remove_at(folder, name)
+    else:
+        write_at(folder, name, change.value.dump().encode())
+
+    os.fsync(folder)

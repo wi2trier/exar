@@ -393,6 +393,28 @@ async def test_a_file_changed_during_approval_is_not_overwritten(
     assert (tmp_path / "a.md").read_text() == "changed meanwhile"
 
 
+async def test_a_folder_replaced_during_approval_is_a_conflict(tmp_path: Path) -> None:
+    (tmp_path / "dir").mkdir()
+    (tmp_path / "dir" / "a.md").write_text("reviewed")
+    (tmp_path / "elsewhere").mkdir()
+    memory = Mounted(mounts=[Mount(source=tmp_path, target="/notes", write="ask")])
+
+    async def approve(action: Action) -> bool:
+        (tmp_path / "dir" / "a.md").unlink()
+        (tmp_path / "dir").rmdir()
+        (tmp_path / "dir").symlink_to(tmp_path / "elsewhere")
+
+        return True
+
+    async def write(_: None) -> None:
+        await memory.write([note("/notes/dir/a.md", "new")])
+
+    with pytest.raises(Conflict):
+        await run(write, None, RunConfig(policy=allow_all, approve=approve))
+
+    assert list((tmp_path / "elsewhere").iterdir()) == []
+
+
 async def test_mounted_files_change_one_by_one(tmp_path: Path) -> None:
     memory = Mounted(mounts=[Mount(source=tmp_path, target="/notes", write="allow")])
 

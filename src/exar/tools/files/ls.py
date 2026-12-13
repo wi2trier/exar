@@ -5,7 +5,7 @@ from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from itertools import chain
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from stat import S_ISDIR
 from typing import Annotated, ClassVar
 
@@ -118,10 +118,10 @@ def _normalize_subdir(subdir: str | None) -> str | None:
 
 def _scoped_directory(
     mounts: Sequence[Mount], path: str | None
-) -> tuple[Sequence[Mount], tuple[tuple[Mount, Path], ...], str | None]:
+) -> tuple[Sequence[Mount], tuple[tuple[Mount, str], ...], str | None]:
     """Resolves a directory argument into the mounts a walk starts from.
 
-    Returns the mounts the prefix of the path narrows to, a pair of mount and folder for each that holds the directory,
+    Returns the mounts the prefix of the path narrows to, a pair of mount and local folder for each that holds the directory,
     and the directory in the canonical spelling its entries are named under.
     Resolving it once costs one fold and one stat for the whole call and bounds the walk to the subtree.
 
@@ -137,19 +137,20 @@ def _scoped_directory(
     if subdir is None:
         return (
             scoped,
-            tuple((mount, root) for mount in scoped if (root := mount.root()).is_dir()),
+            tuple((mount, "") for mount in scoped if mount.root().is_dir()),
             None,
         )
 
-    folders: list[tuple[Mount, Path]] = []
+    folders: list[tuple[Mount, str]] = []
     spelled = subdir
 
     for mount in scoped:
-        resolved = mount.canonical(subdir)
+        found = mount.canonical(subdir)
+        status = None if found is None else mount.stat(found)
 
-        if resolved is not None and resolved[1].is_dir():
-            spelled, folder = resolved
-            folders.append((mount, folder))
+        if found is not None and status is not None and S_ISDIR(status.st_mode):
+            spelled = found
+            folders.append((mount, found))
 
     if not folders:
         names = targets(scoped)
@@ -180,7 +181,7 @@ def _empty_message(noun: str, mounts: Sequence[Mount], subdir: str | None, /) ->
 
 
 def _walk_entries(
-    folders: tuple[tuple[Mount, Path], ...], pattern: str | None, *, include_dirs: bool
+    folders: tuple[tuple[Mount, str], ...], pattern: str | None, *, include_dirs: bool
 ) -> Iterator[tuple[Mount, str, os.stat_result]]:
     """The entries below folders by mount, path local to the mount, and own stat, see `exar.memory.Mount.walk`."""
     for mount, folder in folders:
@@ -229,7 +230,7 @@ class Ls(ToolConfig[ToolResult[list[DocumentSummary]]]):
 
     def _scan(
         self,
-        folders: tuple[tuple[Mount, Path], ...],
+        folders: tuple[tuple[Mount, str], ...],
         patterns: list[str] | None,
         subdir: str | None,
         max_depth: int | None,

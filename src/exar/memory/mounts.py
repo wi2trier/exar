@@ -9,27 +9,29 @@ What spans mounts is a function over a sequence of them, so the same list serves
 A tool takes `Mounts`, a sequence or a function of the run that returns one when the tool is called (`current`).
 The functions `render` and `strip` map between an address and a path local to a target, for a host that addresses folders it mounts for no tool.
 A remote store is mirrored into a local folder by the host, so every mount is a folder on disk.
+A host that changes files itself opens folders with `open_folder` and `open_parent`, which follow no symlink, and writes and removes in them with `write_at` and `remove_at`.
 """
 
 import errno
 import os
+import shutil
 from collections.abc import Callable, Generator, Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from stat import S_ISDIR, S_ISLNK, S_ISREG
-from typing import BinaryIO, Protocol
+from stat import S_IMODE, S_ISDIR, S_ISLNK, S_ISREG
+from typing import BinaryIO
 
 from pydantic.json_schema import SkipJsonSchema
 
+from .._shared.files import partial_name
 from ..schema import serializable
 from ..text import nfc
 from ..typing import Decision
 
 __all__ = [
     "MAX_FILE_BYTES",
-    "Listdir",
     "Mount",
     "Mounts",
     "anchored",
@@ -37,18 +39,21 @@ __all__ = [
     "check_pattern",
     "claim",
     "current",
-    "entry_stat",
     "fold",
     "folds_case",
-    "list_names",
     "narrow",
     "open_beneath",
+    "open_folder",
+    "open_parent",
+    "remove_at",
     "render",
     "resolve",
-    "respell",
     "strip",
     "targets",
+    "write_at",
 ]
+
+_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 MAX_FILE_BYTES = 8 * 1024**2
 """Largest file of a mount that a memory reads as a document and a search scans."""
@@ -124,11 +129,30 @@ class Mount:
         """Whether a local path is skipped unless the tools are asked to include what is ignored."""
         return _within(self.hidden, local)
 
-    def canonical(
-        self, local: str, listdir: Listdir | None = None, /
-    ) -> tuple[str, Path] | None:
-        """The spelling of a local path as the folder holds it and its file, see the function `canonical`."""
-        return canonical(self.root(), local, listdir)
+    def canonical(self, local: str, /) -> str | None:
+        """The spelling of a local path as the folder holds it, see the function `canonical`."""
+        return canonical(self.root(), local)
+
+    def stat(self, local: str = "", /) -> os.stat_result | None:
+        """The own stat of a local path, the folder itself by default, read through no symlink, or `None` when it names no addressable entry, a symlink counting as absent."""
+        try:
+            if not local:
+                return os.stat(self.root())
+
+            with open_parent(self.root(), local) as (folder, name):
+                status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        except OSError:
+            return None
+
+        return None if S_ISLNK(status.st_mode) else status
+
+    def listdir(self, local: str = "", /) -> list[str]:
+        """The names in a folder of the mount, none when it cannot be listed."""
+        try:
+            with open_folder(self.root(), local) as folder:
+                return os.listdir(folder)
+        except OSError:
+            return []
 
     def read_bytes(
         self, local: str, check: Callable[[int], None] | None = None, /
@@ -149,65 +173,82 @@ class Mount:
 
     def walk(
         self,
-        folder: Path,
+        local: str = "",
         pattern: str | None = None,
         /,
         *,
         dirs: bool = False,
         prune: Callable[[str], bool] | None = None,
     ) -> Iterator[tuple[str, os.stat_result]]:
-        """The entries below a folder of the mount by path local to it and own stat, in path order.
+        """The entries below a folder of the mount, the folder itself by default, by path local to the mount and own stat, in path order.
 
         The files are listed, and the folders with `dirs`, without those that the mount excludes and without symlinks,
         since a symlink is an alias for a file that the mount was never asked about.
         The stat is handed on because the size and date of a listing come off exactly that stat.
         A directory matching `prune` can itself be listed with `dirs`, but is never entered.
         A pattern is a glob with `{a,b}` alternatives that matches at any depth like `Path.rglob`, see `anchored`, matched against the paths relative to the folder.
-        The walk never leaves the folder nor follows a symlink, so no pattern reaches an entry outside the mount,
-        and one that is absolute or has a `..` segment matches nothing, which `check_pattern` refuses up front.
+        Every folder is opened relative to the one above it without following a symlink, so the walk never leaves the mount, even if a folder is swapped meanwhile,
+        and a pattern that is absolute or has a `..` segment matches nothing, which `check_pattern` refuses up front.
         """
         globs = (
             None
             if pattern is None
             else [anchored(glob, deep=True) for glob in _alternatives(pattern)]
         )
-        base = self.root()
         found: list[tuple[str, os.stat_result]] = []
 
-        for directory, folders, files in folder.walk():
-            relative = _prefix(directory.relative_to(folder))
-            local_dir = _prefix(directory.relative_to(base))
+        def scan(folder: int, relative: str, /) -> None:
+            try:
+                names = os.listdir(folder)
+            except OSError:
+                return
 
-            entries = (*folders, *files) if dirs else files
-            folders[:] = [
-                name
-                for name in folders
-                if not _matched(self.exclude, PurePosixPath(local_dir + name))
-                and not (prune and prune(local_dir + name))
-            ]
-
-            for name in entries:
-                if globs is not None and not any(
-                    PurePosixPath(relative + name).full_match(glob) for glob in globs
-                ):
-                    continue
-
-                status = entry_stat(directory / name)
-
-                if status is None:
+            for name in names:
+                try:
+                    status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+                except OSError:
                     continue
 
                 is_dir = S_ISDIR(status.st_mode)
 
-                if (is_dir and not dirs) or (
-                    not is_dir and not S_ISREG(status.st_mode)
+                if not (is_dir or S_ISREG(status.st_mode)):
+                    continue
+
+                path = relative + name
+                entry = f"{_prefix(local)}{path}"
+
+                if (
+                    (dirs or not is_dir)
+                    and (
+                        globs is None
+                        or any(PurePosixPath(path).full_match(glob) for glob in globs)
+                    )
+                    and not self.excludes(entry)
+                ):
+                    found.append((entry, status))
+
+                if (
+                    not is_dir
+                    or _matched(self.exclude, PurePosixPath(entry))
+                    or (prune and prune(entry))
                 ):
                     continue
 
-                local = local_dir + name
+                try:
+                    below = os.open(name, _FLAGS | os.O_DIRECTORY, dir_fd=folder)
+                except OSError:
+                    continue
 
-                if not self.excludes(local):
-                    found.append((local, status))
+                try:
+                    scan(below, f"{path}/")
+                finally:
+                    os.close(below)
+
+        try:
+            with open_folder(self.root(), local) as folder:
+                scan(folder, "")
+        except OSError:
+            return
 
         yield from sorted(found, key=lambda entry: entry[0].split("/"))
 
@@ -227,9 +268,9 @@ def current(mounts: Mounts, /) -> Sequence[Mount]:
     return mounts if isinstance(mounts, Sequence) else mounts()
 
 
-def _prefix(relative: Path, /) -> str:
-    """The POSIX spelling of a relative folder that a name is appended to, empty for the folder itself."""
-    return "" if relative == Path() else f"{relative.as_posix()}/"
+def _prefix(local: str, /) -> str:
+    """The folder that a name is appended to, empty for the mount itself."""
+    return f"{local}/" if local else ""
 
 
 def check_pattern(pattern: str | None, /) -> None:
@@ -417,22 +458,6 @@ def _within(patterns: Sequence[str], local: str, /) -> bool:
     )
 
 
-def entry_stat(path: Path, /) -> os.stat_result | None:
-    """The own stat of a path, or `None` when it names no addressable entry, a symlink counting as absent."""
-    try:
-        status = path.lstat()
-    except OSError:
-        return None
-
-    return None if S_ISLNK(status.st_mode) else status
-
-
-class Listdir(Protocol):
-    """Lists the names in a folder, which `respell` takes so that a caller can cache them."""
-
-    def __call__(self, folder: Path, /) -> Sequence[str]: ...
-
-
 def fold(name: str, /) -> str:
     return nfc(name).casefold()
 
@@ -484,45 +509,15 @@ def folds_case(directory: Path, /) -> bool:
     return False
 
 
-def list_names(directory: Path, /) -> Sequence[str]:
-    """The names in a folder, none when it cannot be listed."""
-    try:
-        return [entry.name for entry in directory.iterdir()]
-    except OSError:
-        return ()
+def canonical(root: Path, local: str, /) -> str | None:
+    """The spelling of a local path as the disk holds it, the one place where a spelling becomes an identity.
 
-
-def respell(root: Path, local: str, listdir: Listdir | None = None, /) -> str:
-    """A local path with each existing segment spelled the way the disk spells it.
-
-    On a case-insensitive file system `A.md` opens `a.md`, so a path spelled differently would otherwise become a second name for one file,
-    and a glob would be asked about a name that the file does not have.
-    A missing segment keeps its spelling, and so does every path on a case-sensitive file system.
-    """
-    if not local or not folds_case(root):
-        return local
-
-    listdir = listdir or list_names
-    spelled = PurePosixPath()
-
-    for part in PurePosixPath(local).parts:
-        key = fold(part)
-        spelled /= next(
-            (name for name in listdir(root / spelled) if fold(name) == key), part
-        )
-
-    return str(spelled)
-
-
-def canonical(
-    root: Path, local: str, listdir: Listdir | None = None, /
-) -> tuple[str, Path] | None:
-    """The spelling of a local path as the disk holds it, and its file, the one place where a spelling becomes an identity.
-
-    `..` segments are folded away and each existing segment is respelled,
-    so the name that a glob is asked about is the file that the operation would touch.
+    `..` segments are folded away and each existing segment is respelled on a file system that folds case,
+    since `A.md` opens `a.md` there, so the name that a glob is asked about is the file that the operation would touch.
+    A missing segment keeps its spelling, so does every segment of a folder that is missing itself.
     It is `None` if the path leaves the folder, is the folder itself, which names no entry,
     or passes through a symlink, which is an alias that the mount was never asked about and is never followed.
+    Every folder is opened relative to the one above it, so no symlink is followed, not even one swapped in meanwhile.
     """
     root = root.resolve()
     absolute = Path(os.path.normpath(root / local))
@@ -530,23 +525,45 @@ def canonical(
     if not absolute.is_relative_to(root) or absolute == root:
         return None
 
-    spelled = respell(root, absolute.relative_to(root).as_posix(), listdir)
-    current = root
+    parts = absolute.relative_to(root).parts
+    folds = folds_case(root)
+    spelled: list[str] = []
 
-    for part in PurePosixPath(spelled).parts:
-        current /= part
+    try:
+        folder = os.open(root, _FLAGS | os.O_DIRECTORY)
+    except FileNotFoundError:
+        return "/".join(parts)
 
-        try:
-            status = current.lstat()
-        except FileNotFoundError:
-            break
-        except OSError:
-            return None
+    try:
+        for index, part in enumerate(parts):
+            if folds:
+                key = fold(part)
+                part = next(
+                    (name for name in os.listdir(folder) if fold(name) == key), part
+                )
 
-        if S_ISLNK(status.st_mode):
-            return None
+            spelled.append(part)
 
-    return spelled, root / spelled
+            try:
+                status = os.stat(part, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                spelled.extend(parts[index + 1 :])
+
+                break
+
+            if S_ISLNK(status.st_mode):
+                return None
+
+            if index + 1 < len(parts):
+                below = os.open(part, _FLAGS | os.O_DIRECTORY, dir_fd=folder)
+                os.close(folder)
+                folder = below
+    except OSError:
+        return None
+    finally:
+        os.close(folder)
+
+    return "/".join(spelled)
 
 
 def open_beneath(root: Path, local: str, /) -> BinaryIO:
@@ -587,32 +604,111 @@ def open_beneath(root: Path, local: str, /) -> BinaryIO:
 
 
 @contextmanager
-def open_parent(
-    root: Path, local: str, /, *, create: bool = False
-) -> Generator[tuple[int, str]]:
-    """Opens the parent of a local path without following its directory symlinks."""
+def open_folder(
+    root: Path, local: str = "", /, *, create: bool = False
+) -> Generator[int]:
+    """Opens the folder at a local path, the folder itself by default, without following its directory symlinks.
+
+    Raises:
+        OSError: If a segment is missing, no folder, or a symlink (`ELOOP`), or the path leaves the folder (`EINVAL`).
+    """
     parts = PurePosixPath(local).parts
 
-    if not parts or any(part in ("/", ".", "..") for part in parts):
+    if any(part in ("/", ".", "..") for part in parts):
         raise OSError(
-            errno.EINVAL, "The path does not name a file below the folder", local
+            errno.EINVAL, "The path does not name a folder below the folder", local
         )
 
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
-    folder = os.open(root, flags | os.O_DIRECTORY)
+    folder = os.open(root, _FLAGS | os.O_DIRECTORY)
 
     try:
-        for part in parts[:-1]:
+        for part in parts:
             if create:
                 try:
                     os.mkdir(part, dir_fd=folder)
                 except FileExistsError:
                     pass
 
-            below = os.open(part, flags | os.O_DIRECTORY, dir_fd=folder)
+            below = os.open(part, _FLAGS | os.O_DIRECTORY, dir_fd=folder)
             os.close(folder)
             folder = below
 
-        yield folder, parts[-1]
+        yield folder
     finally:
         os.close(folder)
+
+
+@contextmanager
+def open_parent(
+    root: Path, local: str, /, *, create: bool = False
+) -> Generator[tuple[int, str]]:
+    """Opens the parent of a local path without following its directory symlinks, with the name of the path in it."""
+    parts = PurePosixPath(local).parts
+
+    if not parts or any(part in ("/", "..") for part in parts):
+        raise OSError(
+            errno.EINVAL, "The path does not name a file below the folder", local
+        )
+
+    with open_folder(root, "/".join(parts[:-1]), create=create) as folder:
+        yield folder, parts[-1]
+
+
+def write_at(folder: int, name: str, data: bytes, /) -> None:
+    """Replaces or creates a file of an open folder durably and atomically through a partial file, which `is_partial` recognizes if an interruption leaves it.
+
+    A regular file at the name keeps its permissions and a symlink is replaced rather than written through.
+    The caller syncs the folder with `os.fsync` once it has changed everything it needs to.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as root, open_folder(Path(root)) as folder:
+        ...     write_at(folder, "a.txt", b"hi")
+        ...     write_at(folder, "a.txt", b"ho")
+        ...     os.listdir(folder), Path(root, "a.txt").read_bytes()
+        (['a.txt'], b'ho')
+    """
+    try:
+        status = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        mode = None
+    else:
+        mode = S_IMODE(status.st_mode) if S_ISREG(status.st_mode) else None
+
+    partial = partial_name()
+    descriptor = os.open(
+        partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=folder
+    )
+
+    try:
+        with os.fdopen(descriptor, "wb") as file:
+            if mode is not None:
+                os.fchmod(file.fileno(), mode)
+
+            _ = file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+
+        os.rename(partial, name, src_dir_fd=folder, dst_dir_fd=folder)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(partial, dir_fd=folder)
+
+
+def remove_at(folder: int, name: str, /) -> None:
+    """Removes a file, a symlink, or a whole tree of an open folder, tolerating its absence and following no symlink.
+
+    Examples:
+        >>> import tempfile
+        >>> with tempfile.TemporaryDirectory() as root, open_folder(Path(root)) as folder:
+        ...     os.mkdir("d", dir_fd=folder)
+        ...     remove_at(folder, "d")
+        ...     remove_at(folder, "d")
+        ...     os.listdir(folder)
+        []
+    """
+    with suppress(FileNotFoundError):
+        if S_ISDIR(os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode):
+            shutil.rmtree(name, dir_fd=folder)
+        else:
+            os.unlink(name, dir_fd=folder)

@@ -8,10 +8,11 @@ from pathlib import PurePosixPath
 from threading import Lock
 
 import polars as pl
+import polars.selectors as cs
 
 from ..._shared.bounded import zip_size
 from ...errors import Retry
-from ...memory.mounts import Mount, entry_stat
+from ...memory.mounts import Mount
 from ..common import check_read_budget, read_bytes_or_retry, read_text_or_retry
 from ..formats import DELIMITERS
 from .result import HeaderGuess, QueriedTable, TextColumn
@@ -134,7 +135,7 @@ _COERCIONS = (
 
 def _text(name: str) -> pl.Expr:
     """Address a text column with its surrounding whitespace dropped."""
-    return pl.col(name).str.strip_chars()
+    return cs.by_name(name).str.strip_chars()
 
 
 def _filled(text: pl.Expr) -> pl.Expr:
@@ -442,18 +443,26 @@ def _labelled(columns: Sequence[str], header: pl.DataFrame) -> tuple[str | None,
     )
 
 
-def _distinct(names: Sequence[str]) -> tuple[str, ...]:
-    """Suffix a repeated name the way Polars does for a CSV header.
+def _distinct(labels: Sequence[str | None]) -> tuple[str, ...]:
+    """Name blank and duplicate columns without taking another column's name.
 
     >>> _distinct(["a", "b", "a"])
     ('a', 'b', 'a_duplicated_0')
+    >>> _distinct([None, "__UNNAMED__0", "__UNNAMED__0_duplicated_0"])
+    ('__UNNAMED__0_duplicated_1', '__UNNAMED__0', '__UNNAMED__0_duplicated_0')
     """
-    seen: Counter[str] = Counter()
-    distinct: list[str] = []
+    reserved = set(labels)
+    distinct: dict[str, None] = {}
 
-    for name in names:
-        distinct.append(f"{name}_duplicated_{seen[name] - 1}" if seen[name] else name)
-        seen[name] += 1
+    for i, label in enumerate(labels):
+        name = base = label or f"{_UNNAMED_EXCEL}{i}"
+        suffix = 0
+
+        while name in distinct or (name != label and name in reserved):
+            name = f"{base}_duplicated_{suffix}"
+            suffix += 1
+
+        distinct[name] = None
 
     return tuple(distinct)
 
@@ -465,11 +474,11 @@ def _rehead(source: Source, above: int, below: int) -> Source:
     delimited file count rows alike, as the sample shows them: the loaded
     header first, an empty spreadsheet row not at all.
     """
-    if not above and not below:
+    if not above and not below and all(source.labels):
         return source
 
     frame = source.frame
-    columns = source.columns
+    labels = source.labels
 
     if above:
         cells = frame.slice(above - 1, 1).select(pl.all().cast(pl.String)).collect()
@@ -479,11 +488,11 @@ def _rehead(source: Source, above: int, below: int) -> Source:
                 f"skip_above_header={above} skips every row of '{source.file_path}'"
             )
 
-        labels = [_label(cell) for cell in cells.row(0)]
-        names = _distinct(
-            [label or f"{_UNNAMED_EXCEL}{i}" for i, label in enumerate(labels)]
-        )
-        frame = frame.rename(dict(zip(columns, names, strict=True)))
+        labels = tuple(_label(cell) for cell in cells.row(0))
+
+    if above or not all(labels):
+        names = _distinct(labels)
+        frame = frame.rename(dict(zip(source.columns, names, strict=True)))
         source = replace(
             source,
             labels=tuple(
@@ -740,7 +749,7 @@ def open_source(
 
     The modification time, change time, size, and inode key the reuse, so a replaced file or changed permissions load again, and a file that is gone meanwhile is refused with `Retry`.
     """
-    status = entry_stat(mount.root() / local)
+    status = mount.stat(local)
 
     if status is None:
         raise Retry(f"'{file_path}' cannot be read.")

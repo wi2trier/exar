@@ -64,7 +64,7 @@ def test_mounts_include_exclude_hidden(tmp_path: Path) -> None:
     )
 
     assert mount.excludes("docs/b.txt") and not mount.excludes("docs/a.md")
-    assert [local for local, _ in mount.walk(tmp_path)] == ["docs/a.md"]
+    assert [local for local, _ in mount.walk()] == ["docs/a.md"]
 
 
 async def test_grep(tmp_path: Path) -> None:
@@ -377,14 +377,19 @@ def test_symlinks_and_special_files_are_never_followed(tmp_path: Path) -> None:
     (root / "via").symlink_to(root / "dir")
     os.mkfifo(root / "pipe")
 
-    assert canonical(root, "dir/../dir/a.md") == (
-        "dir/a.md",
-        root.resolve() / "dir/a.md",
-    )
+    assert canonical(root, "dir/../dir/a.md") == "dir/a.md"
     assert canonical(root, "link.md") is None
     assert canonical(root, "inner.md") is None
     assert canonical(root, "via/a.md") is None
-    assert canonical(root, "new/b.md") is not None
+    assert canonical(root, "new/b.md") == "new/b.md"
+    assert canonical(root / "absent", "new/b.md") == "new/b.md"
+
+    mount = Mount(source=root)
+
+    assert mount.stat("dir/a.md") is not None
+    assert mount.stat("link.md") is None
+    assert mount.stat("via/a.md") is None
+    assert mount.listdir("via") == []
 
     with open_beneath(root, "dir/a.md") as file:
         assert file.read() == b"a"
@@ -411,10 +416,10 @@ async def test_listing_never_leaves_the_mount(tmp_path: Path) -> None:
     (root / "via").symlink_to(root / "dir")
     [mount] = mounts((root, ""))
 
-    assert [local for local, _ in mount.walk(root.resolve(), "*/*.md")] == ["dir/a.md"]
+    assert [local for local, _ in mount.walk("", "*/*.md")] == ["dir/a.md"]
 
     for escape in ("../outside/*", "/etc/*"):
-        assert list(mount.walk(root.resolve(), escape)) == []
+        assert list(mount.walk("", escape)) == []
 
         with pytest.raises(Retry, match="must be relative"):
             await Ls(mounts=[mount]).run(patterns=[escape])

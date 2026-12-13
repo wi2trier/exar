@@ -5,7 +5,6 @@ with the wording a host can extend through a `Hint`.
 """
 
 from collections.abc import Callable, Sequence
-from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from types import TracebackType
 from typing import Annotated, Literal, Protocol
@@ -15,7 +14,7 @@ from anyio.lowlevel import RunVar
 from pydantic import Field
 
 from ..errors import Retry
-from ..memory.mounts import Mount, entry_stat, resolve, targets
+from ..memory.mounts import Mount, resolve, targets
 from ..text import (
     MAX_BYTES_PER_CHAR,
     NOT_TEXT_REASON,
@@ -191,21 +190,18 @@ def workspace_root_hint(mounts: Sequence[Mount], file_path: str, /) -> str:
     return f" This tool addresses {', '.join(names)}; give the full path, leading with one of them."
 
 
-def near_miss_hint(absolute: Path, /) -> str:
-    """Names the sibling that a missed path almost matched, compared case-folded and in Unicode NFC.
+def near_miss_hint(mount: Mount, local: str, /) -> str:
+    """Names the sibling that a missed local path almost matched, compared case-folded and in Unicode NFC.
 
     A refusal of a path copied from a listing one step earlier is otherwise unactionable.
     """
-    target = nfc(absolute.name).casefold()
-
-    try:
-        siblings = sorted(
-            name
-            for path in absolute.parent.iterdir()
-            if (name := path.name) != absolute.name and nfc(name).casefold() == target
-        )
-    except OSError:
-        return ""
+    folder, _, name = local.rpartition("/")
+    target = nfc(name).casefold()
+    siblings = sorted(
+        sibling
+        for sibling in mount.listdir(folder)
+        if sibling != name and nfc(sibling).casefold() == target
+    )
 
     if not siblings:
         return ""
@@ -231,8 +227,8 @@ def refuse_nul(path: str, /) -> None:
 
 def resolve_file_or_retry(
     mounts: Sequence[Mount], file_path: str, hint: Hint = no_hint
-) -> tuple[Mount, str, Path]:
-    """The mount, canonical local path, and file of a path to an existing file, or a correctable refusal.
+) -> tuple[Mount, str]:
+    """The mount and canonical local path of a path to an existing file, or a correctable refusal.
 
     The globs of the mount are asked about the canonical path and not the spelling the caller sent,
     so no alias, such as `a/../b.md` or a symlink, reaches a file that the mount excludes.
@@ -247,10 +243,10 @@ def resolve_file_or_retry(
     found = None if resolved is None else resolved[0].canonical(resolved[1])
     accessible = (
         None
-        if resolved is None or found is None or resolved[0].excludes(found[0])
-        else (resolved[0], *found)
+        if resolved is None or found is None or resolved[0].excludes(found)
+        else (resolved[0], found)
     )
-    status = entry_stat(accessible[2]) if accessible is not None else None
+    status = accessible[0].stat(accessible[1]) if accessible is not None else None
 
     if status is not None and S_ISDIR(status.st_mode):
         raise Retry(
@@ -261,7 +257,7 @@ def resolve_file_or_retry(
         extra = (
             workspace_root_hint(mounts, file_path)
             if accessible is None
-            else near_miss_hint(accessible[2])
+            else near_miss_hint(accessible[0], accessible[1])
         )
 
         raise Retry(f"'{file_path}' not found.{extra}")

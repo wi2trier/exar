@@ -125,6 +125,17 @@ async def test_table_guesses_the_header_rows_above_a_blank_header_cell(
     )
 
 
+async def test_table_queries_blank_and_literal_headers(tmp_path: Path) -> None:
+    (tmp_path / "a.csv").write_text("a,,*,^.*$\n1,2,3,4\n")
+    tool = table(tmp_path)
+    result = await tool.run(["a.csv"], ['SELECT __UNNAMED__1, "*", "^.*$" FROM t'])
+
+    assert ok(result.data[0]).rows == (("2", "3", "4"),)
+
+    with pytest.raises(Retry, match=r'__UNNAMED__1, "\*"'):
+        await tool.run(["a.csv"], ["SELECT missing FROM t"])
+
+
 async def test_table_quotes_hints_by_the_tokens_of_the_query(tmp_path: Path) -> None:
     (tmp_path / "a.csv").write_text("Menge (kg),id\n1,2\n")
     tool = table(tmp_path)

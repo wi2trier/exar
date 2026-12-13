@@ -16,7 +16,7 @@ _BARE_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 def _double_quoted(name: str) -> str:
-    """Spell a name as a quoted identifier, whose own quotes are doubled."""
+    """Spell a literal SQL identifier, doubling embedded quotes."""
     escaped = name.replace('"', '""')
 
     return f'"{escaped}"'
@@ -34,6 +34,12 @@ def _quoted(name: str) -> str:
     'amount'
     >>> _quoted("Zulaufmenge (D)")
     '"Zulaufmenge (D)"'
+    >>> _quoted('a"b')
+    '"a""b"'
+    >>> _quoted("*")
+    '"*"'
+    >>> _quoted("")
+    '""'
     """
     return name if _BARE_IDENTIFIER.fullmatch(name) else _double_quoted(name)
 

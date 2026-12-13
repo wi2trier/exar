@@ -265,9 +265,7 @@ class View(ToolConfig[ToolResult[BatchData[BinaryReadResult]]]):
         ) -> ToolResult[BinaryReadResult]:
             media_type = media_types[item.key]
             cap = None if self.max_images is None else share.of(self.max_images)
-            mount, local, _absolute = resolve_file_or_retry(
-                mounts, item.file_path, self.hint
-            )
+            mount, local = resolve_file_or_retry(mounts, item.file_path, self.hint)
             canonical = mount.render(local)
 
             if media_type is None:

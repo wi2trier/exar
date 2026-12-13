@@ -216,7 +216,7 @@ class Table(ToolConfig[ToolResult[BatchData[TableResult]]]):
             resolved: list[tuple[str, Mount, str]] = []
 
             for path in file_paths:
-                mount, local, _absolute = resolve_file_or_retry(mounts, path, self.hint)
+                mount, local = resolve_file_or_retry(mounts, path, self.hint)
 
                 if Path(path).suffix.lower() not in TABULAR_SUFFIXES:
                     raise Retry(
@@ -258,7 +258,9 @@ class Table(ToolConfig[ToolResult[BatchData[TableResult]]]):
             batch = QueryBatch(
                 frames=frames,
                 sources=sources,
-                limit=self.preview_rows if queries is None else min(limit, self.max_rows),
+                limit=self.preview_rows
+                if queries is None
+                else min(limit, self.max_rows),
                 max_cell_chars=self.max_cell_chars,
                 full_lines=full_lines,
                 max_named_columns=self.max_named_columns,

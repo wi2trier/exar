@@ -284,7 +284,7 @@ class Grep(ToolConfig[ToolResult[list[GrepMatch]]]):
         skipped = 0
 
         for local, status in mount.walk(
-            mount.root(), glob, dirs=ignoring, prune=hidden if ignoring else None
+            "", glob, dirs=ignoring, prune=hidden if ignoring else None
         ):
             if ignoring and hidden(local):
                 skipped += 1

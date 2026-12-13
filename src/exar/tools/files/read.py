@@ -160,9 +160,7 @@ class Read(ToolConfig[ToolResult[BatchData[DocumentRange]]]):
         max_chars: int,
     ) -> ToolResult[DocumentRange]:
         """Decodes the file and renders the requested window of lines."""
-        mount, local, _absolute = resolve_file_or_retry(
-            mounts, item.file_path, self.hint
-        )
+        mount, local = resolve_file_or_retry(mounts, item.file_path, self.hint)
         # Reported as the document is named, which a client keys its coverage by.
         file_path = mount.render(local)
         hint = self.hint("binary", file_path)
