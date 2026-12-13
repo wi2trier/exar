@@ -460,7 +460,7 @@ class EffectGate[D](AbstractCapability[D]):
                 },
             )
             for tool_def in tool_defs
-            if policy(definition_action(tool_def)) != "deny"
+            if policy(definition_action(tool_def)) in ("allow", "ask")
         ]
 
     @override
@@ -473,14 +473,16 @@ class EffectGate[D](AbstractCapability[D]):
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
         match self._policy(ctx)(definition_action(tool_def, args)):
-            case "deny":
+            case "allow":
+                return args
+            case "ask" if ctx.tool_call_approved:
+                return args
+            case "ask":
+                raise ApprovalRequired
+            case _:
                 raise SkipToolExecution(
                     ToolDenied(f"The policy denied the call of {tool_def.name!r}.")
                 )
-            case "ask" if not ctx.tool_call_approved:
-                raise ApprovalRequired
-            case _:
-                return args
 
 
 @dataclass

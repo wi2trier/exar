@@ -97,7 +97,7 @@ class Effect:
                 return self.read
             case "write":
                 return self.write
-            case "execute":
+            case _:
                 return self.execute
 
 
@@ -111,13 +111,13 @@ class Rules:
         default: Decision for names without a rule.
 
     Examples:
-        >>> policy = Rules(by_name={"delete": "ask"})
+        >>> policy = Rules(by_name={"delete": "ask"}, default="allow")
         >>> policy(Action(kind="tool", name="delete", effect="write")), policy(Action(kind="tool", name="read", effect="read"))
         ('ask', 'allow')
     """
 
     by_name: Mapping[str, Decision]
-    default: Decision = "allow"
+    default: Decision
 
     def __call__(self, action: Action, /) -> Decision:
         return self.by_name.get(action.name, self.default)
@@ -126,13 +126,16 @@ class Rules:
 @serializable
 @dataclass(slots=True, frozen=True, kw_only=True)
 class Strictest:
-    """Combines policies into the strictest of their decisions, `"allow"` without policies.
+    """Combines policies into the strictest of their decisions.
 
     Args:
-        policies: Policies to combine.
+        policies: Policies to combine, at least one.
+
+    Raises:
+        ValueError: If there are no policies.
 
     Examples:
-        >>> policy = Strictest(policies=(Effect(), Rules(by_name={"rm": "deny"})))
+        >>> policy = Strictest(policies=(Effect(), Rules(by_name={"rm": "deny"}, default="allow")))
         >>> policy(Action(kind="tool", name="ls", effect="read")), policy(Action(kind="tool", name="cp", effect="write"))
         ('allow', 'ask')
         >>> policy(Action(kind="tool", name="rm", effect="write"))
@@ -141,10 +144,12 @@ class Strictest:
 
     policies: Sequence[AnyPolicy]
 
+    def __post_init__(self) -> None:
+        if not self.policies:
+            raise ValueError("Strictest needs at least one policy")
+
     def __call__(self, action: Action, /) -> Decision:
-        return SEVERITY[
-            max((SEVERITY.index(policy(action)) for policy in self.policies), default=0)
-        ]
+        return SEVERITY[max(SEVERITY.index(policy(action)) for policy in self.policies)]
 
 
 POLICIES = Family("policy", (Effect, Rules, Strictest))

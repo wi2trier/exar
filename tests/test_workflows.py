@@ -119,7 +119,11 @@ def test_nested_trace_policy_and_limits() -> None:
         run_sync(pipeline, 8, RunConfig(policy=allow_all, max_depth=1))
 
     with pytest.raises(Refused, match="denied agent 'triple'"):
-        run_sync(pipeline, 8, RunConfig(policy=Rules(by_name={"triple": "ask"})))
+        run_sync(
+            pipeline,
+            8,
+            RunConfig(policy=Rules(by_name={"triple": "ask"}, default="allow")),
+        )
 
     asked: list[Action] = []
 

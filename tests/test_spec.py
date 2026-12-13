@@ -89,7 +89,11 @@ def spec_file(tmp_path: Path) -> Path:
                     },
                     {"kind": "web_fetch", "client": "web", "session": "run"},
                 ],
-                "policy": {"kind": "rules", "by_name": {"rejecter": "deny"}},
+                "policy": {
+                    "kind": "rules",
+                    "by_name": {"rejecter": "deny"},
+                    "default": "allow",
+                },
                 "max_depth": 3,
             }
         )
@@ -133,7 +137,7 @@ async def test_build(tmp_path: Path) -> None:
         "crm_select",
         "web_fetch",
     ]
-    assert app.config.policy == Rules(by_name={"rejecter": "deny"})
+    assert app.config.policy == Rules(by_name={"rejecter": "deny"}, default="allow")
 
     trace = await run(app.workflows["pipeline"], Review(), app.config)
 

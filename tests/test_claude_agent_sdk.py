@@ -1,17 +1,25 @@
+from pathlib import Path
+from typing import Any
+
 import pytest
-from claude_agent_sdk import (
-    ClaudeAgentOptions,
-    PermissionResultAllow,
-    PermissionResultDeny,
-    ToolPermissionContext,
-)
+from claude_agent_sdk import HookContext, HookInput
+from claude_agent_sdk.types import HookJSONOutput
 from mcp import Client
 from mcp.types import ImageContent, TextContent
 from pydantic import TypeAdapter
 
 from exar import policy
 from exar.agents import run
-from exar.claude_agent_sdk import ClaudeAgent, can_use_tool, tools
+from exar.claude_agent_sdk import (
+    ClaudeAgent,
+    HttpServer,
+    Sandbox,
+    SseServer,
+    StdioServer,
+    Subagent,
+    policy_hook,
+    tools,
+)
 from exar.errors import Retry
 from exar.tools import effect
 from exar.typing import Action, Effect, File, RunConfig, ToolResult
@@ -41,6 +49,30 @@ async def look(name: str) -> object:
     )
 
 
+CONTEXT = HookContext(signal=None)
+
+
+def pre_tool_use(name: str, tool_input: dict[str, Any] | None = None, /) -> HookInput:
+    return {
+        "hook_event_name": "PreToolUse",
+        "session_id": "s",
+        "transcript_path": "",
+        "cwd": ".",
+        "tool_name": name,
+        "tool_input": tool_input or {},
+        "tool_use_id": "u",
+        "agent_id": "sub",
+        "agent_type": "helper",
+    }
+
+
+def verdict(output: HookJSONOutput, /) -> str:
+    specific = output.get("hookSpecificOutput")
+    assert specific is not None and specific["hookEventName"] == "PreToolUse"
+
+    return specific.get("permissionDecision", "")
+
+
 def text(content: object) -> str:
     assert isinstance(content, TextContent)
 
@@ -65,34 +97,28 @@ async def test_tools_serve_schema_and_retry() -> None:
 
 
 async def test_claude_agent_serves_its_tools_with_their_effects() -> None:
-    agent = ClaudeAgent(name="claude", servers={"notes": [search, save]})
+    agent = ClaudeAgent(name="claude", tools=[], servers={"notes": [search, save]})
     options = agent.session_options()
 
     assert isinstance(options.mcp_servers, dict) and set(options.mcp_servers) == {
         "notes"
     }
-    assert options.can_use_tool is not None
+    assert options.can_use_tool is None
     assert options.output_format is None
 
-    for bypass in (
-        ClaudeAgentOptions(allowed_tools=["Bash"]),
-        ClaudeAgentOptions(permission_mode="bypassPermissions"),
-    ):
-        with pytest.raises(ValueError, match="skip the policy"):
-            ClaudeAgent(name="claude", options=bypass)
-
     assert ClaudeAgent(
-        name="claude", output=TypeAdapter(list[int])
+        name="claude", tools=[], output=TypeAdapter(list[int])
     ).session_options().output_format == {
         "type": "json_schema",
         "schema": {"type": "array", "items": {"type": "integer"}},
     }
 
-    decide = options.can_use_tool
+    assert options.hooks is not None
+    decide = options.hooks["PreToolUse"][0].hooks[0]
 
-    async def decisions(task: object, /) -> list[object]:
+    async def decisions(task: object, /) -> list[str]:
         return [
-            await decide(f"mcp__notes__{name}", {}, ToolPermissionContext())
+            verdict(await decide(pre_tool_use(f"mcp__notes__{name}"), None, CONTEXT))
             for name in ("search", "save")
         ]
 
@@ -100,13 +126,76 @@ async def test_claude_agent_serves_its_tools_with_their_effects() -> None:
         decisions, None, RunConfig(policy=policy.Effect(write="deny", execute="allow"))
     )
 
-    assert [type(decision) for decision in trace.output] == [
-        PermissionResultAllow,
-        PermissionResultDeny,
-    ]
+    assert trace.output == ["allow", "deny"]
 
 
-async def test_can_use_tool_maps_the_policy_of_the_run() -> None:
+def test_claude_agent_options_never_approve_before_the_policy() -> None:
+    agent = ClaudeAgent(
+        name="claude",
+        model="sonnet",
+        tools=["Bash", "Read"],
+        cwd=Path("/work"),
+        sandbox=Sandbox(allowed_domains=["example.com"], read=["/usr"]),
+        subagents={
+            "helper": Subagent(description="Helps", prompt="Help", tools=["Read"])
+        },
+        mcp_servers={"git": StdioServer(command="git-mcp")},
+    )
+    options = agent.session_options()
+
+    assert options.permission_mode == "default"
+    assert options.setting_sources == []
+    assert options.strict_mcp_config
+    assert not options.allowed_tools
+    assert options.settings is None
+    assert not options.extra_args
+    assert options.skills is None
+    assert options.hooks is not None
+    assert [len(matcher.hooks) for matcher in options.hooks["PreToolUse"]] == [1]
+    assert options.hooks["PreToolUse"][0].on_failure == "block"
+    assert options.hooks["PreToolUse"][0].timeout == 660
+    assert options.tools == ["Bash", "Read"]
+    assert options.sandbox is not None
+    assert options.sandbox.get("autoAllowBashIfSandboxed") is False
+    assert options.sandbox.get("allowUnsandboxedCommands") is False
+    assert options.sandbox.get("network", {}).get("allowedDomains") == ["example.com"]
+    assert options.sandbox.get("filesystem", {}) == {
+        "denyRead": ["/"],
+        "allowRead": ["/work", "/usr"],
+        "allowWrite": [],
+    }
+    assert options.agents is not None
+    assert options.agents["helper"].permissionMode is None
+    assert options.agents["helper"].skills is None
+    assert options.agents["helper"].memory is None
+    assert options.agents["helper"].mcpServers is None
+    assert isinstance(options.mcp_servers, dict) and set(options.mcp_servers) == {"git"}
+
+    with pytest.raises(ValueError, match="served twice"):
+        ClaudeAgent(
+            name="claude",
+            tools=[],
+            servers={"git": [search]},
+            mcp_servers={"git": StdioServer(command="git-mcp")},
+        )
+
+
+def test_mcp_servers_convert_to_the_sdk_configurations() -> None:
+    assert StdioServer(command="git-mcp", args=["-v"]).config() == {
+        "type": "stdio",
+        "command": "git-mcp",
+        "args": ["-v"],
+        "env": {},
+    }
+    assert HttpServer(url="https://a.example", headers={"x": "1"}).config() == {
+        "type": "http",
+        "url": "https://a.example",
+        "headers": {"x": "1"},
+    }
+    assert SseServer(url="https://b.example").config()["type"] == "sse"
+
+
+async def test_policy_hook_maps_the_policy_of_the_run() -> None:
     asked: list[Action] = []
 
     async def approve(action: Action, /) -> bool:
@@ -114,14 +203,13 @@ async def test_can_use_tool_maps_the_policy_of_the_run() -> None:
 
         return action.name == "save"
 
-    effects: dict[str, Effect] = {"search": "read", "save": "write", "drop": "write"}
-    context = ToolPermissionContext()
-    decide = can_use_tool(effects)
+    effects: dict[str, Effect] = {"Read": "read", "save": "write", "drop": "write"}
+    decide = policy_hook(effects)
 
-    async def decisions(task: object, /) -> list[object]:
+    async def decisions(task: object, /) -> list[str]:
         return [
-            await decide(name, {"table": "notes"}, context)
-            for name in ("search", "save", "Bash", "drop")
+            verdict(await decide(pre_tool_use(name, {"table": "notes"}), None, CONTEXT))
+            for name in ("Read", "save", "Bash", "drop")
         ]
 
     trace = await run(
@@ -130,12 +218,7 @@ async def test_can_use_tool_maps_the_policy_of_the_run() -> None:
         RunConfig(policy=policy.Effect(write="ask", execute="deny"), approve=approve),
     )
 
-    assert [type(decision) for decision in trace.output] == [
-        PermissionResultAllow,
-        PermissionResultAllow,
-        PermissionResultDeny,
-        PermissionResultDeny,
-    ]
+    assert trace.output == ["allow", "allow", "deny", "deny"]
     assert [(a.name, a.details) for a in asked] == [
         ("save", {"table": "notes"}),
         ("drop", {"table": "notes"}),

@@ -201,12 +201,8 @@ class _Executor[I, O](AgentExecutor):
             answer = asyncio.get_running_loop().create_future()
             events.send_nowait(_Ask(action, answer))
 
-            try:
-                with anyio.fail_after(self.wait):
-                    return await answer
-            except TimeoutError:
-                self.pending.pop(key, None)
-                raise
+            with anyio.fail_after(self.wait):
+                return await answer
 
         async def solve() -> None:
             try:
@@ -221,9 +217,13 @@ class _Executor[I, O](AgentExecutor):
 
         # A served task is a run of its own, also when the server shares the context of a caller, such as in tests,
         # and a task of no task group, since it outlives the request that starts it.
-        return _Pending(
+        # It owns its slot of the pending tasks and frees it when it ends, however it ends and whether or not a request reads its last event.
+        pending = self.pending[key] = _Pending(
             run=asyncio.create_task(solve(), context=Context()), events=received
         )
+        pending.run.add_done_callback(lambda _: self.pending.pop(key))
+
+        return pending
 
     @override
     async def execute(self, context: RequestContext, event_queue: EventQueue) -> None:
@@ -273,7 +273,7 @@ class _Executor[I, O](AgentExecutor):
 
                 return
 
-            pending = self.pending[key] = self._start(key, task)
+            pending = self._start(key, task)
         elif pending.answer is None or pending.answer.done():
             raise ValueError("The task awaits no answer")
         else:
@@ -292,7 +292,6 @@ class _Executor[I, O](AgentExecutor):
                     )
                 )
             case _Done(trace):
-                self.pending.pop(key, None)
                 await updater.add_artifact(
                     _parts(trace.output),
                     name="result",
@@ -302,7 +301,6 @@ class _Executor[I, O](AgentExecutor):
                 )
                 await updater.complete()
             case _Failed(error):
-                self.pending.pop(key, None)
                 await updater.failed(updater.new_agent_message(_parts(_failure(error))))
 
     @override
@@ -313,7 +311,7 @@ class _Executor[I, O](AgentExecutor):
         if task_id is None or context_id is None:
             return
 
-        if (pending := self.pending.pop((owner, task_id), None)) is not None:
+        if (pending := self.pending.get((owner, task_id))) is not None:
             pending.run.cancel()
 
         await TaskUpdater(event_queue, task_id, context_id).cancel()

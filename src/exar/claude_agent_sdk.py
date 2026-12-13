@@ -1,30 +1,38 @@
-"""Natively configured Claude Agent SDK sessions as exar agents, with exar tools and policies.
+"""Claude Agent SDK sessions as exar agents, with exar tools and policies that every tool call passes.
 
-`ClaudeAgent` runs a task as a Claude Code session of natively configured `ClaudeAgentOptions`, with text or structured output,
+`ClaudeAgent` runs a task as a Claude Code session of options it builds itself, with text or structured output,
 `tools` serves exar tools as an in-process MCP server, which `ClaudeAgent` does for its `servers` with their effects,
-and `can_use_tool` maps the policy of the run to the SDK's permission callback,
+and `policy_hook` maps the policy of the run to a `PreToolUse` hook of the SDK that every tool call passes,
 asking the approver of the run (`exar.agents.approval`) about the calls the policy asks about.
 The SDK emits no OpenTelemetry spans of its own here, so `ClaudeAgent` records each session as one `chat` span
 with the usage and cost the SDK reports, and counts them toward the usage and the limits of the run (`exar.agents.spend`).
 """
 
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any, cast
+from pathlib import Path
+from typing import Any, Literal, cast
 
 from claude_agent_sdk import (
-    CanUseTool,
+    AgentDefinition,
     ClaudeAgentOptions,
     ClaudeSDKClient,
+    HookMatcher,
     McpSdkServerConfig,
-    PermissionResult,
-    PermissionResultAllow,
-    PermissionResultDeny,
     ResultMessage,
+    SandboxSettings,
     SdkMcpTool,
-    ToolPermissionContext,
     create_sdk_mcp_server,
+)
+from claude_agent_sdk.types import (
+    HookCallback,
+    HookContext,
+    HookInput,
+    HookJSONOutput,
+    McpHttpServerConfig,
+    McpSSEServerConfig,
+    McpStdioServerConfig,
 )
 from pydantic import TypeAdapter
 
@@ -39,7 +47,17 @@ from .schema import derive
 from .tools import to_spec
 from .typing import Effect, Tool, Usage
 
-__all__ = ["ClaudeAgent", "can_use_tool", "tools"]
+__all__ = [
+    "ClaudeAgent",
+    "HttpServer",
+    "McpServer",
+    "Sandbox",
+    "SseServer",
+    "StdioServer",
+    "Subagent",
+    "policy_hook",
+    "tools",
+]
 
 
 def _tool(tool: Tool, /) -> SdkMcpTool[Any]:
@@ -78,12 +96,13 @@ def tools(funcs: Iterable[Tool], /, *, name: str) -> McpSdkServerConfig:
     return create_sdk_mcp_server(name, tools=[_tool(func) for func in funcs])
 
 
-def can_use_tool(effects: Mapping[str, Effect] | None = None, /) -> CanUseTool:
-    """Maps the decisions of the policy of the current run to the SDK's permission callback.
+def policy_hook(effects: Mapping[str, Effect] | None = None, /) -> HookCallback:
+    """Maps the decisions of the policy of the current run to a `PreToolUse` hook of the SDK.
 
-    Claude Code consults the callback only for calls its own permission settings do not allow already.
+    Claude Code runs the hook before every tool call of the session and its subagents, also those of the read-only built-in tools,
+    which it never passes to the permission callback (`can_use_tool`), and the decision of the hook replaces the permission prompt.
     A decision to ask goes to the approver of the run with the arguments as details,
-    a refusal becomes a message to the model, see `exar.policy.authorize`.
+    a refusal becomes a reason for the model, see `exar.policy.authorize`.
 
     Args:
         effects: Effects by tool name as Claude reports it,
@@ -92,36 +111,197 @@ def can_use_tool(effects: Mapping[str, Effect] | None = None, /) -> CanUseTool:
     known = effects or {}
 
     async def decide_call(
-        name: str, input: dict[str, Any], context: ToolPermissionContext, /
-    ) -> PermissionResult:
-        action = tool_action(name, known.get(name, "execute"), input)
+        input: HookInput, tool_use_id: str | None, context: HookContext, /
+    ) -> HookJSONOutput:
+        if input["hook_event_name"] != "PreToolUse":
+            return {}
+
+        name = input["tool_name"]
+        action = tool_action(name, known.get(name, "execute"), input["tool_input"])
 
         try:
             await authorize(policy_decision(action), action, approval)
         except Refused as error:
-            return PermissionResultDeny(message=str(error))
+            return _verdict("deny", str(error))
 
-        return PermissionResultAllow()
+        return _verdict("allow", "The policy allowed the call")
 
     return decide_call
+
+
+def _verdict(decision: Literal["allow", "deny"], reason: str, /) -> HookJSONOutput:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": decision,
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class StdioServer:
+    """An external MCP server that Claude Code starts as a subprocess.
+
+    Args:
+        command: The executable.
+        args: Its arguments.
+        env: Variables it gets besides the environment of the session.
+    """
+
+    command: str
+    args: Sequence[str] = ()
+    env: Mapping[str, str] = field(default_factory=dict)
+
+    def config(self) -> McpStdioServerConfig:
+        """The SDK configuration of the server."""
+        return {
+            "type": "stdio",
+            "command": self.command,
+            "args": list(self.args),
+            "env": dict(self.env),
+        }
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class HttpServer:
+    """An external MCP server that Claude Code reaches over streamable HTTP.
+
+    Args:
+        url: Its URL.
+        headers: Headers of every request, such as for authentication.
+    """
+
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+    def config(self) -> McpHttpServerConfig:
+        """The SDK configuration of the server."""
+        return {"type": "http", "url": self.url, "headers": dict(self.headers)}
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SseServer:
+    """An external MCP server that Claude Code reaches over server-sent events.
+
+    Args:
+        url: Its URL.
+        headers: Headers of every request, such as for authentication.
+    """
+
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict)
+
+    def config(self) -> McpSSEServerConfig:
+        """The SDK configuration of the server."""
+        return {"type": "sse", "url": self.url, "headers": dict(self.headers)}
+
+
+type McpServer = StdioServer | HttpServer | SseServer
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Sandbox:
+    """Isolates the Bash commands of a session, which then still pass the policy of the run.
+
+    Every command is sandboxed, the sandbox must start, and what is not allowed is denied:
+    hosts beyond `allowed_domains`, reads beyond `read` and the working directory, and writes beyond `write` and the working directory.
+    The SDK settings that approve commands or loosen the sandbox, such as `autoAllowBashIfSandboxed`,
+    excluded commands, unsandboxed retries, weaker isolation, unix sockets, credentials, or a custom ripgrep, are not available.
+
+    Args:
+        allowed_domains: Hosts the commands may reach, none by default.
+        read: Paths the commands may read besides the working directory, such as the system paths the commands run from.
+        write: Paths the commands may write besides the working directory.
+    """
+
+    allowed_domains: Sequence[str] = ()
+    read: Sequence[str] = ()
+    write: Sequence[str] = ()
+
+    def settings(self, cwd: Path, /) -> SandboxSettings:
+        """The SDK settings of the sandbox for a session in *cwd*."""
+        return {
+            "enabled": True,
+            "failIfUnavailable": True,
+            "autoAllowBashIfSandboxed": False,
+            "allowUnsandboxedCommands": False,
+            "network": {
+                "allowedDomains": list(self.allowed_domains),
+                "strictAllowlist": True,
+            },
+            "filesystem": {
+                "denyRead": ["/"],
+                "allowRead": [str(cwd), *self.read],
+                "allowWrite": list(self.write),
+            },
+        }
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class Subagent:
+    """A subagent the session may delegate to, which runs under the policy of the run like the session.
+
+    The SDK fields that approve tool calls or load more, such as the permission mode, skills, memory,
+    or MCP servers, are not available.
+
+    Args:
+        description: When the session should delegate to it.
+        prompt: System prompt of the subagent.
+        tools: Built-in tools available to the subagent, none for an empty sequence.
+        model: Model alias or ID of the subagent, the one of the session by default.
+        max_turns: Maximum number of turns of the subagent.
+    """
+
+    description: str
+    prompt: str
+    tools: Sequence[str]
+    model: str | None = None
+    max_turns: int | None = None
+
+    def definition(self) -> AgentDefinition:
+        """The SDK definition of the subagent."""
+        return AgentDefinition(
+            description=self.description,
+            prompt=self.prompt,
+            tools=list(self.tools),
+            model=self.model,
+            maxTurns=self.max_turns,
+        )
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class ClaudeAgent[O = str]:
     """Runs a prompt as a Claude Code session, whose result is the output.
 
+    The agent builds the options of the SDK itself, so every tool call of the session reaches the policy of the run:
+    the permission mode is `default`, no tool is allowed beforehand, and no settings, skills, plugins,
+    or extra CLI arguments are loaded, which could approve calls before the hook.
+    The only hook is `policy_hook`, which Claude Code runs for every tool call, also of the subagents and the read-only built-in tools,
+    and which applies the policy by the effects the exar tools of `servers` declare and those of `effects`.
+    A hook that fails blocks the call.
     The output is the text of the result by default, and any other `output` asks the session
     for structured output of its JSON Schema (`ClaudeAgentOptions.output_format`) and validates it.
-    The permission callback of the options applies the policy of the run, see `can_use_tool`,
-    by the effects the exar tools of `servers` declare and those of `effects`.
     The session is recorded as one `chat` span with the usage and cost the SDK reports for all its model calls.
+
+    The SDK hands the whole environment of the process to the `claude` CLI and its commands, and options can only add variables,
+    so a host runs the sessions in a process whose environment holds nothing but what they may see.
 
     Args:
         name: Name of the agent in traces.
         output: Validates the output, the text of the result by default.
-        options: Options of the sessions, such as the model, tools, MCP servers, and permissions.
-        servers: exar tools by the name of the in-process MCP server that serves them (`tools`),
-            beside the MCP servers of the options, which must then be a mapping.
+        model: Model of the session, the default of Claude Code by default.
+        system_prompt: System prompt of the session.
+        cwd: Working directory of the session, the one of the process by default.
+        max_turns: Maximum number of turns of the session.
+        hook_timeout: Seconds allowed for a policy decision, including human approval.
+            Set this longer than the approver's wait, which defaults to 600 seconds in A2A.
+        tools: Names of the built-in tools of Claude Code that are available, none for an empty sequence.
+        sandbox: Isolates the Bash commands of the session.
+        subagents: Subagents of the session by name.
+        servers: exar tools by the name of the in-process MCP server that serves them (`tools`).
+        mcp_servers: External MCP servers by name, only these and `servers` are loaded.
+            Their tools are assumed to change the environment unless `effects` declares them.
         effects: Effects by tool name as Claude reports it for the policy, for the other tools, such as those of Claude Code,
             calls of tools without an effect are assumed to change the environment.
         effect: What a session may change, which policies check when a workflow invokes it.
@@ -129,63 +309,82 @@ class ClaudeAgent[O = str]:
 
     name: str
     output: TypeAdapter[O] | None = None
-    options: ClaudeAgentOptions = field(default_factory=ClaudeAgentOptions)
+    model: str | None = None
+    system_prompt: str | None = None
+    cwd: Path | None = None
+    max_turns: int | None = None
+    hook_timeout: float = 660
+    tools: Sequence[str]
+    sandbox: Sandbox | None = None
+    subagents: Mapping[str, Subagent] = field(default_factory=dict)
     servers: Mapping[str, Sequence[Tool]] = field(default_factory=dict)
+    mcp_servers: Mapping[str, McpServer] = field(default_factory=dict)
     effects: Mapping[str, Effect] = field(default_factory=dict)
     effect: Effect = "execute"
 
     _options: ClaudeAgentOptions = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
-        """Checks the MCP servers of the options and derives the options of the sessions once.
+        """Derives the options of the sessions once.
 
         Raises:
-            TypeError: If there are `servers` and the MCP servers of the options are a file.
-            ValueError: If the options allow tools or bypass permissions, which Claude Code would then run without the policy.
+            ValueError: If a server of `servers` and one of `mcp_servers` have the same name.
         """
-        options = self.options
+        if overlap := self.servers.keys() & self.mcp_servers.keys():
+            raise ValueError(f"MCP servers served twice: {sorted(overlap)}")
 
-        if options.allowed_tools or options.permission_mode == "bypassPermissions":
-            raise ValueError(
-                "Allowed tools and bypassed permissions would skip the policy of the run, declare `effects` instead"
-            )
-        effects: dict[str, Effect] = {}
-
-        if self.servers:
-            if not isinstance(options.mcp_servers, Mapping):
-                raise TypeError(
-                    "The servers of a ClaudeAgent need the MCP servers of its options as a mapping"
-                )
-
-            effects = {
-                f"mcp__{server}__{get_name(tool)}": effect_of(tool)
-                for server, funcs in self.servers.items()
-                for tool in funcs
-            }
-            servers = {
-                server: tools(funcs, name=server)
-                for server, funcs in self.servers.items()
-            }
-            options = replace(options, mcp_servers={**options.mcp_servers, **servers})
-
-        if self.output is not None:
-            options = replace(
-                options,
-                output_format={
-                    "type": "json_schema",
-                    "schema": self.output.json_schema(),
-                },
-            )
+        effects: dict[str, Effect] = {
+            f"mcp__{server}__{get_name(tool)}": effect_of(tool)
+            for server, funcs in self.servers.items()
+            for tool in funcs
+        }
+        served = {
+            server: tools(funcs, name=server) for server, funcs in self.servers.items()
+        }
 
         derive(
             self,
-            _options=replace(
-                options, can_use_tool=can_use_tool({**effects, **self.effects})
+            _options=ClaudeAgentOptions(
+                tools=list(self.tools),
+                system_prompt=self.system_prompt,
+                mcp_servers={
+                    **{
+                        name: server.config()
+                        for name, server in self.mcp_servers.items()
+                    },
+                    **served,
+                },
+                strict_mcp_config=True,
+                permission_mode="default",
+                max_turns=self.max_turns,
+                model=self.model,
+                cwd=self.cwd,
+                hooks={
+                    "PreToolUse": [
+                        HookMatcher(
+                            hooks=[policy_hook({**effects, **self.effects})],
+                            timeout=self.hook_timeout,
+                            on_failure="block",
+                        )
+                    ]
+                },
+                agents={
+                    name: subagent.definition()
+                    for name, subagent in self.subagents.items()
+                }
+                or None,
+                setting_sources=[],
+                sandbox=None
+                if self.sandbox is None
+                else self.sandbox.settings((self.cwd or Path.cwd()).resolve()),
+                output_format=None
+                if self.output is None
+                else {"type": "json_schema", "schema": self.output.json_schema()},
             ),
         )
 
     def session_options(self) -> ClaudeAgentOptions:
-        """The options of a session with the output format, the `servers`, and the permission callback of the effects of every tool."""
+        """The options of a session, with the policy hook of the effects of every tool."""
         return self._options
 
     async def __call__(self, task: str, /) -> O:

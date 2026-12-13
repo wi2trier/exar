@@ -91,7 +91,7 @@ A policy decides by the effect of an agent or a tool, which the `effect` decorat
 ...     return await call(double, task, name="double")
 >>> async def approve(action: Action) -> bool:
 ...     return action.depth <= 1
->>> trace = run_sync(delegate, 21, RunConfig(policy=Rules(by_name={"double": "ask"}), approve=approve, max_depth=3))
+>>> trace = run_sync(delegate, 21, RunConfig(policy=Rules(by_name={"double": "ask"}, default="allow"), approve=approve, max_depth=3))
 >>> trace.output, agents(trace.root)
 (42, ('delegate', 'double'))
 
@@ -389,8 +389,8 @@ Agents are configured natively, such as pydantic-ai agents with `Agent.from_file
 >>> from exar.memory import Gated, Mount, Mounted
 >>> pipeline = Chain(agents=[add, double])
 >>> twice = Chain(agents=[pipeline, pipeline])
->>> notes = Gated(memory=Mounted(mounts=[Mount(source=Path("notes"), target="/notes")]), policy=Rules(by_name={"memory": "ask"}))
->>> run_sync(twice, 1, RunConfig(policy=Rules(by_name={"publish": "ask"}), max_cost=1.5)).output
+>>> notes = Gated(memory=Mounted(mounts=[Mount(source=Path("notes"), target="/notes")]), policy=Rules(by_name={"memory": "ask"}, default="allow"))
+>>> run_sync(twice, 1, RunConfig(policy=Rules(by_name={"publish": "ask"}, default="allow"), max_cost=1.5)).output
 10
 
 ```
@@ -411,7 +411,7 @@ The tools name what the host owns, a database engine (`Sql`) or an HTTP client a
 ```json
 {
   "version": 1,
-  "policy": { "kind": "rules", "by_name": { "double": "ask" } },
+  "policy": { "kind": "rules", "by_name": { "double": "ask" }, "default": "allow" },
   "max_depth": 3,
   "tools": [
     { "kind": "sql", "engine": "crm", "tables": ["customers"] },
@@ -516,12 +516,14 @@ Guards (`exar.pydantic_ai.guards`) cover slips of models and limits of providers
 
 ### Claude Agent SDK
 
-`ClaudeAgent[O]` runs a prompt as a Claude Code session of natively configured options, whose output is the text of the result or the structured output its `output` adapter validates, recorded as one `chat` span with the usage and cost the SDK reports, `tools` serves exar tools as an in-process MCP server, which the agent does for its `servers`, and `can_use_tool` maps the policy of the run to the permission callback of the SDK by the effects of these tools, asking the `approve` callback of the run about the calls the policy asks about.
+`ClaudeAgent[O]` runs a prompt as a Claude Code session, whose output is the text of the result or the structured output its `output` adapter validates, recorded as one `chat` span with the usage and cost the SDK reports, `tools` serves exar tools as an in-process MCP server, which the agent does for its `servers`, and `policy_hook` maps the policy of the run to a `PreToolUse` hook of the SDK by the effects of these tools, asking the `approve` callback of the run about the calls the policy asks about, so that every call passes one hook, also of the subagents and of the read-only built-in tools that Claude Code never passes to a permission callback.
+The agent takes no `ClaudeAgentOptions`, it exposes the model, system prompt, working directory, turn limit, the allowlist of built-in `tools` (none for an empty one), a `Sandbox` for Bash that denies reading, writing, and network beyond what it allows, `Subagent`s, and external `mcp_servers` (`StdioServer`, `HttpServer`, and `SseServer`) as typed fields and builds the options itself, so no tool call skips the policy: the permission mode is `default`, no settings, skills, plugins, or extra arguments are loaded, the policy hook is the only hook and blocks a call if it fails, nothing is allowed beforehand, and the sandbox and subagents lack every setting that approves calls. Tools of external MCP servers and of Claude Code change the environment unless `effects` declares them.
+The SDK hands the whole environment of the process to the `claude` CLI and options can only add variables, so a host runs sessions in a process with a minimal environment.
 
 ```python
-from exar.claude_agent_sdk import ClaudeAgent
+from exar.claude_agent_sdk import ClaudeAgent, Sandbox
 
-claude = ClaudeAgent(name="claude", servers={"notes": memory_tools(notes)})
+claude = ClaudeAgent(name="claude", servers={"notes": memory_tools(notes)}, tools=["Read"], sandbox=Sandbox(allowed_domains=["example.com"], read=["/usr"]))
 trace = run_sync(claude, "Summarize my notes", RunConfig(policy=Effect(), approve=approve))
 ```
 

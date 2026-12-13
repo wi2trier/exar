@@ -1,3 +1,5 @@
+import pytest
+
 from exar.policy import Effect, Rules, Strictest
 from exar.typing import Action
 
@@ -12,7 +14,6 @@ def test_strictest() -> None:
 
     assert policy(Action(kind="tool", name="mail", effect="read")) == "deny"
     assert policy(Action(kind="tool", name="edit", effect="write")) == "ask"
-    assert (
-        Strictest(policies=())(Action(kind="agent", name="any", effect="execute"))
-        == "allow"
-    )
+
+    with pytest.raises(ValueError, match="at least one policy"):
+        Strictest(policies=())

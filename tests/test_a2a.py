@@ -143,7 +143,7 @@ async def test_a_task_waits_for_its_answer_for_a_bounded_time() -> None:
 
     async with AsyncExitStack() as stack:
         remote = await serve(
-            stack, guarded, Rules(by_name={"delete": "ask"}), wait=0.01
+            stack, guarded, Rules(by_name={"delete": "ask"}, default="allow"), wait=0.01
         )
 
         with pytest.raises(AgentError, match="waited too long"):
@@ -161,7 +161,10 @@ async def test_the_tasks_of_a_principal_are_bounded() -> None:
 async def test_the_approvals_of_an_invocation_are_bounded() -> None:
     async with AsyncExitStack() as stack:
         remote = await serve(
-            stack, guarded, Rules(by_name={"delete": "ask"}), approvals=0
+            stack,
+            guarded,
+            Rules(by_name={"delete": "ask"}, default="allow"),
+            approvals=0,
         )
 
         with pytest.raises(AgentError, match="more than 0 approvals"):
@@ -178,7 +181,9 @@ async def test_remote_ask_reaches_local_approver(approved: bool) -> None:
         return approved
 
     async with AsyncExitStack() as stack:
-        remote = await serve(stack, guarded, Rules(by_name={"delete": "ask"}))
+        remote = await serve(
+            stack, guarded, Rules(by_name={"delete": "ask"}, default="allow")
+        )
         trace = run(remote, "a.md", RunConfig(policy=allow_all, approve=approve))
 
         if approved:
