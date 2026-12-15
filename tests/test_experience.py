@@ -152,7 +152,9 @@ async def test_cycle_and_chain_keep_their_registry_keys() -> None:
     cycle = app.workflows["cycle"]
     pipeline = app.workflows["pipeline"]
 
-    assert isinstance(pipeline, Chain) and all(agent is upper for agent in pipeline.agents)
+    assert isinstance(pipeline, Chain) and all(
+        agent is upper for agent in pipeline.agents
+    )
     assert isinstance(cycle, CbrCycle) and cycle.experience is cases
     assert cycle.reuse is pipeline
 

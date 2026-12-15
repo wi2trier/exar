@@ -113,7 +113,9 @@ class QueryBatch:
         database the query runs in.  Without a query the *subject* table alone
         is described by the same means, so its types read as a query sees them.
         """
-        named = tuple((relation_name(i), source) for i, source in enumerate(self.sources))
+        named = tuple(
+            (relation_name(i), source) for i, source in enumerate(self.sources)
+        )
         limit = self.limit
         total: int | None = None
 

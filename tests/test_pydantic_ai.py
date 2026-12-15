@@ -25,7 +25,11 @@ from pydantic_ai import (
     ToolCallPart,
     UserPromptPart,
 )
-from pydantic_ai.capabilities import AbstractCapability, LocalWorkspace
+from pydantic_ai.capabilities import (
+    AbstractCapability,
+    CompactionThreshold,
+    LocalWorkspace,
+)
 from pydantic_ai.exceptions import (
     ModelContextWindowExceededError,
     ModelHTTPError,
@@ -462,6 +466,49 @@ async def test_compacts_on_overflow() -> None:
     # The summary is billed with the run, which counts only its own requests.
     assert second.usage.requests == 1
     assert second.usage.input_tokens > first.usage.input_tokens * 2
+
+
+async def test_compacts_past_a_threshold_once() -> None:
+    """A threshold compacts ahead of the window, and the window from the summary on stays below it."""
+    summaries: list[list[str]] = []
+
+    def model(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        asked = prompts(messages)
+
+        if asked[-1] == COMPACT_PROMPT:
+            summaries.append(asked)
+            return ModelResponse(parts=[TextPart("summary")])
+
+        compacted = any(
+            isinstance(p, CompactionPart) for m in messages for p in m.parts
+        )
+
+        return ModelResponse(
+            parts=[TextPart("answer")],
+            usage=RequestUsage(input_tokens=10 if compacted else 1000),
+        )
+
+    agent = Agent(
+        FunctionModel(model),
+        capabilities=[
+            CompactionThreshold(tokens=500),
+            SummaryCompaction(),
+            CompactionWindow(),
+        ],
+    )
+    first = await agent.run("first")
+    second = await agent.run("second", message_history=first.all_messages())
+    third = await agent.run("third", message_history=second.all_messages())
+
+    assert summaries == [["first", COMPACT_PROMPT]]
+    assert [is_compaction(message) for message in second.conversation.messages] == [
+        False,
+        False,
+        True,
+        False,
+        False,
+    ]
+    assert third.output == "answer"
 
 
 async def test_compaction_retries_its_summary_and_reports_the_notes_again() -> None:

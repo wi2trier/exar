@@ -1,7 +1,7 @@
-"""Overflow-triggered, prefix-cache-preserving compaction of pydantic-ai histories.
+"""Prefix-cache-preserving compaction of pydantic-ai histories.
 
-`SummaryCompaction` is a `compact_history` hook of pydantic-ai, which compacts a request
-the context window refused before sending it to the same model once more, and compacts on request,
+`SummaryCompaction` is a `compact_history` hook of pydantic-ai, which compacts a request past a `CompactionThreshold`
+or one the context window refused before sending it to the same model once more, and compacts on request,
 such as for `Agent.compact_history`.
 The summary is asked for as one more turn of the conversation it summarizes,
 with the instructions, tools, settings, and model of the conversation's own request,
@@ -11,8 +11,10 @@ and a model that calls one anyway is asked again with them withheld.
 A transcript under other instructions, as `SummarizingCompaction` of pydantic-ai-harness renders,
 shares nothing with the cache and pays a full prefill of a nearly full window.
 
-Compaction runs only after the provider refused a request or on request, never on a forecast,
-since the window and its reserve are not reliably known for self-hosted endpoints.
+Pair it with a `CompactionThreshold` that leaves room for the output, reasoning included,
+which measures against the model's context window, a profile's `context_window` for a self-hosted endpoint.
+A refused request is only the safety net: vLLM refuses only a prompt longer than the window and caps the output at the room left,
+so a reasoning model can fill the window while thinking and end cut for length, after billed output pydantic-ai does not send again.
 The overflows of llama.cpp and SGLang, which pydantic-ai does not recognize, are raised as
 `ModelContextWindowExceededError` for it to compact.
 The continuation is the larger request, so room is made by dropping messages from the tail,
@@ -576,7 +578,7 @@ def _compact_prompt[D](ctx: RunContext[D], /) -> str:
 
 @dataclass(kw_only=True)
 class SummaryCompaction[D](AbstractCapability[D]):
-    """Compacts a history into a summary, after the context window refused it or on request.
+    """Compacts a history into a summary, past a threshold, after the context window refused it, or on request.
 
     The summary goes at `compaction_cut`, in a request ahead of the messages after the cut,
     and covers everything when the cut closes the history, such as after refused tool returns.
