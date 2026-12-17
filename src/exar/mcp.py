@@ -6,8 +6,7 @@ The other side, connecting to MCP servers of others, is `exar.pydantic_ai.mcp_cl
 
 The tools are `exar.typing.ToolSpec`s (`exar.tools.to_spec` makes one of any tool) in a fixed list,
 or built for each request from the access token of the caller.
-`gated` applies a policy to them, hiding the tools it denies and asking the person at the client about the calls it asks about,
-while FastMCP tools apply their own policy, such as tools that run as an agent runs them.
+`gated` applies a policy to them, hiding the tools it denies and asking the person at the client about the calls it asks about.
 Since the MCP revision of 2026-07-28 removed requests initiated by servers (SEP-2577),
 the call asks over the round trip of SEP-2322 that the client drives (`Confirmations`).
 It answers with an elicitation of a yes, the client collects the answer and retries the same call with it,
@@ -41,7 +40,7 @@ from typing import Annotated, Any, Protocol, override
 
 from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
-from fastmcp.server.auth import AccessToken, AuthProvider
+from fastmcp.server.auth import AccessToken, AuthProvider, StaticTokenVerifier
 from fastmcp.server.dependencies import get_access_token, get_context
 from fastmcp.server.elicitation import handle_elicit_accept, parse_elicit_response_type
 from fastmcp.server.providers import Provider
@@ -384,18 +383,26 @@ def gated(
     allowed: list[ToolSpec] = []
 
     for tool in tools:
-        match policy(tool_action(tool.name, tool.effect)):
-            case "allow":
-                allowed.append(tool)
+        decision = policy(tool_action(tool.name, tool.effect))
 
-            case "ask" if confirmations is not None:
-                allowed.append(_asking(tool, confirmations))
+        if decision == "allow" or (decision == "ask" and confirmations is not None):
+            allowed.append(_checked(tool, policy, confirmations))
 
     return allowed
 
 
-def _asking(tool: ToolSpec, confirmations: Confirmations, /) -> ToolSpec:
+def _checked(
+    tool: ToolSpec, policy: Policy, confirmations: Confirmations | None, /
+) -> ToolSpec:
     async def call(**arguments: object) -> object:
+        decision = policy(tool_action(tool.name, tool.effect, arguments))
+
+        if decision == "allow":
+            return await tool(**arguments)
+
+        if decision != "ask" or confirmations is None:
+            raise ToolError("The policy denied the call")
+
         question = await confirmations.describe(tool.name, arguments, None)
 
         return await confirmed(
@@ -454,7 +461,7 @@ class _PerRequest(Provider):
 
 
 def server(
-    tools: Iterable[ToolSpec | FastMCPTool] | ToolFactory,
+    tools: Iterable[ToolSpec] | ToolFactory,
     /,
     *,
     name: str,
@@ -463,6 +470,7 @@ def server(
     max_chars: int | None = None,
     structured: bool = True,
     auth: AuthProvider | None = None,
+    public: bool = False,
     instructions: str | None = None,
 ) -> FastMCP:
     """Serves tools as an MCP server, each with its description, schema, and effect as the annotations.
@@ -472,11 +480,9 @@ def server(
     while other errors reach the client without their details, which may hold those of the server.
     A result is answered with its text and files as the content (`tool_content`) and its data as the structured content,
     bounded and left out as the arguments say.
-    FastMCP tools are served as they are, such as tools of a JSON schema,
-    their effects and approvals are their own, which they can ask for with `Confirmations`.
 
     Args:
-        tools: `ToolSpec`s or FastMCP tools, or a factory that builds `ToolSpec`s for each request from the access token of the caller.
+        tools: `ToolSpec`s or a factory that builds `ToolSpec`s for each request from the access token of the caller.
         name: Name of the server.
         policy: Hides the tools it denies, and asks the person at the client to approve each call it asks about.
         confirmations: Asks the person at the client and describes the call, without it the tools the policy asks about are not served,
@@ -485,6 +491,7 @@ def server(
             It bounds the text only, not the files.
         structured: Whether a result sends its data as the structured content, which clients may read in place of the text.
         auth: Authenticates the callers, whose access token the factory receives.
+        public: Allow HTTP without an authentication provider. Stdio works without one.
         instructions: How to use the server, for the model of the client.
 
     Examples:
@@ -500,18 +507,15 @@ def server(
         >>> mcp = server(per_caller, name="mail", policy=Effect())
     """
 
-    def serve(built: Iterable[ToolSpec | FastMCPTool], /) -> list[FastMCPTool]:
-        offered = list(built)
-        specs = [tool for tool in offered if isinstance(tool, ToolSpec)]
-        native = [tool for tool in offered if isinstance(tool, FastMCPTool)]
-
+    def serve(built: Iterable[ToolSpec], /) -> list[FastMCPTool]:
         return [
-            *native,
-            *(
-                _served(tool, max_chars, structured)
-                for tool in gated(specs, policy, confirmations)
-            ),
+            _served(tool, max_chars, structured)
+            for tool in gated(built, policy, confirmations)
         ]
+
+    if auth is None and not public:
+        # Stdio needs no credentials. HTTP accepts none until the host configures auth.
+        auth = StaticTokenVerifier(tokens={})
 
     if isinstance(tools, Iterable):
         return FastMCP(

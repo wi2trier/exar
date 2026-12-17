@@ -7,6 +7,7 @@ from fastmcp.client.elicitation import ElicitRequestParams
 from fastmcp.exceptions import ToolError
 from fastmcp.server.auth import AccessToken
 from mcp.types import ElicitResult, ImageContent, InputRequiredResult, TextContent
+from starlette.testclient import TestClient
 
 from exar import mcp
 from exar.errors import Retry
@@ -16,6 +17,18 @@ from exar.tools import effect, to_spec
 from exar.typing import File, ToolResult, ToolSpec
 
 CONFIRMATIONS = Confirmations(key=b"test")
+
+
+def test_http_requires_explicit_access() -> None:
+    local = server([], name="local", policy=Effect())
+
+    with TestClient(local.http_app(path="/mcp")) as http:
+        assert http.post("/mcp").status_code == 401
+        assert (
+            http.post("/mcp", headers={"Authorization": "Bearer x"}).status_code == 401
+        )
+
+    assert server([], name="public", policy=Effect(), public=True).auth is None
 
 
 @effect("read")
@@ -152,6 +165,22 @@ async def test_policy_hides_denied_tools_and_asks_the_client() -> None:
     assert names == {"search", "save"}
     assert asked == ["save {'text': 'hi'}"] * 2
     assert result.structured_content == {"result": "hi"}
+
+
+async def test_mcp_checks_call_arguments_even_when_the_tool_is_listed() -> None:
+    notes = server(
+        [to_spec(save)],
+        name="notes",
+        policy=lambda action: (
+            "deny" if action.details == {"text": "blocked"} else "allow"
+        ),
+    )
+
+    async with Client(notes) as client:
+        assert [tool.name for tool in await client.list_tools()] == ["save"]
+
+        with pytest.raises(ToolError, match="denied"):
+            await client.call_tool("save", {"text": "blocked"})
 
 
 async def test_tools_the_policy_asks_about_need_confirmations() -> None:

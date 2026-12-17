@@ -583,8 +583,12 @@ Tools the policy asks for go to `HumanInTheLoopMiddleware` of LangChain, and Lan
 
 ### MCP
 
-`server` serves tools to clients in other processes, such as Claude Code or IDEs, plain ones and `ToolSpec`s alike, with their effects as MCP annotations and their results as text and images (`tool_content`) with the data as structured content.
+`server` serves tools to clients in other processes, such as Claude Code or IDEs, as `ToolSpec`s with their effects as MCP annotations and their results as text and images (`tool_content`) with the data as structured content.
+Use `exar.tools.to_spec` for plain tools.
 The tools are a fixed list, or built for each request by a factory from the access token of the caller.
+Stdio uses the caller's access.
+HTTP requires an authentication provider in `auth` or explicit `public=True`.
+The policy checks both the listing and the arguments of every call.
 The required policy hides the tools it denies, and a call it asks about waits for the person at the client over the round trip of SEP-2322 (`Confirmations`), shown with a description that the `describe` of the `Confirmations` makes pluggable, such as the changes the call would make.
 Without `confirmations`, a server hides the tools the policy asks about, so it fails closed.
 The request state of the round trip is an HMAC under a key of the server over the caller, the tool, the arguments, the description, a nonce, and an expiry, so a client can neither forge an answer nor carry it over to another call.
@@ -594,10 +598,11 @@ The required key is shared by the replicas that serve one client, so a retry rea
 
 ```python
 from exar.mcp import Confirmations, server
+from exar.tools import to_spec
 from exar.tools.files import file_tools
 
 confirmations = Confirmations(key=secret_key)
-server(file_tools(files), name="notes", policy=Effect(execute="deny"), confirmations=confirmations).run()
+server([to_spec(tool) for tool in file_tools(files)], name="notes", policy=Effect(execute="deny"), confirmations=confirmations).run()
 ```
 
 ### A2A
