@@ -187,18 +187,24 @@ async def test_call_tool_refuses_what_the_gate_denies_by_its_arguments() -> None
             else "allow"
         )
 
-    config = RunConfig(policy=policy)
+    decisions: list[Decision] = []
 
-    assert (
-        await call_tool(
-            toolset([save]), "save", {"text": "ok"}, run_context(None), config=config
+    async def attempt(text: str) -> ToolResult:
+        return await call_tool(
+            toolset([save]),
+            "save",
+            {"text": text},
+            run_context(None),
+            config=RunConfig(policy=policy),
+            on_decision=lambda ctx, action, decision: decisions.append(decision),
         )
-    ).text == "ok"
+
+    assert (await attempt("ok")).text == "ok"
 
     with pytest.raises(Refused, match="denied"):
-        await call_tool(
-            toolset([save]), "save", {"text": "bad"}, run_context(None), config=config
-        )
+        await attempt("bad")
+
+    assert decisions == ["allow", "deny"]
 
 
 async def test_call_tool_runs_in_the_exar_run_of_its_config(
@@ -245,14 +251,18 @@ async def test_toolset_is_served_over_mcp_with_confirmations() -> None:
 
         return True
 
-    gate = EffectGate[None](lambda _: Effect(write="ask", execute="deny"))
+    decisions: list[tuple[str, Decision, bool]] = []
+
+    def observe(ctx: RunContext[None], action: Action, decision: Decision) -> None:
+        decisions.append((action.name, decision, ctx.tool_call_approved))
+
     mcp = server(
         mcp_tools(
             toolset([look, save]),
             deps,
             confirmations=Confirmations(key=b"test"),
-            config=lambda _: RunConfig(policy=allow_all),
-            capability=gate,
+            config=lambda _: RunConfig(policy=Effect(write="ask", execute="deny")),
+            on_decision=observe,
         ),
         name="notes",
         policy=allow_all,
@@ -264,6 +274,13 @@ async def test_toolset_is_served_over_mcp_with_confirmations() -> None:
         saved = await client.call_tool("save", {"text": "hi"})
 
     assert names == {"look", "save"}
+    assert decisions == [
+        ("look", "allow", False),
+        ("save", "ask", False),
+        # The client resubmits the call with its answer before the approved retry.
+        ("save", "ask", False),
+        ("save", "ask", True),
+    ]
     assert seen.structured_content == {"name": "a"}
     assert saved.structured_content == {"result": "hi"}
     assert asked == ['Allow save with {"text":"hi"}?']

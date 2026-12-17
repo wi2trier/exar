@@ -42,6 +42,7 @@ from exar.helpers import effect_of, get_name
 from exar.text import as_text
 from exar.typing import (
     Action,
+    Decision,
     Effect,
     File,
     JsonEntry,
@@ -54,6 +55,7 @@ from exar.typing import (
 
 __all__ = [
     "EFFECT",
+    "DecisionObserver",
     "DeclaredEffects",
     "EffectGate",
     "ToolOptions",
@@ -69,6 +71,9 @@ __all__ = [
 
 EFFECT = "effect"
 """Metadata key of the effect of a tool, as `toolset` declares it and tool selectors such as reviewers match it."""
+
+type DecisionObserver[D] = Callable[[RunContext[D], Action, Decision], None]
+"""Observe a tool call's policy decision before enforcement, including on an approved retry."""
 
 _EFFECT = TypeAdapter(Effect)
 
@@ -314,9 +319,11 @@ async def _offer[D](
     toolset: AbstractToolset[D],
     ctx: RunContext[D],
     capability: AbstractCapability[D] | None,
-    policy: Policy | None = None,
+    *,
+    policy: Policy = policy_decision,
+    on_decision: DecisionObserver[D] | None = None,
 ) -> tuple[ToolManager[D], list[ToolDefinition]]:
-    gate = EffectGate[D](None if policy is None else lambda _: policy)
+    gate = EffectGate[D](lambda _: policy, on_decision=on_decision)
     root = gate if capability is None else CombinedCapability[D]([capability, gate])
     manager = await ToolManager(toolset, root_capability=root).for_run_step(ctx)
 
@@ -329,13 +336,13 @@ async def offered_tools[D](
     capability: AbstractCapability[D] | None = None,
     /,
     *,
-    policy: Policy | None = None,
+    policy: Policy = policy_decision,
 ) -> list[ToolDefinition]:
     """List the tools allowed by both the optional hooks and the policy.
 
     Supply a policy when listing tools outside a run.
     """
-    return (await _offer(toolset, ctx, capability, policy))[1]
+    return (await _offer(toolset, ctx, capability, policy=policy))[1]
 
 
 async def call_tool[D](
@@ -349,6 +356,7 @@ async def call_tool[D](
     approved: bool = False,
     metadata: Mapping[str, object] | None = None,
     config: RunConfig | None = None,
+    on_decision: DecisionObserver[D] | None = None,
 ) -> ToolResult:
     """Calls a tool of a toolset as an agent run does, for a host that serves tools outside one, such as over MCP.
 
@@ -362,6 +370,7 @@ async def call_tool[D](
         args: The arguments as the model sends them.
         ctx: The context of the run the call stands in for, with its deps and usage limits, see `run_context`.
         capability: Additional hooks applied before the mandatory effect gate.
+        on_decision: Observe the decision on the validated arguments, excluding tool listings.
         approved: Whether the person already approved the call, which an `EffectGate` otherwise asks about.
         metadata: What the approval carries to the tool as `ctx.tool_call_metadata`, such as the changes it is bound to.
         config: Start a run with this policy and count its usage. Required outside an active exar run.
@@ -378,7 +387,9 @@ async def call_tool[D](
     """
 
     async def call() -> ToolResult:
-        manager, offered = await _offer(toolset, ctx, capability)
+        manager, offered = await _offer(
+            toolset, ctx, capability, on_decision=on_decision
+        )
 
         if name not in {tool_def.name for tool_def in offered}:
             raise KeyError(name)
@@ -434,8 +445,9 @@ class EffectGate[D](AbstractCapability[D]):
     see `tool_effect` and `DeclaredEffects` for how to declare the effects of third-party tools.
 
     Args:
-        policy: The policy of a run by its context, such as `lambda ctx: ctx.deps.policy` for a policy of the deps,
-            that of the exar run (`exar.agents.policy_decision`) if None, which raises outside one.
+        policy: Resolve the policy from the context, for example `lambda ctx: ctx.deps.policy`.
+            The default uses the active Exar run and raises outside one.
+        on_decision: Observe the decision on the validated arguments, excluding tool listings.
 
     Examples:
         >>> from pydantic_ai import Agent
@@ -444,16 +456,14 @@ class EffectGate[D](AbstractCapability[D]):
         >>> agent = Agent("test", capabilities=[EffectGate(lambda _: Effect(execute="deny"))])
     """
 
-    policy: Callable[[RunContext[D]], Policy] | None = None
-
-    def _policy(self, ctx: RunContext[D], /) -> Policy:
-        return policy_decision if self.policy is None else self.policy(ctx)
+    policy: Callable[[RunContext[D]], Policy] = lambda _: policy_decision
+    on_decision: DecisionObserver[D] | None = None
 
     @override
     async def prepare_tools(
         self, ctx: RunContext[D], tool_defs: list[ToolDefinition]
     ) -> list[ToolDefinition]:
-        policy = self._policy(ctx)
+        policy = self.policy(ctx)
 
         return [
             replace(
@@ -476,7 +486,13 @@ class EffectGate[D](AbstractCapability[D]):
         tool_def: ToolDefinition,
         args: ValidatedToolArgs,
     ) -> ValidatedToolArgs:
-        match self._policy(ctx)(definition_action(tool_def, args)):
+        action = definition_action(tool_def, args)
+        decision = self.policy(ctx)(action)
+
+        if self.on_decision is not None:
+            self.on_decision(ctx, action, decision)
+
+        match decision:
             case "allow":
                 return args
             case "ask" if ctx.tool_call_approved:

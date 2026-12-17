@@ -36,7 +36,7 @@ from exar.errors import Refused, Retry
 from exar.mcp import Confirmations, ToolFactory, confirmed
 from exar.typing import RunConfig, ToolResult, ToolSpec
 
-from .tools import call_tool, offered_tools, tool_effect
+from .tools import DecisionObserver, call_tool, offered_tools, tool_effect
 
 __all__ = ["mcp_tools"]
 
@@ -49,6 +49,7 @@ def mcp_tools[D](
     confirmations: Confirmations,
     config: Callable[[D], RunConfig],
     capability: AbstractCapability[D] | None = None,
+    on_decision: DecisionObserver[D] | None = None,
 ) -> ToolFactory:
     """The tools of a toolset for each MCP request, for `exar.mcp.server`.
 
@@ -63,10 +64,10 @@ def mcp_tools[D](
             see `exar.pydantic_ai.tools.run_context`, whose deps and usage limits every call stands in for.
         confirmations: Asks the person at the client about a call the gate asks about.
             It describes the call from the metadata the gate asked with, and the retry they confirm carries what `Confirmations.carry` makes of it.
-        config: The exar run each call runs in, see `call_tool`, by the deps of the caller, and whose policy the default gate applies.
-        capability: Additional hooks that gate and repair calls before the mandatory effect gate,
-            which may also withhold tools, such as by their metadata, neither listed nor callable.
-            A gate that decides by the policy of the current run (`EffectGate()`) fails when the tools are listed, as no run is going on then.
+        config: The run configuration whose policy applies to listings and calls.
+        on_decision: Observe each call decision, including approved retries.
+        capability: Optional hooks for tasks such as setting the language, repairing arguments or hiding tools.
+            The built-in effect gate always applies the policy from `config` to listings and calls.
     """
 
     def tool_call(
@@ -83,6 +84,7 @@ def mcp_tools[D](
                         arguments,
                         ctx,
                         capability=capability,
+                        on_decision=on_decision,
                         approved=approved,
                         metadata=metadata,
                         config=config(ctx.deps),
