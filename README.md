@@ -257,8 +257,9 @@ Memories without an index score their entries by a `Measure`, the word coverage 
 A `Memory` supports search and lookup.
 `WritableMemory` adds writes, and only those memories offer write tools.
 With the `cbrkit` extra, `exar.cbrkit.StorageMemory` scores the cases of a mutable storage with cbrkit retrievers.
-`IndexMemory(storage=index.reader(scope=predicate))` binds search and lookup to the same SQL grant, with optional reranking.
-Use `WritableIndexMemory(storage=index.writer(scope=predicate))` when the caller can change those cases.
+`IndexMemory(storage=reader, retriever=lambda limit: [reader.retriever(limit=limit)])` over `reader = index.reader(scope=predicate)` searches with the steps of any retriever, such as a reranker after more candidates, and reads the hits from the storage.
+A retriever of the same reader searches the rows that reads see and exposes no writes.
+Use `WritableIndexMemory` over `index.writer(scope=predicate)` when the caller can change those cases.
 A `Gated` memory applies a policy to writes of another writable memory, and the approver of the run answers what the policy asks about, as it does for the writes to a mount whose write mode is `ask`, while `Gated(memory=..., policy=Effect(write="deny"))` refuses every write.
 Its optional `before` hook runs once the policy and the approver allowed every change, such as to materialize what the writes depend on.
 

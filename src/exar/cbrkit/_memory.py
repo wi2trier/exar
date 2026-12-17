@@ -2,10 +2,8 @@
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
 
 from cbrkit.cycle import run
-from cbrkit.indexable import Search
 from cbrkit.model import apply
 from cbrkit.typing import (
     CbrFunc,
@@ -120,42 +118,45 @@ class StorageMemory[K, V](_Writes[K, V]):
         ]
 
 
-class _SearchIndex[K, V](Index[K, V], Protocol):
-    def retriever(
-        self, *, search: Search | None = None, limit: int | None = None
-    ) -> CbrFunc[K, str]: ...
-
-
-class _SearchStorage[K, V](_SearchIndex[K, V], Storage[K, V], Protocol):
-    pass
-
-
 @dataclass(slots=True, frozen=True, kw_only=True)
 class IndexMemory[K, V](_Stored[K, V]):
-    """Search and read one scoped index, optionally reranking before fusion.
+    """A cbrkit index that searches its own text, such as a vector database of typed rows, read-only.
 
-    The index binds its own retriever so the search and key lookup always
-    use the same grant.
+    A search runs the steps of the retriever without a casebase and reads its hits from the storage,
+    leaving out hits it can't read, so searches and reads see the same values.
+
+    Args:
+        storage: The cases that reads see, such as `Pgvector.reader(scope=...)` of `cbrkit.indexable`.
+        retriever: Builds the steps of a search for its limit, such as a retriever of more candidates than the limit
+            and a reranker of `cbrkit.retrieve.rerank`.
+            The queries of a search run as one batch, whose rankings are fused before the limit applies,
+            so the candidates the steps keep are the depth of the fusion.
+            Its first step runs without the cases, so it must search its own index,
+            such as `reader.retriever(...)`, a `cbrkit.retrieve.Fuse` of such retrievers, or a function that returns its own hits.
+            Build it from the same reader, such as `reader.retriever(limit=...)`,
+            so it searches no rows that reads leave out and exposes no writes.
+
+    Examples:
+        >>> import asyncio
+        >>> from cbrkit.indexable import InMemory
+        >>> from cbrkit.retrieve import Retriever
+        >>> from cbrkit.sim.strings import Levenshtein
+        >>> from cbrkit.typing import Batch
+        >>> texts = {0: "retrieve", 1: "retain"}
+        >>> async def index(batches):
+        ...     return await Retriever(measure=Levenshtein())([Batch(texts, batch.query) for batch in batches])
+        >>> storage = InMemory({0: "RETRIEVE", 1: "RETAIN"}, key_type=int)
+        >>> memory = IndexMemory[int, str](storage=storage, retriever=lambda limit: [index])
+        >>> [hit.value for hit in asyncio.run(memory.search("retained", limit=1))]
+        ['RETAIN']
     """
 
-    storage: _SearchIndex[K, V]
-    search_type: Search | None = None
-    reranker: CbrFunc[K, str] | None = None
-    candidates: int = 1
+    retriever: Callable[[int], Sequence[CbrFunc[K, str, float]]]
 
     async def search(self, *queries: str, limit: int = 10) -> list[Hit[K, V]]:
-        """Search the index and read the cases still visible when loading hits."""
+        """Searches the index with the texts and reads the hits at once."""
         with translated():
-            retrieve = self.storage.retriever(
-                search=self.search_type,
-                limit=limit * self.candidates if self.reranker else limit,
-            )
-            result = await run(
-                None,
-                dict(enumerate(queries)),
-                retrieve,
-                *([self.reranker] if self.reranker else []),
-            )
+            result = await run(None, dict(enumerate(queries)), *self.retriever(limit))
 
         hits = result.hits(limit)
         values = await self.read([hit.key for hit in hits])
@@ -169,6 +170,6 @@ class IndexMemory[K, V](_Stored[K, V]):
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class WritableIndexMemory[K, V](IndexMemory[K, V], _Writes[K, V]):
-    """An index memory with a grant to change the indexed cases."""
+    """An index memory with a grant to change the indexed cases, such as over `Pgvector.writer(scope=...)`."""
 
-    storage: _SearchStorage[K, V]
+    storage: Storage[K, V]

@@ -1,7 +1,7 @@
 """cbrkit as the case-based reasoning of exar, needs the `cbrkit` extra.
 
 - `StorageMemory`: Any cbrkit storage whose current cases cbrkit retrievers score, such as a case base on disk.
-- `IndexMemory`: A cbrkit storage that searches its own text index, such as a vector database of typed rows, with an optional reranker.
+- `IndexMemory`: A cbrkit index that searches its own text, such as a vector database of typed rows, with the steps of any retriever, such as one of its reader and a reranker.
 - `WritableIndexMemory`: An index memory which can also change the cases.
 - `Adapt`: A cbrkit adaptation, such as a `cbrkit.adapt.llm.Rewrite`, as an `exar.typing.Adaptation`.
 - `case_base_tools`: Any cbrkit system, fixed or resolved per call from a tool argument such as a case base path, as exar tools with their effects and results that tell a model the ranking with why cases match, the case base (`describe`), and planned changes, with `traced_models` for traced language model calls, and `Resolved` with a `Commit` for hosts that approve and apply all planned changes at once.
