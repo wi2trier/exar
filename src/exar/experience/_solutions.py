@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 from ..otel import first_text, invoked, operation, tool_name
 from ..text import tagged
-from ..typing import Span, Trace
+from ..typing import ActionKind, Span, Trace
 
 __all__ = [
     "CHANGES",
@@ -32,7 +32,7 @@ class Step:
         failed: Whether it ended with an error.
     """
 
-    kind: Literal["agent", "tool"]
+    kind: ActionKind
     name: str
     failed: bool = False
 

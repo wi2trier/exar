@@ -66,6 +66,7 @@ from ._shared.changes import Add, Change, Edit, JsonEntry, Remove, Rule, Update
 
 __all__ = [
     "Action",
+    "ActionKind",
     "Adaptation",
     "Add",
     "Agent",
@@ -104,6 +105,7 @@ __all__ = [
     "RunConfig",
     "Solution",
     "Span",
+    "SpanStatus",
     "SyncChunker",
     "SyncParser",
     "SyncPreparable",
@@ -122,11 +124,17 @@ __all__ = [
 I_co = TypeVar("I_co", covariant=True)
 O_co = TypeVar("O_co", covariant=True)
 
+type ActionKind = Literal["tool", "agent"]
+"""A tool call or an agent invocation."""
+
 type Effect = Literal["read", "write", "execute"]
 """What an action changes: nothing, a memory, or the environment outside the application."""
 
 type Decision = Literal["allow", "ask", "deny"]
 """Whether an action runs, needs approval first, or is refused."""
+
+type SpanStatus = Literal["unset", "ok", "error"]
+"""The outcome recorded on a trace span."""
 
 type Operation = Literal["invoke_agent", "invoke_workflow"]
 """Whether an invocation is recorded as an agent or as a workflow, by the GenAI conventions of OpenTelemetry."""
@@ -155,7 +163,7 @@ class Span:
     parent_id: str | None = None
     start: datetime
     end: datetime
-    status: Literal["unset", "ok", "error"] = "unset"
+    status: SpanStatus = "unset"
     error: str | None = None
     attributes: Mapping[str, JsonEntry] = field(default_factory=dict)
     children: tuple[Span, ...] = ()
@@ -275,7 +283,7 @@ class Action:
         metadata: What the tool declares about itself, such as its effect, for policies that decide by more.
     """
 
-    kind: Literal["tool", "agent"]
+    kind: ActionKind
     name: str
     effect: Effect
     target: str | None = None

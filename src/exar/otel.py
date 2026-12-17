@@ -40,7 +40,7 @@ from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from decimal import Decimal
 from types import MappingProxyType
-from typing import Literal, Protocol, override, runtime_checkable
+from typing import Protocol, override, runtime_checkable
 
 from opentelemetry import trace
 from opentelemetry.sdk.trace import ReadableSpan, SpanProcessor, TracerProvider
@@ -55,7 +55,7 @@ from opentelemetry.util.genai.types import (
 from pydantic import ConfigDict, TypeAdapter
 from pydantic_core import from_json, to_json
 
-from .typing import JsonEntry, Redact, Span, Usage
+from .typing import JsonEntry, Redact, Span, SpanStatus, Usage
 
 __all__ = [
     "NAME",
@@ -184,7 +184,7 @@ def capture(span: trace.Span, /) -> Generator[Capture]:
         _RECORDER.forget(recorded)
 
 
-_STATUS: Mapping[StatusCode, Literal["unset", "ok", "error"]] = MappingProxyType(
+_STATUS: Mapping[StatusCode, SpanStatus] = MappingProxyType(
     {
         StatusCode.UNSET: "unset",
         StatusCode.OK: "ok",
