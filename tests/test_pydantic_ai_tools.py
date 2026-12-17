@@ -134,10 +134,19 @@ def test_toolset_takes_a_configured_tool() -> None:
 
 async def test_call_tool_gates_validates_and_returns_a_result() -> None:
     tools = toolset([look, save])
-    gate = EffectGate[None](lambda _: Effect(write="ask", read="allow"))
+    config = RunConfig(policy=Effect(write="ask", read="allow"))
+
+    with pytest.raises(RuntimeError, match="outside a run"):
+        await call_tool(
+            tools,
+            "save",
+            {"text": "hi"},
+            run_context(None),
+            capability=EffectGate[None](lambda _: allow_all),
+        )
 
     seen = await call_tool(
-        tools, "look", {"name": "a"}, run_context(None), capability=gate
+        tools, "look", {"name": "a"}, run_context(None), config=config
     )
 
     assert (seen.text, seen.data, [file.name for file in seen.files]) == (
@@ -147,18 +156,16 @@ async def test_call_tool_gates_validates_and_returns_a_result() -> None:
     )
 
     with pytest.raises(ApprovalRequired):
-        await call_tool(
-            tools, "save", {"text": "hi"}, run_context(None), capability=gate
-        )
+        await call_tool(tools, "save", {"text": "hi"}, run_context(None), config=config)
 
     saved = await call_tool(
-        tools, "save", {"text": "hi"}, run_context(None), capability=gate, approved=True
+        tools, "save", {"text": "hi"}, run_context(None), config=config, approved=True
     )
 
     assert saved.text == "hi"
 
     with pytest.raises(ValidationError):
-        await call_tool(tools, "look", {"name": 1}, run_context(None), capability=gate)
+        await call_tool(tools, "look", {"name": 1}, run_context(None), config=config)
 
     with pytest.raises(KeyError):
         await call_tool(
@@ -166,7 +173,7 @@ async def test_call_tool_gates_validates_and_returns_a_result() -> None:
             "save",
             {"text": "hi"},
             run_context(None),
-            capability=EffectGate[None](lambda _: Effect(write="deny")),
+            config=RunConfig(policy=Effect(write="deny")),
         )
 
 
@@ -180,17 +187,17 @@ async def test_call_tool_refuses_what_the_gate_denies_by_its_arguments() -> None
             else "allow"
         )
 
-    gate = EffectGate[None](lambda _: policy)
+    config = RunConfig(policy=policy)
 
     assert (
         await call_tool(
-            toolset([save]), "save", {"text": "ok"}, run_context(None), capability=gate
+            toolset([save]), "save", {"text": "ok"}, run_context(None), config=config
         )
     ).text == "ok"
 
     with pytest.raises(Refused, match="denied"):
         await call_tool(
-            toolset([save]), "save", {"text": "bad"}, run_context(None), capability=gate
+            toolset([save]), "save", {"text": "bad"}, run_context(None), config=config
         )
 
 
@@ -209,6 +216,17 @@ async def test_call_tool_runs_in_the_exar_run_of_its_config(
     )
 
     assert seen.text == "seen" and seen.files[0].data == b"\x89PNG"
+
+    with pytest.raises(KeyError):
+        await call_tool(
+            toolset([save]),
+            "save",
+            {"text": "no"},
+            run_context(None),
+            config=RunConfig(policy=Effect(write="deny")),
+            capability=EffectGate[None](lambda _: allow_all),
+            approved=True,
+        )
 
 
 async def test_toolset_is_served_over_mcp_with_confirmations() -> None:
@@ -262,6 +280,7 @@ async def test_toolset_is_served_over_mcp_by_the_policy_of_its_config() -> None:
             deps,
             confirmations=Confirmations(key=b"test"),
             config=lambda _: RunConfig(policy=Effect(write="deny")),
+            capability=EffectGate(lambda _: allow_all),
         ),
         name="notes",
         policy=allow_all,

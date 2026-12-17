@@ -24,6 +24,7 @@ from pydantic_ai import Tool as PydanticAITool
 from pydantic_ai.capabilities import (
     AbstractCapability,
     CapabilityOrdering,
+    CombinedCapability,
     ValidatedToolArgs,
 )
 from pydantic_ai.exceptions import SkipToolExecution
@@ -313,8 +314,10 @@ async def _offer[D](
     toolset: AbstractToolset[D],
     ctx: RunContext[D],
     capability: AbstractCapability[D] | None,
+    policy: Policy | None = None,
 ) -> tuple[ToolManager[D], list[ToolDefinition]]:
-    root = EffectGate() if capability is None else capability
+    gate = EffectGate[D](None if policy is None else lambda _: policy)
+    root = gate if capability is None else CombinedCapability[D]([capability, gate])
     manager = await ToolManager(toolset, root_capability=root).for_run_step(ctx)
 
     return manager, await root.prepare_tools(ctx, manager.tool_defs)
@@ -325,13 +328,14 @@ async def offered_tools[D](
     ctx: RunContext[D],
     capability: AbstractCapability[D] | None = None,
     /,
+    *,
+    policy: Policy | None = None,
 ) -> list[ToolDefinition]:
-    """The definitions of the tools a toolset offers to a context after the capability prepared them.
+    """List the tools allowed by both the optional hooks and the policy.
 
-    The tools are those the `prepare` hooks of the toolset leave and the `prepare_tools` of the capability,
-    `EffectGate()` by default, such as a gate that hides what the policy denies, which needs an exar run to decide.
+    Supply a policy when listing tools outside a run.
     """
-    return (await _offer(toolset, ctx, capability))[1]
+    return (await _offer(toolset, ctx, capability, policy))[1]
 
 
 async def call_tool[D](
@@ -357,10 +361,10 @@ async def call_tool[D](
         name: The tool.
         args: The arguments as the model sends them.
         ctx: The context of the run the call stands in for, with its deps and usage limits, see `run_context`.
-        capability: The hooks that gate and repair the call, `EffectGate()` by default, which decides by the policy of the exar run the call is in, the one of the `config` if it has one.
+        capability: Additional hooks applied before the mandatory effect gate.
         approved: Whether the person already approved the call, which an `EffectGate` otherwise asks about.
         metadata: What the approval carries to the tool as `ctx.tool_call_metadata`, such as the changes it is bound to.
-        config: Runs the call in an exar run of its own, see `exar.agents.session`, which applies its policy and counts its usage.
+        config: Start a run with this policy and count its usage. Required outside an active exar run.
 
     Returns:
         The result of the tool as `exar.typing.ToolResult`.

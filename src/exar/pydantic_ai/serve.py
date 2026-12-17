@@ -36,7 +36,7 @@ from exar.errors import Refused, Retry
 from exar.mcp import Confirmations, ToolFactory, confirmed
 from exar.typing import RunConfig, ToolResult, ToolSpec
 
-from .tools import EffectGate, call_tool, offered_tools, tool_effect
+from .tools import call_tool, offered_tools, tool_effect
 
 __all__ = ["mcp_tools"]
 
@@ -64,11 +64,10 @@ def mcp_tools[D](
         confirmations: Asks the person at the client about a call the gate asks about.
             It describes the call from the metadata the gate asked with, and the retry they confirm carries what `Confirmations.carry` makes of it.
         config: The exar run each call runs in, see `call_tool`, by the deps of the caller, and whose policy the default gate applies.
-        capability: The hooks that gate and repair the calls, an `exar.pydantic_ai.tools.EffectGate` of the policy of the config by default,
+        capability: Additional hooks that gate and repair calls before the mandatory effect gate,
             which may also withhold tools, such as by their metadata, neither listed nor callable.
             A gate that decides by the policy of the current run (`EffectGate()`) fails when the tools are listed, as no run is going on then.
     """
-    served = capability or EffectGate[D](lambda ctx: config(ctx.deps).policy)
 
     def tool_call(
         tools: AbstractToolset[D], name: str, ctx: RunContext[D]
@@ -83,7 +82,7 @@ def mcp_tools[D](
                         name,
                         arguments,
                         ctx,
-                        capability=served,
+                        capability=capability,
                         approved=approved,
                         metadata=metadata,
                         config=config(ctx.deps),
@@ -123,7 +122,9 @@ def mcp_tools[D](
                 effect=tool_effect(tool_def.metadata),
                 call=tool_call(built, tool_def.name, ctx),
             )
-            for tool_def in await offered_tools(built, ctx, served)
+            for tool_def in await offered_tools(
+                built, ctx, capability, policy=config(ctx.deps).policy
+            )
         ]
 
     return tools
