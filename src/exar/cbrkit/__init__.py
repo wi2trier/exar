@@ -1,7 +1,8 @@
 """cbrkit as the case-based reasoning of exar, needs the `cbrkit` extra.
 
 - `StorageMemory`: Any cbrkit storage whose current cases cbrkit retrievers score, such as a case base on disk.
-- `IndexMemory`: A cbrkit storage that searches its own text index, such as a vector database of typed rows, built by `IndexMemory.of` from a storage, a retrieval, and an optional reranker.
+- `IndexMemory`: A cbrkit storage that searches its own text index, such as a vector database of typed rows, with an optional reranker.
+- `WritableIndexMemory`: An index memory which can also change the cases.
 - `Adapt`: A cbrkit adaptation, such as a `cbrkit.adapt.llm.Rewrite`, as an `exar.typing.Adaptation`.
 - `case_base_tools`: Any cbrkit system, fixed or resolved per call from a tool argument such as a case base path, as exar tools with their effects and results that tell a model the ranking with why cases match, the case base (`describe`), and planned changes, with `traced_models` for traced language model calls, and `Resolved` with a `Commit` for hosts that approve and apply all planned changes at once.
 - `RetrievalMetric`: The ranking metrics of cbrkit as a pydantic-evals evaluator, also needs the `eval` extra.
@@ -20,7 +21,7 @@ from typing import TYPE_CHECKING
 from .._lazy import EXTRAS
 from . import convert
 from ._adapt import Adapt
-from ._memory import IndexMemory, StorageMemory
+from ._memory import IndexMemory, StorageMemory, WritableIndexMemory
 from ._tools import CaseBaseTool, Commit, Resolved, case_base_tools, traced_models
 
 if TYPE_CHECKING:
@@ -34,6 +35,7 @@ __all__ = [
     "Resolved",
     "RetrievalMetric",
     "StorageMemory",
+    "WritableIndexMemory",
     "case_base_tools",
     "convert",
     "traced_models",

@@ -2,27 +2,29 @@
 
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Self
+from typing import Protocol
 
 from cbrkit.cycle import run
+from cbrkit.indexable import Search
 from cbrkit.model import apply
 from cbrkit.typing import (
     CbrFunc,
     ConversionFunc,
+    Index,
     Storage,
 )
 
 from ..typing import Edit, Hit
 from .convert import from_changes, to_changes, translated
 
-__all__ = ["IndexMemory", "StorageMemory"]
+__all__ = ["IndexMemory", "StorageMemory", "WritableIndexMemory"]
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class _Stored[K, V]:
-    """Reads, keys, and writes of a cbrkit storage, which its memories share."""
+    """Read operations shared by memories over a cbrkit index."""
 
-    storage: Storage[K, V]
+    storage: Index[K, V]
 
     @property
     def key_type(self) -> type[K]:
@@ -40,6 +42,13 @@ class _Stored[K, V]:
     async def keys(self, /) -> list[K]:
         """Keys of the current cases."""
         return list(await self.storage.get_keys())
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class _Writes[K, V](_Stored[K, V]):
+    """The write operations of a memory over a mutable case base."""
+
+    storage: Storage[K, V]
 
     async def write(
         self,
@@ -66,7 +75,7 @@ class _Stored[K, V]:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
-class StorageMemory[K, V](_Stored[K, V]):
+class StorageMemory[K, V](_Writes[K, V]):
     """A cbrkit storage whose current cases cbrkit retrievers score, such as a case base on disk.
 
     Searching and reading load the current cases of the storage,
@@ -111,72 +120,42 @@ class StorageMemory[K, V](_Stored[K, V]):
         ]
 
 
+class _SearchIndex[K, V](Index[K, V], Protocol):
+    def retriever(
+        self, *, search: Search | None = None, limit: int | None = None
+    ) -> CbrFunc[K, str]: ...
+
+
+class _SearchStorage[K, V](_SearchIndex[K, V], Storage[K, V], Protocol):
+    pass
+
+
 @dataclass(slots=True, frozen=True, kw_only=True)
 class IndexMemory[K, V](_Stored[K, V]):
-    """A cbrkit storage that searches its own text index, such as a pgvector table of typed rows.
+    """Search and read one scoped index, optionally reranking before fusion.
 
-    A search queries the index with the text itself and reads its hits as `read` returns them,
-    leaving out hits it can't read, so searches and reads see the same values.
-    `IndexMemory.of` builds it from a storage, the retrieval to run, and an optional reranker.
-
-    Args:
-        storage: The cases that writes change, such as a `cbrkit.indexable.Pgvector` scoped to a tenant.
-        retriever: Builds the steps of a search for its limit, run without a casebase,
-            such as `PgvectorRetriever(storage=..., where=..., limit=...)` of more candidates than the limit
-            and a reranker of `cbrkit.retrieve.rerank`.
-            The queries of a search run as one batch, whose rankings are fused before the limit applies,
-            so the candidates the steps keep are the depth of the fusion.
-
-    Examples:
-        >>> import asyncio
-        >>> from cbrkit.indexable import InMemory
-        >>> from cbrkit.retrieve import Retriever
-        >>> from cbrkit.sim.strings import Levenshtein
-        >>> from cbrkit.typing import Batch
-        >>> texts = {0: "retrieve", 1: "retain"}
-        >>> async def index(batches):
-        ...     return await Retriever(measure=Levenshtein())([Batch(texts, batch.query) for batch in batches])
-        >>> storage = InMemory({0: "RETRIEVE", 1: "RETAIN"}, key_type=int)
-        >>> memory = IndexMemory[int, str](storage=storage, retriever=lambda limit: [index])
-        >>> [hit.value for hit in asyncio.run(memory.search("retained", limit=1))]
-        ['RETAIN']
+    The index binds its own retriever so the search and key lookup always
+    use the same grant.
     """
 
-    retriever: Callable[[int], Sequence[CbrFunc[K, str, float]]]
-
-    @classmethod
-    def of(
-        cls,
-        storage: Storage[K, V],
-        search: Callable[[int], CbrFunc[K, str, float]],
-        /,
-        *,
-        reranker: CbrFunc[K, str, float] | None = None,
-        candidates: int = 1,
-    ) -> Self:
-        """The memory that searches a storage, optionally reranked, and reads the cases of its hits from the storage.
-
-        Args:
-            storage: The cases, whose scope the database evaluates per search and read, so both see fresh data.
-            search: Builds the retrieval of a search over the storage for its limit,
-                such as `lambda limit: PgvectorRetriever(storage=storage, search=..., limit=limit)`.
-            reranker: Rescores the candidates of a search, none if None.
-                It is a phase, so it keeps what it is configured to, such as `Rerank(model=..., limit=3)` of `cbrkit.retrieve.rerank`.
-            candidates: How many times the limit of a search the reranker rescores.
-        """
-
-        def steps(limit: int, /) -> list[CbrFunc[K, str, float]]:
-            return [
-                search(limit * candidates if reranker else limit),
-                *([reranker] if reranker else []),
-            ]
-
-        return cls(storage=storage, retriever=steps)
+    storage: _SearchIndex[K, V]
+    search_type: Search | None = None
+    reranker: CbrFunc[K, str] | None = None
+    candidates: int = 1
 
     async def search(self, *queries: str, limit: int = 10) -> list[Hit[K, V]]:
-        """Searches the index with the texts and reads the hits at once."""
+        """Search the index and read the cases still visible when loading hits."""
         with translated():
-            result = await run(None, dict(enumerate(queries)), *self.retriever(limit))
+            retrieve = self.storage.retriever(
+                search=self.search_type,
+                limit=limit * self.candidates if self.reranker else limit,
+            )
+            result = await run(
+                None,
+                dict(enumerate(queries)),
+                retrieve,
+                *([self.reranker] if self.reranker else []),
+            )
 
         hits = result.hits(limit)
         values = await self.read([hit.key for hit in hits])
@@ -186,3 +165,10 @@ class IndexMemory[K, V](_Stored[K, V]):
             for hit in hits
             if hit.key in values
         ]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class WritableIndexMemory[K, V](IndexMemory[K, V], _Writes[K, V]):
+    """An index memory with a grant to change the indexed cases."""
+
+    storage: _SearchStorage[K, V]

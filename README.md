@@ -254,9 +254,12 @@ A write changes exactly one file, so each `write` call carries one change and a 
 `file_tools` adds `list`, `grep`, and `edit` (`files_edit`, which replaces the one occurrence of a text in a file) to the tools of `memory_tools`.
 
 Memories without an index score their entries by a `Measure`, the word coverage of the query by default, or any pair measure of cbrkit such as `Levenshtein()`.
-With the `cbrkit` extra, `exar.cbrkit.StorageMemory` scores the current cases of any cbrkit storage with cbrkit retrievers built per search limit,
-and `exar.cbrkit.IndexMemory` lets a storage search its own text index instead, such as a scoped pgvector retriever of more candidates and a reranker, and reads the hits as typed values from the storage with `get_cases`, which `IndexMemory.of` builds from a storage, its retrieval, and an optional reranker.
-A `Gated` memory applies a policy to the writes of another memory, one of `MEMORIES` in a spec or any `Memory` of Python code, and the approver of the run answers what the policy asks about, as it does for the writes to a mount whose write mode is `ask`, while `Gated(memory=..., policy=Effect(write="deny"))` refuses every write.
+A `Memory` supports search and lookup.
+`WritableMemory` adds writes, and only those memories offer write tools.
+With the `cbrkit` extra, `exar.cbrkit.StorageMemory` scores the cases of a mutable storage with cbrkit retrievers.
+`IndexMemory(storage=index.reader(scope=predicate))` binds search and lookup to the same SQL grant, with optional reranking.
+Use `WritableIndexMemory(storage=index.writer(scope=predicate))` when the caller can change those cases.
+A `Gated` memory applies a policy to writes of another writable memory, and the approver of the run answers what the policy asks about, as it does for the writes to a mount whose write mode is `ask`, while `Gated(memory=..., policy=Effect(write="deny"))` refuses every write.
 Its optional `before` hook runs once the policy and the approver allowed every change, such as to materialize what the writes depend on.
 
 ### Tools

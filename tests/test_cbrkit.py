@@ -1,10 +1,10 @@
 import inspect
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import Annotated, Any
 
 import pytest
-from cbrkit.indexable import InMemory
+from cbrkit.indexable import InMemory, Search
 from cbrkit.maintain import Maintainer
 from cbrkit.model import Changes
 from cbrkit.retrieve import Retriever
@@ -12,12 +12,18 @@ from cbrkit.sim.attribute_value import AttributeValue
 from cbrkit.sim.numbers import Linear
 from cbrkit.sim.strings import Levenshtein
 from cbrkit.system import Outcome, System, load
-from cbrkit.typing import Batch, Patch, Selection, Storage
+from cbrkit.typing import Batch, CbrFunc, Patch, Selection, Storage
 from pydantic import Field
 
 import exar.memory
 from exar.agents import run
-from exar.cbrkit import IndexMemory, Resolved, StorageMemory, case_base_tools
+from exar.cbrkit import (
+    IndexMemory,
+    Resolved,
+    StorageMemory,
+    WritableIndexMemory,
+    case_base_tools,
+)
 from exar.cbrkit.convert import from_changes, to_changes
 from exar.errors import Conflict, Refused, Retry
 from exar.helpers import effect_of
@@ -44,6 +50,16 @@ async def test_storage_memory() -> None:
     assert await memory.read([0, 2, 5]) == {0: "retrieve", 2: "retain"}
 
 
+@dataclass(slots=True, kw_only=True)
+class Cases[V](InMemory[int, V]):
+    index: CbrFunc[int, str]
+
+    def retriever(
+        self, *, search: Search | None = None, limit: int | None = None
+    ) -> CbrFunc[int, str]:
+        return self.index
+
+
 async def test_index_memory() -> None:
     texts = {0: "retrieve", 1: "reuse", 2: "retain"}
 
@@ -54,15 +70,19 @@ async def test_index_memory() -> None:
             [Batch(texts, batch.query) for batch in batches]
         )
 
-    storage = InMemory({0: ("retrieve", 0), 1: ("reuse", 1)}, key_type=int)
-
-    memory = IndexMemory[int, tuple[str, int]](
-        storage=storage, retriever=lambda limit: [index]
-    )
+    storage = Cases({0: ("retrieve", 0), 1: ("reuse", 1)}, key_type=int, index=index)
+    memory = IndexMemory[int, tuple[str, int]](storage=storage)
+    assert not hasattr(memory, "write")
+    assert len(exar.memory.memory_tools(memory)) == 2
 
     assert [hit.value for hit in await memory.search("retained", limit=2)] == [
         ("retrieve", 0)
     ]
+
+    writer = WritableIndexMemory[int, tuple[str, int]](storage=storage)
+    await writer.write([Add(value=("retain", 2), reason="new")])
+
+    assert await memory.read([2]) == {2: ("retain", 2)}
 
 
 async def test_index_memory_fuses_the_queries_in_one_batch_before_the_limit() -> None:
@@ -83,8 +103,7 @@ async def test_index_memory_fuses_the_queries_in_one_batch_before_the_limit() ->
         ]
 
     memory = IndexMemory[int, str](
-        storage=InMemory({key: str(key) for key in range(5)}, key_type=int),
-        retriever=lambda limit: [index],
+        storage=Cases({key: str(key) for key in range(5)}, key_type=int, index=index)
     )
 
     # 2 ranks third in both rankings, which fusing them before the limit finds.

@@ -7,7 +7,7 @@ from pydantic import Field
 
 from .._shared.models import Runtime
 from .._tooling import as_tool, retry_refused
-from ..typing import Add, Edit, Hit, Memory, Remove, Tool, Update
+from ..typing import Add, Edit, Hit, Memory, Remove, Tool, Update, WritableMemory
 
 __all__ = ["memory_tools"]
 
@@ -19,7 +19,7 @@ type _Change[K, V] = Annotated[
 
 
 def memory_tools[K, V](memory: Memory[K, V], /, name: str = "memory") -> list[Tool]:
-    """Tools to search, read, and write a memory, named `<name>_search`, `<name>_read`, and `<name>_write`.
+    """Tools to search and read a memory and, for writable memories, write it, named `<name>_search`, `<name>_read`, and `<name>_write`.
 
     Refused and conflicting writes raise `exar.errors.Retry`, so the model can correct itself.
     The keys of the tools are typed by the `key_type` of the memory, so their schemas are those of its keys and the arguments are parsed into them.
@@ -51,6 +51,16 @@ def memory_tools[K, V](memory: Memory[K, V], /, name: str = "memory") -> list[To
         with retry_refused():
             return await memory.read(keys)
 
+    tools: list[Tool] = [
+        as_tool(search, name=f"{name}_search", effect="read"),
+        as_tool(read, name=f"{name}_read", effect="read"),
+    ]
+
+    if not isinstance(memory, WritableMemory):
+        return tools
+
+    writer = memory
+
     async def write(
         changes: list[_Change[Annotated[K, keyed], V]],
     ) -> Sequence[Edit[K, V]]:
@@ -60,10 +70,6 @@ def memory_tools[K, V](memory: Memory[K, V], /, name: str = "memory") -> list[To
             changes: The changes, each stating its `op`, applied together or not at all.
         """
         with retry_refused():
-            return await memory.write(changes)
+            return await writer.write(changes)
 
-    return [
-        as_tool(search, name=f"{name}_search", effect="read"),
-        as_tool(read, name=f"{name}_read", effect="read"),
-        as_tool(write, name=f"{name}_write", effect="write"),
-    ]
+    return [*tools, as_tool(write, name=f"{name}_write", effect="write")]

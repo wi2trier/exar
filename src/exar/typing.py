@@ -21,7 +21,7 @@ Protocols:
 - `Agent`: Language model agents, deterministic functions, workflows, and BPMN processes alike.
 - `Decide`, `Judge`: The agents that answer a `Question` with a typed decision or the probability of yes, such as decision models.
 - `Policy`: Allows, refuses, or asks for approval of tool calls and agent invocations.
-- `Memory`: Searches, reads, and writes knowledge, short-term and long-term alike.
+- `Memory` searches and reads knowledge. `WritableMemory` can also edit it.
 - `Experience`, `Maintainable`: Retrieves, retains, and forgets assessed runs, the case base of the CBR cycle of `exar.experience.CbrCycle`, and the capability to maintain it.
 - `Approve`: Asks for approval of an action that a policy asks about.
 - `Tool`: A tool as a plain typed function, or a `ToolSpec` where its schema is data.
@@ -114,6 +114,7 @@ __all__ = [
     "Update",
     "Usage",
     "Verdict",
+    "WritableMemory",
 ]
 
 # Explicit covariant parameters, since PEP 695 cannot declare variance and both type checkers infer
@@ -413,10 +414,7 @@ class Policy(Protocol):
 
 
 class Memory[K, V](Protocol):
-    """Knowledge that agents search, read, and write, such as files, a case base, or a vector database.
-
-    Short-term and long-term memory are two instances, writes carry their reasons as `Edit`s.
-    """
+    """Knowledge that agents search and read, such as files, a case base, or a vector database."""
 
     @property
     def key_type(self) -> type[K]:
@@ -434,6 +432,11 @@ class Memory[K, V](Protocol):
     async def read(self, keys: Collection[K], /) -> Mapping[K, V]:
         """Reads the entries of the keys, leaving out missing ones."""
         ...
+
+
+@runtime_checkable
+class WritableMemory[K, V](Memory[K, V], Protocol):
+    """A memory that accepts changes with their reasons."""
 
     async def write(
         self,

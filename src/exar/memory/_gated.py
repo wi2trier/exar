@@ -13,7 +13,7 @@ from typing import Annotated, Any
 
 from ..policy import AnyPolicy
 from ..schema import Family, Open, PythonOnly, serializable
-from ..typing import Edit, Hit, Memory
+from ..typing import Edit, Hit, Memory, WritableMemory
 from ._common import authorize_changes
 from ._files import Mounted
 from ._in_memory import InMemory
@@ -33,7 +33,7 @@ class Gated[K, V]:
     A policy that denies every write makes the memory read-only, `Effect(write="deny")`.
 
     Args:
-        memory: The wrapped memory, one of `MEMORIES` in a spec or any `Memory` of Python code.
+        memory: The wrapped memory, one of `MEMORIES` in a spec or any `WritableMemory` of Python code.
         policy: Decides on every change, none if the memory only hooks.
         name: Name of the memory in the actions, for policies by name.
         before: Awaited with the changes before they are written, it may raise to stop them.
@@ -57,7 +57,7 @@ class Gated[K, V]:
         [1]
     """
 
-    memory: Annotated[Memory[K, V], Open(Family("memory"))]
+    memory: Annotated[WritableMemory[K, V], Open(Family("memory"))]
     policy: AnyPolicy | None = None
     name: str = "memory"
     before: PythonOnly[Callable[[Sequence[Edit[K, V]]], Awaitable[None]] | None] = None

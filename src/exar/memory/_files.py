@@ -22,9 +22,9 @@ from ..typing import (
     Hit,
     JsonEntry,
     Measure,
-    Memory,
     Remove,
     Update,
+    WritableMemory,
 )
 from ._common import authorize_changes, digest, fuse, search_entries, word_coverage
 from ._document import Document
@@ -45,7 +45,7 @@ _WRITING = threading.Lock()
 """Serializes the checks and the writes of every file memory, so concurrent changes cannot overwrite each other."""
 
 
-class Index(Memory[str, Document], Protocol):
+class Index(WritableMemory[str, Document], Protocol):
     """The memory that searches the documents of a mount for a `Mounted` memory, which keeps it in sync by file key and so needs its keys."""
 
     async def keys(self, /) -> Collection[str]:

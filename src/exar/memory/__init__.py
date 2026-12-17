@@ -1,10 +1,12 @@
-"""Memories that agents search, read, and write, see the protocol `exar.typing.Memory`.
+"""Agents search and read a `Memory` and can also change a `WritableMemory`.
+
+`memory_tools` offers write tools only for a `WritableMemory`.
 
 - `InMemory`: Entries in process, searched by a text measure, such as the scratch memory of a run.
 - `Mounted`: Files of mounted folders (`Mount`) as `Document`s with frontmatter metadata, searched by per mount indexes, written one file at a time where a mount allows it.
 - `Gated`: Applies a policy to the writes of another memory and runs a hook before them, a policy that denies writes makes it read-only.
 
-A `Gated` memory wraps any of them, `MEMORIES` is the family of its members and `AnyMemory` also admits any other `Memory`,
+A `Gated` memory wraps a `WritableMemory`,
 such as the memories over cbrkit storages of `exar.cbrkit`.
 Memories without an index score their entries by an `exar.typing.Measure`, `word_coverage` by default, or any pair measure of cbrkit.
 

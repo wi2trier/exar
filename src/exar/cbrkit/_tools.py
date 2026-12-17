@@ -221,9 +221,13 @@ async def _apply[K, V](
     fields = dict(request)
     note = None
 
-    if operation.definition.writes and commit is not None:
+    if operation.definition.effect == "write" and commit is not None:
         result, note = await _committed(operation, commit, request, fields["dry_run"])
-    elif operation.definition.writes and reviewed and operation.definition.reviewed:
+    elif (
+        operation.definition.effect == "write"
+        and reviewed
+        and operation.definition.reviewed
+    ):
         result, note = await _reviewed(name, operation, request, fields["dry_run"])
     else:
         result = await operation.run(request)
@@ -258,7 +262,6 @@ def _tool[A, K, V](
 ) -> CaseBaseTool[V, K]:
     """Run a bound operation or resolve its system from the first argument."""
     name = f"{prefix}{source.name}"
-    writes = source.writes if isinstance(source, Definition) else not source.read_only
     signature = tool_signature(source, first=first, explain=True, dry_run=dry_run)
     signature = signature.replace(
         return_annotation=GenericAlias(ToolResult, (signature.return_annotation,))
@@ -299,7 +302,7 @@ def _tool[A, K, V](
     return as_tool(
         with_signature(tool, signature),
         name=name,
-        effect="write" if writes else "read",
+        effect=source.effect,
         description=source.description,
     )
 
@@ -375,7 +378,7 @@ def case_base_tools[A, K, V](
     for source in sources:
         definition = source.definition if isinstance(source, Operation) else source
 
-        if reviewed and definition.writes and not definition.reviewed:
+        if reviewed and definition.effect == "write" and not definition.reviewed:
             continue
 
         tools[source.name] = _tool(
